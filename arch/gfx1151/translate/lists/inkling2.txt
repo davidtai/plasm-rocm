@@ -1,0 +1,44 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# Inkling-2-Mini non-WMMA kernels (translated from gfx1201 to gfx1151)
+inkling2	inkling2/kernels/k_rmsnorm_q8.asm
+inkling2	inkling2/kernels/k_attn_res_mix.asm
+inkling2	inkling2/kernels/k_loop_ctrl_down.asm
+inkling2	inkling2/kernels/k_loop_ctrl_apply.asm
+inkling2	inkling2/kernels/k_sconv4.asm
+inkling2	inkling2/kernels/k_sconv4_commit.asm
+inkling2	inkling2/kernels/k_qkvr_prep.asm
+inkling2	inkling2/kernels/k_copy_f32.asm
+inkling2	inkling2/kernels/k_add_f32.asm
+inkling2	inkling2/kernels/k_gemv_q8_fast.asm
+inkling2	inkling2/kernels/k_gemv_small.asm
+inkling2	inkling2/kernels/k_attn_dec_s1.asm
+inkling2	inkling2/kernels/k_attn_dec_s2.asm
+inkling2	inkling2/kernels/k_router_ik.asm
+inkling2	inkling2/kernels/k_router_dedup_ik.asm
+inkling2	inkling2/kernels/k_moe_reduce.asm
+inkling2	inkling2/kernels/k_moe_gu_nvfp4_b8_sr.asm
+inkling2	inkling2/kernels/k_moe_dn_nvfp4_b8_sr.asm
+inkling2	inkling2/kernels/k_moe_gu_q5k_b8_sr.asm
+inkling2	inkling2/kernels/k_moe_dn_q8_b8_sr.asm
+inkling2	inkling2/kernels/k_moe_group_tokens.asm
+inkling2	inkling2/kernels/k_lmhead_q8_full.asm
+inkling2	inkling2/kernels/k_argmax_partials.asm
+inkling2	inkling2/kernels/k_head_screen_2bit_ik.asm
+inkling2	inkling2/kernels/k_head_pick_toph_ik.asm
+inkling2	inkling2/kernels/k_head_verify_q8_ik.asm
+inkling2	inkling2/kernels/k_dspark_ctx_mix.asm
+inkling2	inkling2/kernels/k_dspark_rope_kv.asm
+inkling2	inkling2/kernels/k_dspark_attn.asm
+inkling2	inkling2/kernels/k_dspark_swiglu.asm
+inkling2	inkling2/kernels/k_dspark_rnn_step.asm
+inkling2	inkling2/kernels/k_dspark_markov_logits.asm
+inkling2	inkling2/kernels/k_df2_concat_q8.asm
+inkling2	inkling2/kernels/k_df2_dyn_conv_q8.asm
+inkling2	inkling2/kernels/k_df2_qk_rope_kv.asm
+inkling2	inkling2/kernels/k_df2_noncausal_gqa_q8.asm
+inkling2	inkling2/kernels/k_df2_swiglu_q8.asm
+inkling2	inkling2/kernels/k_df2_topk16_s1.asm
+inkling2	inkling2/kernels/k_df2_topk16_s2.asm
+inkling2	inkling2/kernels/k_logit_sample.asm
+inkling2	inkling2/kernels/k_embed_toks.asm

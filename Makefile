@@ -111,6 +111,7 @@ verify-gfx1201:
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e all cpu verify
 	$(MAKE) -C $(G1201)/engines/qwen4-exl3 -f Makefile_exl3 all cpu int8 int8_cpu int8_b16 int8_b16_cpu verify
 	$(MAKE) -C $(G1201)/tests/hotswap all verify
+	$(MAKE) -C $(G1201)/engines/inkling2 all verify
 
 # gfx1030 (RDNA2): arch/gfx1030 (ported from arch/gfx1201). The EXL3 INT8 variants need WMMA, which RDNA2 lacks.
 verify-gfx1030:
@@ -216,6 +217,7 @@ clean:
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2/cpu_drafter clean
 	$(MAKE) -C $(G1201)/engines/qwen4-exl3 -f Makefile_exl3 clean
 	$(MAKE) -C $(G1201)/tests/hotswap clean
+	$(MAKE) -C $(G1201)/engines/inkling2 clean
 	rm -rf hotswap/build
 	$(MAKE) -C $(G1030)/tests/smoke clean
 	$(MAKE) -C $(G1030)/engines/dense clean

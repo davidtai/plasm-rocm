@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """plasm_openai.py: Unified OpenAI-compatible HTTP front for Plasm persistent serve engines
 (Qwen4-35B-A3B and Muse Glimmer 1.5 30B; both SERVE_STDIN and concurrent SERVE_CB).
 Python stdlib only.
@@ -46,6 +49,7 @@ TOKDIR = os.path.join(HERE, "..", "..", "..", "gfx1201", "tests", "tok")
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import inkling2_profile as ikp
 import muse_glimmer_profile as mgp
 
 SYSTEM_OFF = "Reasoning effort is set to off."
@@ -165,11 +169,13 @@ class PlainTokenParser:
 
 
 class Engine:
-    def __init__(self, path, model_dir="", qwen4_stats=True):
+    def __init__(self, path, model_dir="", qwen4_stats=True, extra_args=None, spec_mode_label="dflash2"):
         self.path = path
         self.model_dir = model_dir
+        self.extra_args = list(extra_args or [])
+        self.spec_mode_label = spec_mode_label
         # Qwen4 SERVE_CB engines report speculation per request as M: (MTP=3) or F: (DFlash-2) lines; the Muse
-        # Glimmer engine uses R: lines and prints M: / F: lines that mean something else.
+        # Glimmer and Inkling-2 engines use R: lines.
         self.qwen4_stats = qwen4_stats
         self.lock = threading.Lock()
         self.stdin_lock = threading.Lock()
@@ -192,7 +198,7 @@ class Engine:
         if self.model_dir:
             env["PLASM_MODEL_DIR"] = self.model_dir
         self.p = subprocess.Popen(
-            [self.path],
+            [self.path, *self.extra_args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -267,7 +273,8 @@ class Engine:
                             with self.map_lock:
                                 self.spec_stats[rid] = (att, acc, dft)
                             print(
-                                "[spec-stats] mode=dflash2 attempts=%d accepts=%d drafted=%d" % (att, acc, dft),
+                                "[spec-stats] mode=%s attempts=%d accepts=%d drafted=%d"
+                                % (self.spec_mode_label, att, acc, dft),
                                 file=sys.stderr,
                                 flush=True,
                             )
@@ -417,15 +424,19 @@ class Engine:
 
 
 def resolve_arch(arch_arg, gguf_path, model_id):
-    if arch_arg in ("qwen4", "muse-glimmer"):
+    if arch_arg in ("qwen4", "muse-glimmer", "inkling2"):
         return arch_arg
     g_arch = mgp.detect_gguf_arch(gguf_path).lower()
     if g_arch.startswith("muse"):
         return "muse-glimmer"
+    if g_arch.startswith("inkling"):
+        return "inkling2"
     if g_arch:
         return "qwen4"
     if model_id and "muse" in model_id.lower():
         return "muse-glimmer"
+    if model_id and "inkling" in model_id.lower():
+        return "inkling2"
     return "qwen4"
 
 
@@ -434,24 +445,52 @@ class App:
         self.a = a
         self.arch = resolve_arch(a.arch, a.gguf, a.model_id)
         if not a.model_id:
-            a.model_id = "muse-glimmer-1.5-30b-plasm" if self.arch == "muse-glimmer" else "qwen4-35b-a3b-plasm"
-        if self.arch == "muse-glimmer":
+            if self.arch == "muse-glimmer":
+                a.model_id = "muse-glimmer-1.5-30b-plasm"
+            elif self.arch == "inkling2":
+                a.model_id = "inkling-2-mini-plasm"
+            else:
+                a.model_id = "qwen4-35b-a3b-plasm"
+        extra_args = []
+        spec_mode_label = "dflash2"
+        if self.arch in ("muse-glimmer", "inkling2"):
             t0 = time.monotonic()
             self.vocab = mgp.MuseTokenizer(a.gguf)
             print(
-                "loaded muse-glimmer vocab (%d tokens) in %.2f s" % (len(self.vocab.tokens), time.monotonic() - t0),
+                "loaded %s vocab (%d tokens) in %.2f s" % (self.arch, len(self.vocab.tokens), time.monotonic() - t0),
                 file=sys.stderr,
                 flush=True,
             )
+            if self.arch == "inkling2":
+                extra_args = ["--model", a.gguf]
+                if getattr(a, "no_spec", False):
+                    extra_args.append("--no-spec")
+                    spec_mode_label = "none"
+                elif getattr(a, "dflash2", ""):
+                    extra_args.extend(["--dflash2", a.dflash2])
+                    spec_mode_label = "dflash2"
+                elif getattr(a, "dspark", ""):
+                    extra_args.extend(["--dspark", a.dspark])
+                    spec_mode_label = "dspark"
+                else:
+                    spec_mode_label = "dspark"
         else:
             if not a.udata:
                 raise SystemExit("--udata is required when serving qwen4 models")
             self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine, getattr(a, "model_dir", ""), qwen4_stats=self.arch == "qwen4")
+        self.eng = Engine(
+            a.engine,
+            getattr(a, "model_dir", ""),
+            qwen4_stats=self.arch == "qwen4",
+            extra_args=extra_args,
+            spec_mode_label=spec_mode_label,
+        )
 
     def make_parser(self, chat):
         if self.arch == "muse-glimmer" and chat:
             return mgp.AtemStreamParser(self.vocab)
+        if self.arch == "inkling2" and chat:
+            return ikp.Inkling2StreamParser(self.vocab)
         return PlainTokenParser(self.vocab)
 
     def prepare(self, body, chat):
@@ -459,6 +498,9 @@ class App:
             if self.arch == "muse-glimmer":
                 effort = body.get("reasoning_effort", "xhigh")
                 text = mgp.render_muse_chat(body.get("messages"), reasoning_effort=effort, bad_req_cls=BadRequest)
+            elif self.arch == "inkling2":
+                effort = body.get("reasoning_effort")
+                text = ikp.render_inkling2_chat(body.get("messages"), reasoning_effort=effort, bad_req_cls=BadRequest)
             else:
                 if body.get("tools"):
                     raise BadRequest("tools are not supported")
@@ -918,9 +960,12 @@ def main():
     ap.add_argument(
         "--arch",
         default="auto",
-        choices=("auto", "qwen4", "muse-glimmer"),
+        choices=("auto", "qwen4", "muse-glimmer", "inkling2"),
         help="model profile (default: auto from GGUF)",
     )
+    ap.add_argument("--dflash2", default="", help="DFlash-2 draft GGUF path (inkling2)")
+    ap.add_argument("--dspark", default="", help="DSpark draft GGUF path (inkling2)")
+    ap.add_argument("--no-spec", action="store_true", help="disable speculative decoding (inkling2)")
     ap.add_argument("--model-dir", default=os.environ.get("PLASM_MODEL_DIR", ""))
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18563)
