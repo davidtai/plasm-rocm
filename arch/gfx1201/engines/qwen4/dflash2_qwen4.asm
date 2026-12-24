@@ -2470,6 +2470,7 @@ df_draft_cb2:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     ; Load slot metadata for both slots
     mov eax,edi
@@ -3001,6 +3002,7 @@ df_draft_cb2:
     mov r8d,3
     call df_sel_walk_n
 
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -3021,6 +3023,7 @@ df_absorb_cb2:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     mov [df_cb2_nabs+0],edx
     mov [df_cb2_nabs+4],ecx
@@ -3187,6 +3190,7 @@ df_absorb_cb2:
     test rax,rax
     js .ab2_err
 
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -3208,6 +3212,7 @@ qwen4_verify_cb2:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     mov eax,edi
     imul rax,rax,CBSlot_size
@@ -4075,6 +4080,7 @@ qwen4_verify_cb2:
     test rax,rax
     js .v2_err
 
+    add rsp,8
     pop r15
     pop r14
     pop r13
