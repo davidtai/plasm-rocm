@@ -349,6 +349,7 @@ cb_ring_owner:  resd 1          ; slot index currently owning g_state MTP ring, 
 cb_pf_tick:     resd 1          ; 1 = the previous scheduler tick ran prefill: decode gets the next tick
 cb_pf_rr:       resd 1
 cb_pf_chunks:   resd 1
+cb_df2_nonelig_tick: resd 1     ; 1 = the previous tick ran Pass 3 for non-eligible decode slots
 alignb 8
 cb_last_pf:     resq 1
 cb_batch_n:     resd 1
@@ -4128,7 +4129,7 @@ qsa_attn_layer_cb2:
     push r12
     push r13
     push r14
-    sub rsp,32                  ; [rsp+0]=layer_off, [rsp+8]=first_flag, [rsp+12]=any_sparse, [rsp+16..23]=n_short[0..1]
+    sub rsp,24                  ; [rsp+0]=layer_off, [rsp+8]=first_flag, [rsp+12]=any_sparse, [rsp+16..23]=n_short[0..1]
 
     mov eax,[r15+Q4Layer.state_idx]
     mov rcx,CTX_LAYER_STRIDE
@@ -4420,7 +4421,9 @@ qsa_attn_layer_cb2:
     CTXP rdx,CTX_V_OFF
     mov [r9+KA_AT_V_CACHE],rdx
     mov ecx,r12d
-    shl rcx,14                  ; g * 4 * 4096
+    shl ecx,2
+    add ecx,ebp                 ; first split row = g*4 + n_short
+    shl rcx,12                  ; * 4096
     lea rdx,[rbx+ACT_QSA_SEL+rcx]
     mov [r9+KA_AT_SEL],rdx
     mov ecx,r12d
@@ -4497,7 +4500,7 @@ qsa_attn_layer_cb2:
     jmp .q2_cb
 .q2_cb_done:
 
-    add rsp,32
+    add rsp,24
     pop r14
     pop r13
     pop r12
@@ -5702,6 +5705,7 @@ cb_emit_df:
     push r13
     push r14
     push r15
+    sub rsp,8
     mov r12d,edi
     mov r13d,esi
     mov r14d,edx
@@ -5729,6 +5733,12 @@ cb_emit_df:
     add eax,r15d
     xor edx,edx
     div r13d
+    mov ecx,eax
+    imul ecx,r13d
+    cmp ecx,r14d
+    jae .cb_df_k_floor
+    inc eax
+.cb_df_k_floor:
     mov edi,eax
     cmp edi,1
     jae .cb_df_k_hi
@@ -5744,6 +5754,7 @@ cb_emit_df:
     call cb_print_hex32
     lea rdi,[m_nl]
     call kfd_print_str
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -6943,11 +6954,18 @@ run_cb_server:
     inc ecx
     jmp .p16_scan
 .p16_scan_done:
-    ; Service any non-eligible decode slots (e.g. rem == 1) first via Pass 3 so none starve
-    test r13d,r13d
-    jnz .do_parallel_cb
     test r12d,r12d
     jz .do_parallel_cb
+    ; Alternate 1:1 with Pass 3 when non-eligible decode slots coexist with DF2-eligible slots
+    test r13d,r13d
+    jz .p16_nonelig_ok
+    cmp dword [cb_df2_nonelig_tick],0
+    jne .p16_nonelig_clear
+    mov dword [cb_df2_nonelig_tick],1
+    jmp .do_parallel_cb
+.p16_nonelig_clear:
+    mov dword [cb_df2_nonelig_tick],0
+.p16_nonelig_ok:
     cmp r12d,1
     je .p16_solo_while_pf
 
@@ -7719,6 +7737,8 @@ run_cb_server:
 .cb_tok_got:
 
     inc dword [rbp+CBSlot.pos]
+    mov dword [rbp+CBSlot.df_valid],0
+    mov dword [rbp+CBSlot.mtp_valid],0
     cmp r15d,Q4_EOS_ID
     je .cb_slot_done
     cmp r15d,[g_tok_im_end]
