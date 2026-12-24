@@ -889,8 +889,10 @@ times (256 - 64) db 0
     R4_V_WMMA_I32_16X16X16_I8_U8 100, R_VSRC(_va), R_VSRC(72), R_IMM(0)
 %if _db < 6
     R4_DS_LOAD_B64       _nx, 3, ((_db + 2) * 384)
-%endif
+    R4_S_WAIT_DSCNT      1
+%else
     R4_S_WAIT_DSCNT      0
+%endif
 %assign _vr 0
 %rep 8
     R4_V_CVT_F32_I32_E32 (100 + _vr), R_VSRC(100 + _vr)

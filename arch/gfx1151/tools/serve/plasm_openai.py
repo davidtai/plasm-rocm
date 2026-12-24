@@ -198,8 +198,7 @@ class Engine:
         env = os.environ.copy()
         if self.model_dir:
             env["PLASM_MODEL_DIR"] = self.model_dir
-        if self.wmma_i8:
-            env["PLASM_WMMA_I8"] = "1"
+        env["PLASM_WMMA_I8"] = "1" if self.wmma_i8 else "0"
         self.p = subprocess.Popen(
             [self.path, *self.extra_args],
             stdin=subprocess.PIPE,
