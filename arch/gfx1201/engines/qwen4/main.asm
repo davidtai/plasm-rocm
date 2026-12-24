@@ -119,6 +119,10 @@ rel_s2:         db 'qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf',0
 def_prompt:     db 'Explain in two short sentences what a GPU is.',0
 
 m_banner:       db '=== QWEN4-35B-A3B PURE-NASM RDNA4 (gfx1201) ZERO-LIBC /dev/kfd ENGINE ===',10,0
+s_opt_wmma_i8:  db '--wmma-i8',0
+s_env_wmma_1:   db 'PLASM_WMMA_I8=1',0
+s_env_wmma_0:   db 'PLASM_WMMA_I8=0',0
+m_wmma_i8_on:   db '[WMMA-I8] Enabled (INT8 WMMA QSA attention + Q4_0/Q8_0 B=4..16 GEMM)',10,0
 m_prompt_hdr:   db 'Prompt: ',0
 m_prefill:      db 'Prefilling prompt tokens...',10,0
 m_gen_hdr:      db '--- Output ---',10,0
@@ -265,6 +269,9 @@ INCBIN_K bk_df_gq8,        "k_df_gemv_q8_b8.bin"
 INCBIN_K bk_df_gq4,        "k_df_gemv_q4_0_b8.bin"
 INCBIN_K bk_df_topk1,      "k_df_topk16_s1.bin"
 INCBIN_K bk_df_topk2,      "k_df_topk16_s2.bin"
+INCBIN_K bk_df_q8_wmma_i8, "k_df_q8_wmma_i8.bin"
+INCBIN_K bk_q4_0_wmma_b16_i8,"k_q4_0_wmma_b16_i8.bin"
+INCBIN_K bk_head_screen_2bit_i8,"k_head_screen_2bit_b8_i8.bin"
 %ifdef QSA_CTX
 ; QSA long-context kernels (gfx1151 LLVM asm, arch/gfx1151/engines/qwen4ctx/build_qsa.sh)
 INCBIN_K bk_qsa_qk_rope, "k_qsa_qk_rope.bin"
@@ -274,6 +281,7 @@ INCBIN_K bk_qsa_topk,    "k_qsa_topk.bin"
 INCBIN_K bk_qsa_attn,    "k_qsa_attn.bin"
 INCBIN_K bk_qsa_combine, "k_qsa_combine.bin"
 INCBIN_K bk_qsa_attn_pf, "k_qsa_attn_pf.bin"
+INCBIN_K bk_qsa_attn_pf_i8,"k_qsa_attn_pf_i8.bin"
 INCBIN_K bk_qsa_pack_w2bit,"k_qsa_pack_w2bit.bin"
 INCBIN_K bk_qsa_samp_topk,"k_qsa_samp_topk.bin"
 %elif SAMP_TOPK
@@ -359,6 +367,8 @@ cb_hex_buf:     resb 16
 prompt_buf:     resb PROMPT_FILE_MAX
 path_s1:        resb 512
 path_s2:        resb 512
+global g_wmma_i8
+g_wmma_i8:      resd 1          ; 1 if --wmma-i8 or PLASM_WMMA_I8=1
 
 section .text
 global _start
@@ -566,6 +576,37 @@ run_gemv_f32_b4:
 ; Helper: call Batched DP4A GEMV Q8 (reads W ONCE for B_VERIFY tokens!)
 ; rdi=y_base, rsi=W, rdx=x_q8_base, ecx=M, r8d=K, r9d=barrier, eax=y_stride, r10d=x_stride
 run_gemv_q8_b4:
+    cmp dword [g_wmma_i8],0
+    je .q8b4_default
+    test ecx,63
+    jnz .q8b4_default
+    test r8d,31
+    jnz .q8b4_default
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov dword [r11+0x20],B_VERIFY
+    mov [r11+0x24],eax
+    mov [r11+0x28],r10d
+    mov edx,r8d
+    shr edx,5
+    mov [r11+0x2C],edx
+    mov dword [r11+0x30],0
+    mov edx,ecx
+    shr edx,6
+    mov [r11+0x34],edx
+    mov edx,ecx
+    shl edx,1
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_DF_Q8_WMMA_I8
+    mov rsi,r11
+    mov ecx,128
+    xor r8d,r8d
+    jmp kfd_enqueue
+.q8b4_default:
     ALLOC_KA r11
     mov [r11+0x00],rdi
     mov [r11+0x08],rsi
@@ -695,6 +736,18 @@ run_gemv_q4_0_b4:
     mov edx,ecx
     mov rdi,[g_code_vram]
     mov rsi,r11
+    cmp dword [g_wmma_i8],0
+    je .q4_b4_default
+    test ecx,63
+    jnz .q4_b4_default
+    test r8d,127
+    jnz .q4_b4_default
+    shl edx,1                   ; (M / 64) * 128 = M * 2
+    add rdi,KSLOT_Q4_0_WMMA_B16_I8
+    mov ecx,128
+    mov r8d,2560
+    jmp kfd_enqueue
+.q4_b4_default:
 %if B_VERIFY == 4
     cmp r8d,512
     jne .q4_chk2048
@@ -2430,7 +2483,13 @@ run_lmhead_2bit:
     mov dword [r9+0x24],1940
     mov dword [r9+0x28],2560
     mov dword [r9+0x2C],0
+    cmp dword [g_wmma_i8],0
+    jne .hs2b_b8_i8
     ENQ KSLOT_HEAD_SCREEN_2BIT, (1940*128), 128, 2048, 1
+    jmp .hs2b_b8_done
+.hs2b_b8_i8:
+    ENQ KSLOT_HEAD_SCREEN_2BIT_I8, (1940*128), 128, 2048, 1
+.hs2b_b8_done:
 
     ; Stage 2: Pick top-32 chunks per token -> ACT_HEAD_CHUNKS [n_tok x 32]
     ALLOC_KA r9
@@ -3513,6 +3572,37 @@ run_gemv_bf16_b8:
     jmp kfd_enqueue
 
 run_gemv_q8_b8:
+    cmp dword [g_wmma_i8],0
+    je .q8b8_default
+    test ecx,63
+    jnz .q8b8_default
+    test r8d,31
+    jnz .q8b8_default
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov dword [r11+0x20],8
+    mov [r11+0x24],eax
+    mov [r11+0x28],r10d
+    mov edx,r8d
+    shr edx,5
+    mov [r11+0x2C],edx
+    mov dword [r11+0x30],0
+    mov edx,ecx
+    shr edx,6
+    mov [r11+0x34],edx
+    mov edx,ecx
+    shl edx,1
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_DF_Q8_WMMA_I8
+    mov rsi,r11
+    mov ecx,128
+    xor r8d,r8d
+    jmp kfd_enqueue
+.q8b8_default:
     ALLOC_KA r11
     mov [r11+0x00],rdi
     mov [r11+0x08],rsi
@@ -3557,9 +3647,22 @@ run_gemv_q4_0_b8:
     mov [r11+0x1C],r8d
     mov [r11+0x20],eax
     mov [r11+0x24],r10d
+    mov dword [r11+0x28],8
     mov edx,ecx
     mov rdi,[g_code_vram]
     mov rsi,r11
+    cmp dword [g_wmma_i8],0
+    je .q4b8_default
+    test ecx,63
+    jnz .q4b8_default
+    test r8d,127
+    jnz .q4b8_default
+    shl edx,1                   ; (M / 64) * 128 = M * 2
+    add rdi,KSLOT_Q4_0_WMMA_B16_I8
+    mov ecx,128
+    mov r8d,2560
+    jmp kfd_enqueue
+.q4b8_default:
     cmp r8d,512
     jne .q4b8_chk2048
     test ecx,1
@@ -4822,6 +4925,8 @@ qwen4_forward_cb:
     jmp .cb_ffn_moe_dn
 
 .cb_ffn_b8:
+    cmp dword [g_wmma_i8],0
+    jne .cb_ffn_b8_i8
     ; B=8 fast path: Fused Shexp GU+SwiGLU + 4-wave BF16 Router + Shexp Gate Inp IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_SHEXP_G]
@@ -4880,6 +4985,89 @@ qwen4_forward_cb:
     shl edx,9                   ; B * 512
     xor r9d,r9d
     call run_quant_q8_1
+    jmp .cb_ffn_b8_shexp_done
+
+.cb_ffn_b8_i8:
+    ; WMMA-I8 B=8 path: route shared-expert gate/up through run_gemv_q4_0_b8 (INT8 WMMA)
+    ; so B=8 matches the B=4 WMMA-I8 path bit-for-bit, then fused SwiGLU->Q8_1 with router dedup.
+    lea rdi,[rbx+ACT_SHEXP_G]
+    mov rsi,[r15+Q4Layer.ffn_gate_shexp]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_FF_SHEXP
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,2048
+    mov r10d,2560
+    call run_gemv_q4_0_b8
+
+    lea rdi,[rbx+ACT_SHEXP_U]
+    mov rsi,[r15+Q4Layer.ffn_up_shexp]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_FF_SHEXP
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,2048
+    mov r10d,2560
+    call run_gemv_q4_0_b8
+
+    lea rdi,[rbx+ACT_ROUTER_LOGITS]
+    mov rsi,[r15+Q4Layer.ffn_gate_inp]
+    lea rdx,[rbx+ACT_CUR]
+    mov ecx,Q4_N_EXPERT
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,1024
+    mov r10d,8192
+    call run_gemv_bf16_b8
+
+    lea rdi,[rbx+ACT_SHEXP_GATE]
+    mov rsi,[r15+Q4Layer.ffn_gate_inp_shexp]
+    lea rdx,[rbx+ACT_CUR]
+    mov ecx,1
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,16
+    mov r10d,8192
+    call run_gemv_f32_b8
+
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_TOPK_IDS]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_TOPK_W]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_ROUTER_LOGITS]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_UNIQ_IDS]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_UNIQ_MASK]
+    mov [r9+0x20],rdx
+    lea rdx,[rbx+ACT_UNIQ_SLOTS]
+    mov [r9+0x28],rdx
+    mov [r9+0x30],r13d          ; n_tok (5..8)
+    mov dword [r9+0x34],0
+    ENQ KSLOT_RTR_DEDUP_B8, 256, 256, 256, 1
+
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_SHEXP_G]
+    mov [r9+0x00],rdx
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_SHEXP_U]
+    mov [r9+0x10],rdx
+    mov eax,r13d
+    shl eax,9                   ; B * 512
+    mov [r9+0x18],eax
+    lea rdx,[rbx+ACT_SHEXP_G_Q8]
+    mov [r9+0x20],rdx
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_SWIGLU
+    mov rsi,r9
+    mov edx,eax
+    mov ecx,256
+    xor r8d,r8d
+    xor r9d,r9d
+    call kfd_enqueue
+
+.cb_ffn_b8_shexp_done:
 
     ; True Single-Read MoE GU+SwiGLU + Inline Q8_1 Quant (kills 40 k_quant_q8_1 dispatches!) + Shexp Down K512 IN PARALLEL!
     ALLOC_KA r9
@@ -6744,6 +6932,29 @@ _start:
     mov r13,[rsp]               ; argc
     lea rax,[rsp + 16 + r13*8]  ; envp = &argv[argc + 1], read by df_check_env
     mov [g_df_envp],rax
+    mov dword [g_wmma_i8],0
+    mov r14,rax
+.env_i8_lp:
+    mov rdi,[r14]
+    test rdi,rdi
+    jz .env_i8_done
+    lea rsi,[s_env_wmma_1]
+    call mp_str_eq
+    test eax,eax
+    jz .env_i8_chk0
+    mov dword [g_wmma_i8],1
+    jmp .env_i8_next
+.env_i8_chk0:
+    mov rdi,[r14]
+    lea rsi,[s_env_wmma_0]
+    call mp_str_eq
+    test eax,eax
+    jz .env_i8_next
+    mov dword [g_wmma_i8],0
+.env_i8_next:
+    add r14,8
+    jmp .env_i8_lp
+.env_i8_done:
     mov r14d,1                  ; i = 1
 .arg_lp:
     cmp r14,r13
@@ -6760,11 +6971,19 @@ _start:
     test eax,eax
     jnz .arg_dflash2
     mov rdi,r15
+    lea rsi,[s_opt_wmma_i8]
+    call mp_str_eq
+    test eax,eax
+    jnz .arg_wmma_i8
+    mov rdi,r15
     lea rsi,[s_opt_nodf]
     call mp_str_eq
     test eax,eax
     jz .arg_pos
     mov dword [g_df_disabled],1
+    jmp .arg_next
+.arg_wmma_i8:
+    mov dword [g_wmma_i8],1
     jmp .arg_next
 .arg_dflash2:
     ; argv[i + 1] is <dir> only if it is not another option and names an existing directory
@@ -6825,6 +7044,15 @@ _start:
     call read_prompt_file
     mov r12,rax
 .no_file:
+%ifndef SERVE_CB
+%ifndef SERVE_STDIN
+    cmp dword [g_wmma_i8],0
+    je .no_i8_banner
+    lea rdi,[m_wmma_i8_on]
+    call kfd_print_str
+.no_i8_banner:
+%endif
+%endif
 
     call kfd_init
     test rax,rax
@@ -6998,6 +7226,9 @@ _start:
     LOAD_K DF_KSLOT_TOPK16_S1,     bk_df_topk1,         8192
     LOAD_K DF_KSLOT_TOPK16_S2,     bk_df_topk2,         8192
     LOAD_K KSLOT_HEAD_PICK_4X64,   bk_head_pick_4x64,   8192
+    LOAD_K KSLOT_DF_Q8_WMMA_I8,    bk_df_q8_wmma_i8,    4096
+    LOAD_K KSLOT_Q4_0_WMMA_B16_I8, bk_q4_0_wmma_b16_i8, 4096
+    LOAD_K KSLOT_HEAD_SCREEN_2BIT_I8, bk_head_screen_2bit_i8, 8192
 
 %ifdef QSA_CTX
 ; QSA blobs: each must fit its 8 KiB slot (checked at load: fatal 0xE043; KSLOT_CHECK also checks the map
@@ -7021,6 +7252,7 @@ _start:
     LOAD_QSA KSLOT_QSA_ATTN,       bk_qsa_attn
     LOAD_QSA KSLOT_QSA_COMBINE,    bk_qsa_combine
     LOAD_QSA KSLOT_QSA_ATTN_PF,    bk_qsa_attn_pf
+    LOAD_K KSLOT_QSA_ATTN_PF_I8,   bk_qsa_attn_pf_i8,   16384
     LOAD_QSA KSLOT_QSA_PACK_W2BIT, bk_qsa_pack_w2bit
     LOAD_QSA KSLOT_QSA_SAMP_TOPK,  bk_qsa_samp_topk
 %elif SAMP_TOPK

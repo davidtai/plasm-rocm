@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# See LICENSE in the repository root.
+
 """plasm_openai.py: Unified OpenAI-compatible HTTP front for Plasm persistent serve engines
 (Qwen4-35B-A3B and Muse Glimmer 1.5 30B; both SERVE_STDIN and concurrent SERVE_CB).
 Python stdlib only.
@@ -165,9 +169,10 @@ class PlainTokenParser:
 
 
 class Engine:
-    def __init__(self, path, model_dir="", qwen4_stats=True):
+    def __init__(self, path, model_dir="", qwen4_stats=True, wmma_i8=False):
         self.path = path
         self.model_dir = model_dir
+        self.wmma_i8 = bool(wmma_i8)
         # Qwen4 SERVE_CB engines report speculation per request as M: (MTP=3) or F: (DFlash-2) lines; the Muse
         # Glimmer engine uses R: lines and prints M: / F: lines that mean something else.
         self.qwen4_stats = qwen4_stats
@@ -191,6 +196,8 @@ class Engine:
         env = os.environ.copy()
         if self.model_dir:
             env["PLASM_MODEL_DIR"] = self.model_dir
+        if self.wmma_i8:
+            env["PLASM_WMMA_I8"] = "1"
         self.p = subprocess.Popen(
             [self.path],
             stdin=subprocess.PIPE,
@@ -447,7 +454,12 @@ class App:
             if not a.udata:
                 raise SystemExit("--udata is required when serving qwen4 models")
             self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine, getattr(a, "model_dir", ""), qwen4_stats=self.arch == "qwen4")
+        self.eng = Engine(
+            a.engine,
+            getattr(a, "model_dir", ""),
+            qwen4_stats=self.arch == "qwen4",
+            wmma_i8=getattr(a, "wmma_i8", False),
+        )
 
     def make_parser(self, chat):
         if self.arch == "muse-glimmer" and chat:
@@ -925,6 +937,12 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18563)
     ap.add_argument("--model-id", default="", help="served model id (default: auto from arch)")
+    ap.add_argument(
+        "--wmma-i8",
+        action="store_true",
+        default=os.environ.get("PLASM_WMMA_I8", "0") == "1",
+        help="enable opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+    )
     a = ap.parse_args()
     Handler.app = App(a)
     atexit.register(Handler.app.eng.stop)

@@ -1,4 +1,8 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# See LICENSE in the repository root.
+
 # arch/gfx1151/tools/build_muse_glimmer.sh - build Plasm's Muse Glimmer 1.5 engine for gfx1151 (Strix Halo).
 # Builds both CLI (muse_glimmer_kfd) and Continuous-Batching Parallel Decode server (muse_glimmer_kfd_cb).
 set -euo pipefail
@@ -21,7 +25,7 @@ cp "$PORT"/arch/gfx1201/engines/muse_glimmer/*.asm "$PORT"/arch/gfx1201/engines/
 cd "$B/muse_glimmer"
 # Assemble native gfx1151 WMMA kernels directly with llvm-mc + mkblob.py
 LLVM="${LLVM:-/opt/rocm/llvm/bin}"
-for wk in k_q4k_wmma_b16 k_q4k_wmma_pf k_q4k_wmma_pf_gu k_gqa_wmma_pf k_gqa_splitkv_s1; do
+for wk in k_q4k_wmma_b16 k_q4k_wmma_pf k_q4k_wmma_pf_gu k_gqa_wmma_pf k_gqa_wmma_pf_i8 k_df_bf16_mm_i8 k_gqa_splitkv_s1 k_gqa_splitkv_s1_i8; do
   "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -mattr=+wavefrontsize32 -filetype=obj \
     "$PORT/arch/gfx1151/engines/muse_glimmer/$wk.s" -o "build/$wk.o"
   "$LLVM/ld.lld" -shared "build/$wk.o" -o "build/$wk.so"

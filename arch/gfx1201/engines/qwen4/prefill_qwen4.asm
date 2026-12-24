@@ -92,6 +92,7 @@ extern g_ple_cur
 extern g_ctx
 %endif
 extern g_df_enabled
+extern g_wmma_i8
 extern g_pf_df_taps
 extern g_samp_active
 extern df_absorb_from
@@ -150,6 +151,9 @@ PF_INCBIN_PG pfb_g_mtp_hc_dn, "pf_gemm_mtp_hc_dn"
 PF_INCBIN_PG pfb_g_mtp_hc_up, "pf_gemm_mtp_hc_up"
 PF_INCBIN_PG pfb_g_mtp_qsa_in,"pf_gemm_mtp_qsa_in"
 PF_INCBIN_PG pfb_g_gdn_ba,    "pf_gemm_gdn_ba"
+PF_INCBIN_PG pfb_g_router_i8, "pf_gemm_i8_router"
+PF_INCBIN_PG pfb_g_ple_i8,    "pf_gemm_i8_ple"
+PF_INCBIN_PG pfb_g_indexer_i8,"pf_gemm_i8_indexer"
 %endif
 ; blob table in PFK_* order: {start, end}; a fallback build has no pf_gemm entries (end = start = 0)
 align 8
@@ -166,6 +170,7 @@ pf_blob_tab:
     dq pfb_g_dn_q5k, pfb_g_dn_q5k_end, pfb_g_dn_q6k, pfb_g_dn_q6k_end, pfb_g_combine, pfb_g_combine_end
     dq pfb_g_mtp_eh, pfb_g_mtp_eh_end, pfb_g_mtp_hc_dn, pfb_g_mtp_hc_dn_end, pfb_g_mtp_hc_up, pfb_g_mtp_hc_up_end
     dq pfb_g_mtp_qsa_in, pfb_g_mtp_qsa_in_end, pfb_g_gdn_ba, pfb_g_gdn_ba_end
+    dq pfb_g_router_i8, pfb_g_router_i8_end, pfb_g_ple_i8, pfb_g_ple_i8_end, pfb_g_indexer_i8, pfb_g_indexer_i8_end
 %else
     times (2 * (PF_NKERN - 8)) dq 0
 %endif
@@ -971,9 +976,17 @@ pf_qsa_groups:
     mov [r9+KA_APF_NROWS],r12d
     mov dword [r9+KA_APF_SCALE],Q4_ATTN_SCALE_F32
     mov dword [r9+KA_APF_SCALE+4],0
+    cmp dword [g_wmma_i8],0
+    jne .run_attn_pf_i8
     mov edx,r12d
     shl edx,9                               ; r12d * 2 * 256
     ENQM KSLOT_QSA_ATTN_PF, 256, 0, 1
+    jmp .done
+.run_attn_pf_i8:
+    lea edx,[r12d+1]
+    shr edx,1
+    shl edx,8                               ; ceil(nrows/2) * 2 * 128
+    ENQM KSLOT_QSA_ATTN_PF_I8, 128, 9216, 1
 %endif
 .done:
     add rsp,16
@@ -999,7 +1012,12 @@ pf_qsa_index_gemv:
     lea r10,[rbx+PFA_IQK]
     lea r11,[rbx+PFA_IQK+2048]
     PGSET r8, [r15+Q4Layer.idx_qk], r10, rcx, r11
+    cmp dword [g_wmma_i8],0
+    jne .idx_i8
     PGGO PFK_G_INDEXER, BF16_INDEXER, 0     ; parallel with the q/k/v GEMM
+    ret
+.idx_i8:
+    PGGO PFK_G_INDEXER_I8, I8_INDEXER, 0
     ret
 %endif
     lea rax,[rbx+PFA_IQK]
@@ -1770,7 +1788,13 @@ pf_ple_block:
     lea r10,[rbx+PFA_PLE_KEY]
     lea r11,[rbx+PFA_PLE_VAL]
     PGSET r8, [g_ple_key], r10, [g_ple_val], r11
+    cmp dword [g_wmma_i8],0
+    jne .ple_i8
     PGGO PFK_G_PLE, BF16_PLE, 1
+    jmp .ple_done
+.ple_i8:
+    PGGO PFK_G_PLE_I8, I8_PLE, 1
+.ple_done:
 %endif
     call pf_maybe_sync
 %macro PF_NORM 4                ; out_off, x_off, w_operand, barrier (4 groups of 2048 per row, no Q8)
@@ -1893,7 +1917,13 @@ pf_ffn_block:
     lea r8,[rbx+PFA_CUR]
     lea r10,[rbx+PFA_ROUTER]
     PGSET r8, [r15+Q4Layer.ffn_gate_inp], r10
+    cmp dword [g_wmma_i8],0
+    jne .rtr_i8
     PGGO PFK_G_ROUTER, BF16_ROUTER, 1
+    jmp .rtr_done
+.rtr_i8:
+    PGGO PFK_G_ROUTER_I8, I8_ROUTER, 1
+.rtr_done:
     PF_KA r9
     lea rdx,[rbx+PFA_SHEXP_GATE]
     mov [r9+0x00],rdx

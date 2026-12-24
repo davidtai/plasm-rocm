@@ -457,8 +457,48 @@ enq_df_gemv_b8:
     jmp kfd_enqueue
 
 ; enq_df_gemv_bN(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r9d=barrier)
-; Runs B=8 GEMV for rows 0..7, and (when g_df_b > 8) an overlapped 2nd B=8 pass for rows 8..15!
+; Runs INT8 WMMA (k_df_q8_wmma_i8) in one launch for B=4..16 when --wmma-i8 is on,
+; else B=8 GEMV for rows 0..7 + optional overlapped 2nd B=8 pass for rows 8..15
 enq_df_gemv_bN:
+    cmp dword [g_wmma_i8],0
+    je .df_bn_dp4a
+    cmp qword [g_df_gemv_slot],KSLOT_GEMV_Q8_B8_FAST
+    jne .df_bn_dp4a
+    mov eax,[g_df_b]
+    cmp eax,4
+    jb .df_bn_dp4a
+    cmp eax,16
+    ja .df_bn_dp4a
+    test ecx,63
+    jnz .df_bn_dp4a
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx              ; N (= M)
+    mov [r11+0x1C],r8d              ; K
+    mov [r11+0x20],eax              ; n_tok (= g_df_b in 4..16)
+    mov eax,ecx
+    shl eax,2
+    mov [r11+0x24],eax              ; y_stride = N * 4
+    mov eax,r8d
+    shr eax,5
+    mov [r11+0x2C],eax              ; blk32_per_split = K / 32 (split_k = 1)
+    imul eax,eax,40
+    mov [r11+0x28],eax              ; x_stride = (K / 32) * 40
+    mov dword [r11+0x30],0          ; split_stride = 0
+    mov eax,ecx
+    shr eax,6
+    mov [r11+0x34],eax              ; n_nb = N / 64
+    mov edx,ecx
+    shl edx,1                       ; (N / 64) * 128 = N * 2
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_DF_Q8_WMMA_I8
+    mov rsi,r11
+    mov ecx,128
+    xor r8d,r8d
+    jmp kfd_enqueue
+.df_bn_dp4a:
     cmp dword [g_df_b],8
     jbe enq_df_gemv_b8
     push rdi
@@ -1101,7 +1141,13 @@ df_draft_b8:
     mov dword [r9+0x24],1940
     mov dword [r9+0x28],2560
     mov dword [r9+0x2C],0
+    cmp dword [g_wmma_i8],0
+    jne .df_hs1_i8
     ENQ KSLOT_HEAD_SCREEN_2BIT, (1940*128), 128, 2048, 0
+    jmp .df_hs1_done
+.df_hs1_i8:
+    ENQ KSLOT_HEAD_SCREEN_2BIT_I8, (1940*128), 128, 2048, 0
+.df_hs1_done:
 
     mov r10,[g_state]
     ALLOC_KA r9
@@ -1183,7 +1229,13 @@ df_draft_b8:
     mov dword [r9+0x24],1940
     mov dword [r9+0x28],2560
     mov dword [r9+0x2C],0
+    cmp dword [g_wmma_i8],0
+    jne .df_hs2_i8
     ENQ KSLOT_HEAD_SCREEN_2BIT, (1940*128), 128, 2048, 1
+    jmp .df_hs2_done
+.df_hs2_i8:
+    ENQ KSLOT_HEAD_SCREEN_2BIT_I8, (1940*128), 128, 2048, 1
+.df_hs2_done:
 
     mov r10,[g_state]
     ALLOC_KA r9

@@ -43,14 +43,16 @@ KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe
            k_conv4_silu_b8 k_ple_conv_add_b8 k_delta128_b8_fast \
            k_df_quant_q8_1 k_df_swiglu k_df_rmsnorm k_df_dyn_conv \
            k_df_qk_norm_rope k_df_causal_gqa k_df_gemv_q8_b8 k_df_gemv_q4_0_b8 \
-           k_df_topk16_s1 k_df_topk16_s2 k_head_verify_topk16_q4_0_b7
+           k_df_topk16_s1 k_df_topk16_s2 k_head_verify_topk16_q4_0_b7 \
+           k_df_q8_wmma_i8 k_q4_0_wmma_b16_i8 k_head_screen_2bit_b8_i8
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
 ifeq ($(PF),1)
-QSA_KERNELS := k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_pack_w2bit k_qsa_samp_topk
+QSA_KERNELS := k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_attn_pf_i8 k_qsa_pack_w2bit k_qsa_samp_topk
 PF_KERNELS := pf_gdn_scan pf_conv_c pf_misc_ple_gate pf_misc_ple_conv \
               pf_misc_attn_dense pf_misc_rowdot pf_misc_mtp_pack pf_misc_rowcopy
 PF_GEMM_BASE := gdn_in gdn_ba qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer \
+                i8_router i8_ple i8_indexer \
                 moe_group moe_gu_q4k moe_gu_q5k moe_gu_iq4xs moe_dn_q5k moe_dn_q6k \
                 mtp_eh mtp_hc_dn mtp_hc_up mtp_qsa_in
 PF_GEMM_BINS := $(patsubst %,$(BUILD)/pf_gemm_%_c$(PF_C).bin,$(PF_GEMM_BASE)) $(BUILD)/pf_gemm_moe_combine.bin
@@ -67,7 +69,7 @@ COMMON_DEFS := -DQSA_CTX -DQ4_MAX_SEQ=$(MAX_SEQ) $(QSA_KV_DEF)
 PF_DEFS := -DPF_CHUNK -DPF_C=$(PF_C) -DPF_QSA
 PF_OBJS := $(BUILD)/prefill_qwen4.o
 CB_VRAM_FIXED := 23303749632 + 11 * 640 * 2048 * 2 \
-                 + 0xC0000 + 0x28000000 + 0x080E0000 + $(PF_C) * 588160 + 0x100000 + 0x80000
+                 + 0xC8000 + 0x28000000 + 0x080E0000 + $(PF_C) * 588160 + 0x100000 + 0x90000
 CB_VRAM_SLOT := 0x8000 + 0x4000000 \
                 + (11 * $(MAX_SEQ) * $(QSA_KV_BPP) + 64 * ($(MAX_SEQ) / 4 + 64) * 4 + 0xFFFF) / 0x10000 * 0x10000
 else
@@ -78,7 +80,7 @@ CB_BINS := $(BUILD)/k_qsa_samp_topk.bin
 COMMON_DEFS :=
 PF_DEFS :=
 PF_OBJS :=
-CB_VRAM_FIXED := 23303749632 + 0xC0000 + 0x28000000
+CB_VRAM_FIXED := 23303749632 + 0xC8000 + 0x28000000
 CB_VRAM_SLOT := 0x8000 + 0x4000000 + 0x5800000
 endif
 
@@ -148,7 +150,7 @@ $(BUILD)/%.bin: kernels/%.asm kernels/q8_1_inline.inc $(ROOT)/toolchain/isa/rdna
 	nasm $(NASM_INC) -Wall -Werror -I kernels -f bin $< -o $@
 
 ifeq ($(PF),1)
-$(BUILD)/.qsa_stamp: $(wildcard $(Q4CTX)/qsa_*.s $(Q4CTX)/qsa_*.inc) $(Q4CTX)/gfx12_asm.py $(Q4CTX)/build_qsa.sh $(BUILD)/.cfg_QSA_KV_F16 | $(BUILD)
+$(BUILD)/.qsa_stamp: $(wildcard $(Q4CTX)/qsa_*.s $(Q4CTX)/qsa_*.inc) $(Q4CTX)/gen_qsa_attn_pf_i8.py $(Q4CTX)/gfx12_asm.py $(Q4CTX)/build_qsa.sh $(BUILD)/.cfg_QSA_KV_F16 | $(BUILD)
 	@test -n "$(LLVM)" || { echo "PF=1 requires LLVM (llvm-mc/ld.lld/llvm-objdump); pass LLVM=<dir> or PF=0" >&2; exit 1; }
 	MCPU=gfx1201 QSA_KV_F16=$(QSA_KV_F16) LLVM=$(LLVM) OUT=$(CURDIR)/$(BUILD)/qsa bash $(Q4CTX)/build_qsa.sh
 	cp $(BUILD)/qsa/k_qsa_*.bin $(BUILD)/

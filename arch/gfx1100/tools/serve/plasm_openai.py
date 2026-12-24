@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# See LICENSE in the repository root.
+
 """plasm_openai.py: OpenAI-compatible HTTP front for Plasm's persistent serve engine (qwen4_kfd built with
 build_qwen4.sh SERVE=1). Python stdlib only.
 
@@ -143,8 +147,9 @@ class Utf8Stream:
 
 
 class Engine:
-    def __init__(self, path):
+    def __init__(self, path, wmma_i8=False):
         self.path = path
+        self.wmma_i8 = bool(wmma_i8)
         self.lock = threading.Lock()
         self.p = None
         self.max_total = 0
@@ -153,7 +158,12 @@ class Engine:
 
     def start(self):
         self.ready = False
-        self.p = subprocess.Popen([self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        env = os.environ.copy()
+        if self.wmma_i8:
+            env["PLASM_WMMA_I8"] = "1"
+        self.p = subprocess.Popen(
+            [self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
+        )
         t0 = time.monotonic()
         for raw in self.p.stdout:
             line = raw.decode(errors="replace").rstrip("\n")
@@ -213,7 +223,7 @@ class App:
     def __init__(self, a):
         self.a = a
         self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine)
+        self.eng = Engine(a.engine, wmma_i8=getattr(a, "wmma_i8", False))
 
     def prepare(self, body, chat):
         if chat:
@@ -467,6 +477,12 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18563)
     ap.add_argument("--model-id", default="qwen4-35b-a3b-plasm")
+    ap.add_argument(
+        "--wmma-i8",
+        action="store_true",
+        default=os.environ.get("PLASM_WMMA_I8", "0") == "1",
+        help="enable opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+    )
     a = ap.parse_args()
     Handler.app = App(a)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
