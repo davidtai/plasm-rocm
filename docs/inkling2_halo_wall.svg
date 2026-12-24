@@ -142,10 +142,10 @@
   <text x="917" y="349" fill="#cbd5e1" font-size="10">llama Greedy (N=16 505s)</text>
   <line x1="628" y1="362" x2="646" y2="362" stroke="#fbbf24" stroke-width="2.5" stroke-dasharray="5,4"/>
   <circle cx="637" cy="362" r="3" fill="#fbbf24"/>
-  <text x="652" y="365" fill="#cbd5e1" font-size="10">Plasm Card (N=16 226s)</text>
+  <text x="652" y="365" fill="#cbd5e1" font-size="10">Plasm Card (N=16 197s)</text>
   <line x1="893" y1="362" x2="911" y2="362" stroke="#a78bfa" stroke-width="2.5"/>
   <circle cx="902" cy="362" r="3" fill="#a78bfa"/>
-  <text x="917" y="365" fill="#cbd5e1" font-size="10">Plasm Greedy (N=16 217s)</text>
+  <text x="917" y="365" fill="#cbd5e1" font-size="10">Plasm Greedy (N=16 184s)</text>
   <line x1="666" y1="596.0" x2="1146" y2="596.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
   <text x="659" y="599.5" fill="#94a3b8" font-size="10" text-anchor="end">10s</text>
   <line x1="666" y1="538.1" x2="1146" y2="538.1" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
@@ -174,19 +174,19 @@
   <circle cx="906.0" cy="457.3" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
   <circle cx="1012.0" cy="423.7" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
   <circle cx="1118.0" cy="389.3" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
-  <polyline fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="5,4" points="694.0,576.1 800.0,526.8 906.0,497.5 1012.0,465.7 1118.0,431.7"/>
+  <polyline fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="5,4" points="694.0,576.1 800.0,539.0 906.0,506.0 1012.0,473.5 1118.0,438.8"/>
   <circle cx="694.0" cy="576.1" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
-  <circle cx="800.0" cy="526.8" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
-  <circle cx="906.0" cy="497.5" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
-  <circle cx="1012.0" cy="465.7" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
-  <circle cx="1118.0" cy="431.7" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
-  <polygon fill="url(#areaMain)" points="694.0,596.0 694.0,574.7 800.0,529.2 906.0,500.2 1012.0,469.0 1118.0,433.9 1118.0,596.0"/>
-  <polyline fill="none" stroke="#a78bfa" stroke-width="2.8" points="694.0,574.7 800.0,529.2 906.0,500.2 1012.0,469.0 1118.0,433.9"/>
-  <circle cx="694.0" cy="574.7" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
-  <circle cx="800.0" cy="529.2" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
-  <circle cx="906.0" cy="500.2" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
-  <circle cx="1012.0" cy="469.0" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
-  <circle cx="1118.0" cy="433.9" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="800.0" cy="539.0" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="906.0" cy="506.0" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1012.0" cy="473.5" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1118.0" cy="438.8" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <polygon fill="url(#areaMain)" points="694.0,596.0 694.0,574.9 800.0,541.7 906.0,508.5 1012.0,476.9 1118.0,442.4 1118.0,596.0"/>
+  <polyline fill="none" stroke="#a78bfa" stroke-width="2.8" points="694.0,574.9 800.0,541.7 906.0,508.5 1012.0,476.9 1118.0,442.4"/>
+  <circle cx="694.0" cy="574.9" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="800.0" cy="541.7" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="906.0" cy="508.5" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1012.0" cy="476.9" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1118.0" cy="442.4" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
   <rect x="34" y="644" width="1132" height="288" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
   <text x="54" y="668" fill="#f8fafc" font-size="13" font-weight="700">Official 16K Standard Cell (A B B A A B, p01/p14/p21, max_tokens=1024, Greedy &amp; Card)</text>
   <text x="54" y="692" fill="#94a3b8" font-size="10.5" font-weight="700" text-anchor="start">Arm / Prompt</text>

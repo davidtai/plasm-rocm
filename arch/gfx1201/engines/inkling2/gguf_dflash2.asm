@@ -174,12 +174,14 @@ df2_sort_kidx:      resd DF2_SEL_TOPK           ; original k in 0..15
 df2_sort_cids:      resd DF2_SEL_TOPK           ; token id for tie-break
 df2_sort_probs:     resq DF2_SEL_TOPK           ; FP64 weights
 df2_chosen_conf:    resd DF2_N_DRAFT            ; F32[7] chosen token softmax prob
+df2_walk_n_steps:   resd 1                      ; 0 -> default DF2_N_DRAFT (7), else 1..7
 
 section .text
 global df2_load_model
 global df2_select_walk
 global df2_select_walk_sample
 global df2_chosen_conf
+global df2_walk_n_steps
 
 df2_fatal:
     push rdi
@@ -1073,7 +1075,12 @@ df2_select_walk_sample:
     xor ebp,ebp                 ; p = 0..6
 
 .pos_lp:
-    cmp ebp,DF2_N_DRAFT
+    mov eax,[df2_walk_n_steps]
+    test eax,eax
+    jnz .pos_lim_ok
+    mov eax,DF2_N_DRAFT
+.pos_lim_ok:
+    cmp ebp,eax
     jae .walk_done
 
     mov r9,rbp

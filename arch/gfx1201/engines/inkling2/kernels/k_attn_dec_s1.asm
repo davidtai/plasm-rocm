@@ -27,11 +27,12 @@
 ;   +0x48 u32 B
 ;   +0x4C u32 n_chunks
 ;   +0x50 u32 chunk_len
-;   +0x54 u32 flags         (bit 0: is_swa, bit 1: cb_per_row, bit 2: grp8_wg)
+;   +0x54 u32 flags         (bit 0: is_swa, bit 1: cb_per_row, bit 2: grp8_wg,
+;                            bit 3: cb_spec_grp with K=(flags>>8)&15 per group)
 ;
 ; Launch:
 ;   block_x   = 96 (3 Wave32s, 1 per Q head sharing kv_h)
-;   n_groups  = (flags & 2) ? B : ((flags & 4) ? ((B + 7) >> 3) : ((B + 3) >> 2))
+;   n_groups  = (flags & 8) ? M : ((flags & 2) ? B : ((flags & 4) ? ((B + 7) >> 3) : ((B + 3) >> 2)))
 ;   grid_x    = n_groups * 8 * n_chunks * 96
 ;   lds_bytes = 0 (6144 B static in descriptor)
 ;   tgid      = (grp * n_chunks + chunk) * 8 + kv_h
@@ -549,6 +550,20 @@ times (256 - 64) db 0
     R4_S_BRANCH          .grp_ok
 
 .ss_grp:
+    R4_S_AND_B32         40, 27, R_IMM(8)
+    R4_S_CMP_EQ_U32      40, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .ss_grp_nospec
+    R4_S_LSHR_B32        40, 27, R_IMM(8)
+    R4_S_AND_B32         40, 40, R_IMM(15)          ; K in 1..8
+    R4_S_MUL_I32         30, 30, 40                 ; tok_base = grp * K
+    R4_S_CMP_LT_U32      30, 24
+    R4_S_CBRANCH_SCC0    .done
+    R4_S_SUB_CO_U32      23, 24, 30
+    R4_S_CMP_LT_U32      23, 40
+    R4_S_CBRANCH_SCC1    .grp_ok
+    R4_S_MOV_B32         23, 40
+    R4_S_BRANCH          .grp_ok
+.ss_grp_nospec:
     R4_S_AND_B32         40, 27, R_IMM(4)
     R4_S_CMP_EQ_U32      40, R_IMM(0)
     R4_S_CBRANCH_SCC1    .ss_grp4
@@ -574,7 +589,7 @@ times (256 - 64) db 0
     R4_S_OR_B32          41, 20, 21
     R4_S_CMP_EQ_U32      41, R_IMM(0)
     R4_S_CBRANCH_SCC1    .slot_ready
-    R4_S_AND_B32         41, 27, R_IMM(2)
+    R4_S_AND_B32         41, 27, R_IMM(10)          ; cb_per_row (2) or cb_spec_grp (8)
     R4_S_CMP_EQ_U32      41, R_IMM(0)
     R4_S_CBRANCH_SCC1    .slot_ld
     R4_S_LSHL_B32        40, 30, R_IMM(2)

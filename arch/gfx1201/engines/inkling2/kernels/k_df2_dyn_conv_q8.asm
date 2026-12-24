@@ -96,8 +96,9 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     6, R_VSRC(6), 7
     R4_V_MUL_F32_E32     5, R_VSRC(5), 6            ; v5 = acc
 
-    ; Tap 1 if t > 0
-    R4_S_CMP_EQ_U32      28, R_IMM(0)
+    ; Tap 1 if (t & 7) > 0 (supports batched M x 8-token DFlash-2 blocks); keep s20 = row_off
+    R4_S_AND_B32         21, 28, R_IMM(7)
+    R4_S_CMP_EQ_U32      21, R_IMM(0)
     R4_S_CBRANCH_SCC1    .skip_tap1
 
     R4_S_MOV_B32_LIT     21, 9216

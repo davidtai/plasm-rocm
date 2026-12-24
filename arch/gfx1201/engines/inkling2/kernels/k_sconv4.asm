@@ -16,10 +16,13 @@
 ;   +0x38 u32 B
 ;   +0x3C u32 C           (1024 or 2304)
 ;   +0x40 u32 in_stride   (bytes per row of in_f32)
-;   +0x44 u32 flags       (bit0=dyn, bit1=write_state, bit2=cb_per_row, bit3=save_hist8)
-;   +0x48 u64 hist_out    (F32[C, 8] scratch when flags&8 != 0, else 0)
+;   +0x44 u32 flags       (bit0=dyn, bit1=write_state, bit2=cb_per_row, bit3=save_hist8,
+;                          bit4=cb_spec_grp with K=(flags>>8)&15 consecutive tokens/group)
+;   +0x48 u64 hist_out    (F32[C, 8] scratch when flags&8 != 0, else 0;
+;                          +grp*0x9C0000 per group when flags&16 != 0)
 ;
 ; Launch (block_x = 256, lds_bytes = 0):
+;   flags & 16 != 0:               grid_x = M * C (M groups of K tokens)
 ;   flags & 4 != 0:                grid_x = B * C
 ;   flags & 4 == 0, (flags&8 || B<=16): grid_x = C
 ;   flags & 4 == 0, !(flags&8) && B>16: grid_x = ((B + 31) >> 5) * C
@@ -64,7 +67,7 @@ times (256 - 64) db 0
     R4_S_AND_B32         31, 21, R_IMM(1)           ; s31 = has_dyn
 
     ; Decode (t_start=s22, t_end=s23, c_chunk=s24, slot=s25, write_st=s35, init_st=s36)
-    R4_S_AND_B32         26, 21, R_IMM(4)
+    R4_S_AND_B32         26, 21, R_IMM(20)          ; cb_per_row (4) or cb_spec_grp (16)
     R4_S_CMP_EQ_U32      26, R_IMM(0)
     R4_S_CBRANCH_SCC0    .div_tgid                  ; CB mode needs divmod(tgid, n_chunks)
 
@@ -118,6 +121,10 @@ times (256 - 64) db 0
     R4_S_BRANCH          .div_lp
 
 .div_done:
+    R4_S_AND_B32         26, 21, R_IMM(16)
+    R4_S_CMP_EQ_U32      26, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .mode_cb_spec
+
     R4_S_AND_B32         26, 21, R_IMM(4)
     R4_S_CMP_EQ_U32      26, R_IMM(0)
     R4_S_CBRANCH_SCC1    .mode_pf_slice
@@ -135,6 +142,33 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      16, 16, 27
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
     R4_S_LOAD_B32        25, 16, 0
+    R4_S_BRANCH          .mode_wait
+
+.mode_cb_spec:
+    ; Batched spec mode: s22 = group (0..M-1), K = (flags >> 8) & 15
+    R4_S_MOV_B32_LIT     26, 0x9C0000               ; 48 * 6656 * 32 B per group hist8
+    R4_S_MUL_I32         26, 22, 26
+    R4_S_ADD_CO_U32      32, 32, 26
+    R4_S_ADD_CO_CI_U32   33, 33, R_IMM(0)
+    R4_S_LSHR_B32        27, 21, R_IMM(8)
+    R4_S_AND_B32         27, 27, R_IMM(15)          ; K in 1..8
+    R4_S_MUL_I32         22, 22, 27                 ; t_start = grp * K
+    R4_S_CMP_LT_U32      22, 18
+    R4_S_CBRANCH_SCC1    .cbs_t_ok
+    R4_S_ENDPGM
+.cbs_t_ok:
+    R4_S_ADD_CO_U32      23, 22, 27                 ; t_end = min(t_start + K, B)
+    R4_S_CMP_LT_U32      18, 23
+    R4_S_CBRANCH_SCC0    .cbs_te_ok
+    R4_S_MOV_B32         23, 18
+.cbs_te_ok:
+    R4_S_MOV_B32         35, R_IMM(0)               ; write_st = 0 (committed later)
+    R4_S_MOV_B32         36, R_IMM(1)               ; init_st = 1
+    R4_S_MOV_B32         37, R_IMM(0)               ; eager_st = 0
+    R4_S_LSHL_B32        27, 22, R_IMM(2)
+    R4_S_ADD_CO_U32      16, 16, 27
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_S_LOAD_B32        25, 16, 0                  ; slot = slot_ids[t_start]
     R4_S_BRANCH          .mode_wait
 
 .mode_pf_slice:
@@ -243,6 +277,9 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .scale_ok
     R4_V_MOV_B32_LIT     15, F32_INV_3
 .scale_ok:
+
+    ; Save t_base in s45 for relative hist8 index (t - t_base)
+    R4_S_MOV_B32         45, 22
 
     ; Advance row pointers to t_start (s26 = C * 4)
     R4_S_LSHL_B32        26, 19, R_IMM(2)
@@ -357,8 +394,9 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      34, R_IMM(0)
     R4_S_CBRANCH_SCC1    .s4_no_hist
     R4_V_LSHLREV_B32_E32 6, R_IMM(5), 1             ; c * 32
-    R4_S_LSHL_B32        29, 22, R_IMM(2)           ; t * 4
-    R4_V_ADD_NC_U32_E32  6, 29, 6                   ; c * 32 + t * 4
+    R4_S_SUB_CO_U32      29, 22, 45                 ; t - t_base
+    R4_S_LSHL_B32        29, 29, R_IMM(2)           ; (t - t_base) * 4
+    R4_V_ADD_NC_U32_E32  6, 29, 6                   ; c * 32 + (t - t_base) * 4
     R4_GLOBAL_STORE_B32  6, 16, 32, 0
     R4_GLOBAL_STORE_B32  6, 17, 32, 4
     R4_GLOBAL_STORE_B32  6, 18, 32, 8
@@ -410,8 +448,9 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      34, R_IMM(0)
     R4_S_CBRANCH_SCC1    .no_hist
     R4_V_LSHLREV_B32_E32 21, R_IMM(5), 1            ; c * 32
-    R4_S_LSHL_B32        29, 22, R_IMM(2)           ; t * 4
-    R4_V_ADD_NC_U32_E32  21, 29, 21                 ; c * 32 + t * 4
+    R4_S_SUB_CO_U32      29, 22, 45                 ; t - t_base
+    R4_S_LSHL_B32        29, 29, R_IMM(2)           ; (t - t_base) * 4
+    R4_V_ADD_NC_U32_E32  21, 29, 21                 ; c * 32 + (t - t_base) * 4
     R4_GLOBAL_STORE_B32  21, 6, 32, 0
 .no_hist:
 
