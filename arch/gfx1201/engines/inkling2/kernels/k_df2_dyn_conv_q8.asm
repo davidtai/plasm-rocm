@@ -31,7 +31,7 @@ bits 64
 %include "rdna4_gfx12.inc"
 %include "q8_1_inline.inc"
 
-RDNA4_KERNEL_DESC 256, 56, 0, 28, 0, 0x80
+RDNA4_KERNEL_DESC 256, 64, 0, 28, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid (0 .. B*9 - 1)

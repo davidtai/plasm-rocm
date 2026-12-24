@@ -792,6 +792,8 @@ ik_spec_verify_block:
     jmp .store_bonus
 
 .bonus_gpu:
+    mov rax,0x9E3779B97F4A7C15
+    add [rbp + SampParams.rng_state],rax
     mov eax,[r15 + SampRowMeta.sampled_tok]
     jmp .store_bonus
 

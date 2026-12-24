@@ -109,6 +109,9 @@
 %ifndef IK_MAX_SLOTS
 %define IK_MAX_SLOTS        8
 %endif
+%if IK_MAX_SLOTS > 16
+%fatal "IK_MAX_SLOTS > 16 exceeds ACT_LM_LOGITS[16] and cb_spec_slots[16]"
+%endif
 %ifndef IK_MAX_SEQ
 %define IK_MAX_SEQ          131072          ; 128K default for CLI; CB overrides to 32768
 %endif

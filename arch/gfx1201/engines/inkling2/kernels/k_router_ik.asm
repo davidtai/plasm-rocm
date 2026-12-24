@@ -26,10 +26,10 @@ times (256 - 64) db 0
 %macro ROUTER_MERGE 0
     R4_V_CMP_LT_F32_E32  R_VSRC(6), 10              ; v6 < v10
     R4_S_MOV_B32         16, S_VCC_LO
-    R4_V_CMP_LT_F32_E32  R_VSRC(10), 6              ; v10 < v6
-    R4_S_OR_B32          17, 16, S_VCC_LO           ; v6 != v10
+    R4_V_CMP_EQ_F32_E32  R_VSRC(6), 10              ; v6 == v10 (ordered)
+    R4_S_MOV_B32         17, S_VCC_LO
     R4_V_CMP_GT_U32_E32  R_VSRC(7), 11              ; v7 > v11
-    R4_S_AND_NOT1_B32    17, S_VCC_LO, 17
+    R4_S_AND_B32         17, S_VCC_LO, 17
     R4_S_OR_B32          S_VCC_LO, 16, 17
     R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 10
     R4_V_CNDMASK_B32_E32 7, R_VSRC(7), 11

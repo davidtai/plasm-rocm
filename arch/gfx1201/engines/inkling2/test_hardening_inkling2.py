@@ -308,7 +308,7 @@ def main():
         print("\n=== TEST 3: CB Server Handshake, N=1..8 Batch Invariance, CANCEL, Bad Frames, Sampling ===")
         cb = RawCBClient(args.cb, ["--model", args.model, "--dspark", args.dspark], model_dir=args.model_dir)
         try:
-            assert cb.max_slots == 8 and cb.max_ctx > 0, f"Bad handshake C={cb.max_ctx} S={cb.max_slots}"
+            assert cb.max_slots >= 8 and cb.max_ctx > 0, f"Bad handshake C={cb.max_ctx} S={cb.max_slots}"
             print(f"  3a PASS: handshake C=0x{cb.max_ctx:x} S=0x{cb.max_slots:x}")
 
             # Solo N=1 greedy with DSpark

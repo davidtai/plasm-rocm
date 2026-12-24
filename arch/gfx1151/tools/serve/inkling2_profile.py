@@ -6,6 +6,7 @@ Python stdlib only.
 """
 
 import json
+import math
 
 EFFORT_MAP = {
     "none": 0.0,
@@ -27,6 +28,8 @@ ROLE_TOKEN = {
 
 def _emit_effort(reasoning_effort, bad_req_cls=ValueError):
     eff = 0.9 if reasoning_effort is None else reasoning_effort
+    if isinstance(eff, bool):
+        raise bad_req_cls(f"Invalid reasoning_effort: {eff}")
     if isinstance(eff, str):
         key = eff.strip()
         if key not in EFFORT_MAP:
@@ -37,7 +40,7 @@ def _emit_effort(reasoning_effort, bad_req_cls=ValueError):
             num = float(eff)
         except (TypeError, ValueError) as exc:
             raise bad_req_cls(f"Invalid reasoning_effort: {eff}") from exc
-    if num < 0.0 or num > 0.99:
+    if not math.isfinite(num) or num < 0.0 or num > 0.99:
         raise bad_req_cls("reasoning_effort must be in [0.0, 0.99]")
     num_s = "0" if num == 0.0 else str(num)
     return f"<|message_system|><|content_text|>Thinking effort level: {num_s}<|end_message|>"

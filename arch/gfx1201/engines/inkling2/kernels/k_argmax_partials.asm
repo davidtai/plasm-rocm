@@ -23,12 +23,12 @@ times (256 - 64) db 0
 
 ; Compare (v1, v2) against candidate (v5, v6); replace when v5 > v1 or (v5 == v1 && v6 < v2).
 %macro ARGMAX_MERGE 0
-    R4_V_CMP_LT_F32_E32  R_VSRC(1), 5               ; v1 < v5
+    R4_V_CMP_LT_F32_E32  R_VSRC(1), 5               ; v1 < v5 (ordered)
     R4_S_MOV_B32         15, S_VCC_LO
-    R4_V_CMP_LT_F32_E32  R_VSRC(5), 1               ; v5 < v1
-    R4_S_OR_B32          16, 15, S_VCC_LO           ; v1 != v5
+    R4_V_CMP_EQ_F32_E32  R_VSRC(1), 5               ; v1 == v5 (ordered; false on NaN)
+    R4_S_MOV_B32         16, S_VCC_LO
     R4_V_CMP_GT_U32_E32  R_VSRC(2), 6               ; v2 > v6
-    R4_S_AND_NOT1_B32    16, S_VCC_LO, 16           ; (v1 == v5) && (v6 < v2)
+    R4_S_AND_B32         16, S_VCC_LO, 16           ; (v1 == v5) && (v6 < v2)
     R4_S_OR_B32          S_VCC_LO, 15, 16
     R4_V_CNDMASK_B32_E32 1, R_VSRC(1), 5
     R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 6

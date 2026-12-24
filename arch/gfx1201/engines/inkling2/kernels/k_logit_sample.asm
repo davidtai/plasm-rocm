@@ -419,7 +419,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         53, 56                     ; hi = q1
 .tk_nxt:
     R4_S_ADD_CO_U32      54, 54, R_IMM(1)
-    R4_S_CMP_LT_U32      54, R_IMM(16)
+    R4_S_CMP_LT_U32      54, R_IMM(18)
     R4_S_CBRANCH_SCC1    .tk_lp
 
 .tk_fin:
@@ -775,7 +775,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         53, 56
 .tp_nxt:
     R4_S_ADD_CO_U32      54, 54, R_IMM(1)
-    R4_S_CMP_LT_U32      54, R_IMM(16)
+    R4_S_CMP_LT_U32      54, R_IMM(18)
     R4_S_CBRANCH_SCC1    .tp_lp
 
 .tp_fin:

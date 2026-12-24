@@ -2223,15 +2223,20 @@ inkling2_forward:
 .lm_sample_single:
 %endif
     ; Single-slot sampling (R = lm_B <= 8 rows sharing g_cur_samp)
+    ; XOR with an independent domain constant so GPU k_logit_sample draws never collide
+    ; with CPU ik_spec_verify_block acceptance uniforms derived from SampParams.rng_state.
     mov rbx,[g_cur_samp]
     mov rdx,[g_arena]
     mov rax,[rbx + SampParams.rng_state]
     mov r10,0x9E3779B97F4A7C15
+    mov r8,0x6A09E667F3BCC908
     xor ecx,ecx
 .srng_lp:
     cmp ecx,r12d
     jae .srng_done
-    mov [rdx + ARENA_SAMP_RNG + rcx*8],rax
+    mov r9,rax
+    xor r9,r8
+    mov [rdx + ARENA_SAMP_RNG + rcx*8],r9
     add rax,r10
     inc ecx
     jmp .srng_lp
@@ -3823,7 +3828,7 @@ cb_spec_df2_round:
     push r13
     push r14
     push r15
-    sub rsp,48
+    sub rsp,56
 
     mov [rsp+0],edi             ; M
     mov [rsp+4],esi             ; any_sampled
@@ -4363,7 +4368,10 @@ cb_spec_df2_round:
 .bs_vp_tok_ok:
     cmp dword [rsp+4],0
     je .bs_vp_ns
-    mov [rdx + ARENA_SAMP_RNG + r9*8],r11
+    mov rsi,0x6A09E667F3BCC908
+    mov rax,r11
+    xor rax,rsi
+    mov [rdx + ARENA_SAMP_RNG + r9*8],rax
     add r11,r10
     xor eax,eax
     cmp ecx,[rsp+12]
@@ -4692,7 +4700,7 @@ cb_spec_df2_round:
     jmp .bs_em_g
 
 .bs_ret:
-    add rsp,48
+    add rsp,56
     pop r15
     pop r14
     pop r13
@@ -5276,7 +5284,9 @@ run_cb_server:
     test r12d,r12d
     jz .sched_loop
 
-    ; Priority 3a: Batched DFlash-2 speculative decode when M >= 2 synced slots have room
+    ; Priority 3a: Batched DFlash-2 speculative decode when M >= 2 synced slots have room.
+    ; If any slot is ineligible (e.g. rem == 1 at asymmetric completion), service only the
+    ; ineligible subset in plain decode so surviving synced slots stay in batched DFlash-2.
     cmp dword [g_spec_mode],2
     jne .cb_plain_dec
     cmp r12d,2
@@ -5284,25 +5294,47 @@ run_cb_server:
     cmp r12d,16
     ja .cb_plain_dec
     xor ecx,ecx
+    xor r8d,r8d                 ; n_non_elig
+    xor r9d,r9d                 ; any_sampled among non-eligible slots
 .chk_bspec:
     cmp ecx,r12d
-    jae .do_cb_bspec
+    jae .chk_bspec_done
     mov eax,[b_row_slot + rcx*4]
     mov [cb_spec_slots + rcx*4],eax
     imul rdx,rax,CBSlot_size
     lea rbp,[cb_slots + rdx]
     cmp dword [rbp + CBSlot.spec_synced],0
-    je .cb_plain_dec
+    je .bspec_non_elig
     mov eax,[rbp + CBSlot.pos]
     add eax,IK_SPEC_BLOCK
     cmp eax,IK_MAX_TOTAL
-    ja .cb_plain_dec
+    ja .bspec_non_elig
     mov eax,[rbp + CBSlot.max_new]
     sub eax,[rbp + CBSlot.emitted]
     cmp eax,2
-    jb .cb_plain_dec
+    jb .bspec_non_elig
     inc ecx
     jmp .chk_bspec
+.bspec_non_elig:
+    mov eax,[b_tok_ids + rcx*4]
+    mov [b_tok_ids + r8*4],eax
+    mov eax,[b_row_pos + rcx*4]
+    mov [b_row_pos + r8*4],eax
+    mov eax,[b_row_slot + rcx*4]
+    mov [b_row_slot + r8*4],eax
+    cmp dword [rbp + CBSlot.temp],0
+    je .bspec_ne_ns
+    mov r9d,1
+.bspec_ne_ns:
+    inc r8d
+    inc ecx
+    jmp .chk_bspec
+.chk_bspec_done:
+    test r8d,r8d
+    jz .do_cb_bspec
+    mov r12d,r8d
+    mov r13d,r9d
+    jmp .cb_plain_dec
 .do_cb_bspec:
     mov edi,r12d
     mov esi,r13d
