@@ -259,6 +259,8 @@ opt_min_p:      db '--min-p',0
 opt_seed:       db '--seed',0
 opt_no_vcut:    db '--no-verify-cut',0
 opt_max_draft:  db '--max-draft',0
+opt_wmma_i8:    db '--wmma-i8',0
+env_wmma_i8:    db 'PLASM_WMMA_I8=',0
 m_banner:       db '=== INKLING-2-MINI PURE-NASM ZERO-LIBC /dev/kfd ENGINE ===',10,0
 m_fail:         db 'INKLING2-KFD FAIL code=0x',0
 m_nl:           db 10,0
@@ -340,6 +342,9 @@ INCBIN_K bk_df2_swiglu_q8,      "build/k_df2_swiglu_q8.bin"
 INCBIN_K bk_df2_topk16_s1,      "build/k_df2_topk16_s1.bin"
 INCBIN_K bk_df2_topk16_s2,      "build/k_df2_topk16_s2.bin"
 INCBIN_K bk_embed_toks,         "build/k_embed_toks.bin"
+INCBIN_K bk_attn_wmma_pf_i8,    "build/k_attn_wmma_pf_i8.bin"
+INCBIN_K bk_q8_wmma_b16_i8,     "build/k_q8_wmma_b16_i8.bin"
+INCBIN_K bk_head_screen_2bit_i8,"build/k_head_screen_2bit_ik_i8.bin"
 
 section .bss
 align 16
@@ -376,7 +381,7 @@ cli_no_vcut:    resd 1          ; 0 = adaptive verify-cut ON (default), 1 = fixe
 cli_max_draft:  resd 1          ; 0 -> default IK_N_DRAFT (7), else 1..7
 g_last_n_draft: resd 1          ; actual draft tokens verified in last spec_run_round
 g_pend_conv_n:  resd 1          ; >0: chain dispatch_sconv4_commit inside spec_inject_taps
-_pad_c0:        resd 1
+g_wmma_i8:      resd 1          ; 1 = opt-in INT8 WMMA path (--wmma-i8 / PLASM_WMMA_I8=1)
 cli_samp:       resb SampParams_size
 cli_draft_rng:  resq 1
 cli_seed_val:   resq 1
@@ -690,6 +695,23 @@ dispatch_q8_mm_add:
     mov [r9+0x24],r10d
     mov [r9+0x28],r11d
     mov dword [r9+0x2C],1       ; bit 0 = accum_add (y += dot)
+    cmp dword [g_wmma_i8],0
+    je .add_gemv
+    cmp ebx,4
+    jb .add_gemv
+    cmp ebx,16
+    ja .add_gemv
+    test ecx,63
+    jnz .add_gemv
+    test r8d,31
+    jnz .add_gemv
+    mov eax,ecx
+    shr eax,6
+    shl eax,7
+    ENQ_REG KSLOT_Q8_WMMA_B16_I8, eax, 128, 0, 1
+    pop rbx
+    ret
+.add_gemv:
     lea eax,[ecx + 15]
     shr eax,4
     shl eax,7
@@ -716,6 +738,23 @@ dispatch_q8_mm_b:
     mov [r9+0x28],r11d
     mov dword [r9+0x2C],0
     mov r10d,eax
+    cmp dword [g_wmma_i8],0
+    je .q8_def_path
+    cmp ebx,4
+    jb .q8_def_path
+    cmp ebx,16
+    ja .q8_def_path
+    test ecx,63
+    jnz .q8_def_path
+    test r8d,31
+    jnz .q8_def_path
+    mov eax,ecx
+    shr eax,6
+    shl eax,7
+    ENQ_REG KSLOT_Q8_WMMA_B16_I8, eax, 128, 0, r10d
+    pop rbx
+    ret
+.q8_def_path:
     cmp ebx,IK_MAX_B
     ja .use_pf
     lea eax,[ecx + 15]
@@ -1405,7 +1444,12 @@ run_layer:
     add eax,31
     shr eax,5
     imul eax,eax,1536
+    cmp dword [g_wmma_i8],0
+    jne .attn_pf_i8
     ENQ_REG KSLOT_ATTN_WMMA_PF, eax, 192, 12288, 1
+    jmp .attn_oproj
+.attn_pf_i8:
+    ENQ_REG KSLOT_ATTN_WMMA_PF_I8, eax, 192, 12288, 1
 
     ; 8. Attention O-proj + post-conv + conditional residual
 .attn_oproj:
@@ -2072,7 +2116,13 @@ inkling2_forward:
     mov dword [r9+0x24],IK_LM_CHUNKS
     mov [r9+0x28],r12d
     mov dword [r9+0x2C],IK_D_Q8_BYTES
+    cmp dword [g_wmma_i8],0
+    jne .lm_scr_i8
     ENQ_REG KSLOT_HEAD_SCREEN_2BIT, (IK_LM_CHUNKS * 128), 128, 2048, 1
+    jmp .lm_scr_done
+.lm_scr_i8:
+    ENQ_REG KSLOT_HEAD_SCREEN_2BIT_I8, (IK_LM_CHUNKS * 128), 128, 2048, 1
+.lm_scr_done:
 
     ; Stage 2: k_head_pick_toph_ik
     ALLOC_KA r9
@@ -5736,6 +5786,38 @@ _start:
     mov dword [cli_samp + SampParams.top_k],0
     mov dword [cli_samp + SampParams.min_p],0
     mov qword [cli_seed_val],0
+    mov dword [g_wmma_i8],0
+
+    ; Parse PLASM_WMMA_I8=1/0 from envp (after argv[argc] NULL)
+    lea r14,[r13 + r12*8 + 8]
+.env_lp:
+    mov rdi,[r14]
+    test rdi,rdi
+    jz .env_done
+    lea rsi,[env_wmma_i8]
+    xor ecx,ecx
+.env_cmp:
+    mov al,[rsi + rcx]
+    test al,al
+    jz .env_hit
+    cmp al,[rdi + rcx]
+    jne .env_next
+    inc ecx
+    jmp .env_cmp
+.env_hit:
+    mov al,[rdi + rcx]
+    cmp al,'1'
+    jne .env_chk0
+    mov dword [g_wmma_i8],1
+    jmp .env_next
+.env_chk0:
+    cmp al,'0'
+    jne .env_next
+    mov dword [g_wmma_i8],0
+.env_next:
+    add r14,8
+    jmp .env_lp
+.env_done:
 
     mov rbx,1
 .arg_lp:
@@ -5909,13 +5991,22 @@ _start:
     lea rsi,[opt_max_draft]
     call mp_str_eq
     test eax,eax
-    jz .chk_num
+    jz .chk_wmma_i8
     inc rbx
     cmp rbx,r12
     jae .e_args
     mov rdi,[r13 + rbx*8]
     call parse_u64_zstr
     mov [cli_max_draft],eax
+    inc rbx
+    jmp .arg_lp
+.chk_wmma_i8:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[opt_wmma_i8]
+    call mp_str_eq
+    test eax,eax
+    jz .chk_num
+    mov dword [g_wmma_i8],1
     inc rbx
     jmp .arg_lp
 .chk_num:
@@ -6019,6 +6110,9 @@ _start:
     COPY_K KSLOT_DF2_TOPK16_S1,     bk_df2_topk16_s1,      0x4000
     COPY_K KSLOT_DF2_TOPK16_S2,     bk_df2_topk16_s2,      0x4000
     COPY_K KSLOT_EMBED_TOKS,        bk_embed_toks,         0x4000
+    COPY_K KSLOT_ATTN_WMMA_PF_I8,   bk_attn_wmma_pf_i8,    0x4000
+    COPY_K KSLOT_Q8_WMMA_B16_I8,    bk_q8_wmma_b16_i8,     0x4000
+    COPY_K KSLOT_HEAD_SCREEN_2BIT_I8, bk_head_screen_2bit_i8, 0x4000
 
     mov rdi,ACT_TOTAL_BYTES
     mov rsi,KFD_ALLOC_VRAM_PUBLIC

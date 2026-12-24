@@ -21,7 +21,7 @@ KERNELS := k_rmsnorm_q8 k_attn_res_mix k_loop_ctrl_down k_loop_ctrl_apply \
            k_dspark_rnn_step k_dspark_markov_logits \
            k_df2_concat_q8 k_df2_dyn_conv_q8 k_df2_qk_rope_kv \
            k_df2_noncausal_gqa_q8 k_df2_swiglu_q8 k_df2_topk16_s1 k_df2_topk16_s2 \
-           k_embed_toks
+           k_embed_toks k_attn_wmma_pf_i8 k_q8_wmma_b16_i8 k_head_screen_2bit_ik_i8
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
 CLI_DEFS := -DIK_MAX_SEQ=$(CLI_MAX_SEQ) -DIK_MAX_SLOTS=1 $(EXTRA_DEFS)

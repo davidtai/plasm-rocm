@@ -26,6 +26,9 @@ cd "$B/inkling2"
 WMMA_KERNELS=(
   k_q8_wmma_pf_v2
   k_attn_wmma_pf
+  k_attn_wmma_pf_i8
+  k_q8_wmma_b16_i8
+  k_head_screen_2bit_ik_i8
   k_moe_gu_nvfp4_pf
   k_moe_dn_nvfp4_pf
   k_moe_gu_q5k_pf
