@@ -209,6 +209,13 @@ endstruc
 %if MG_DEC_ML_OFF + MG_DEC_MAX_SPLITS * MG_DEC_MAX_ROWS * 256 > ACT_FFN_GU_BYTES
 %fatal "Split-KV decode ml partials do not fit in ACT_FFN_GU: raise MG_DEC_LOG2_CHUNK"
 %endif
+%else
+%if (32 * MG_DF_BATCH_MAX_B * 16384) > 0x4000000
+%fatal "GFX1151 Split-KV O partials exceed 64 MiB ml_part base"
+%endif
+%if (0x4000000 + 32 * MG_DF_BATCH_MAX_B * 256) > ACT_FFN_GU_BYTES
+%fatal "GFX1151 Split-KV ml partials exceed ACT_FFN_GU_BYTES"
+%endif
 %endif
 
 struc DFLayer

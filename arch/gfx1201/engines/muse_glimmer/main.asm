@@ -282,7 +282,6 @@ cb_pollfd:      resq 1          ; struct pollfd { i32 fd, i16 events, i16 revent
 cb_frame:       resb 48         ; cmd=1 (16B) or cmd=3 (40B) frame header
 cb_active:      resd 1
 cb_eof:         resd 1
-cb_df_rr:       resd 1
 cb_pf_budget:   resd 1          ; prefill rows allowed in this step (MG_PF_CHUNK - decode rows)
 cb_pf_rows:     resd 1          ; prefill rows packed in this step (decode rows follow)
 cb_inj_dec_only: resd 1         ; 1 => mixed step injects only the decode tail rows
@@ -580,13 +579,15 @@ dispatch_q4k_mm_common:
 ; In: rbp = MGLayer*, r12d = B, r15 = g_act, [g_dec_row0] = first row (rows row0..B-1 are
 ;     attended; 0 except for the decode rows of a mixed prefill + decode batch).
 ; Preserves rbx, rbp, r12..r15.
-; -DGFX1151: the same rows through k_gqa_gate_q8 (one wave per (row, Q head), no scratch).
+; -DGFX1151: k_gqa_gate_q8 for max_pos < MG_VERIFY_COOP_MIN_POS, k_gqa_splitkv_s1/_s2 from 512 on.
 ; ----------------------------------------------------------------------------
 dispatch_dec_attn:
 %ifdef GFX1151
     push rbx
     push r12
+    push r13
     push r14
+    sub rsp,8
     mov r14d,[g_dec_row0]
     sub r12d,r14d               ; rows row0..B-1
     mov r10,[g_arena]
@@ -630,20 +631,21 @@ dispatch_dec_attn:
     mov eax,r12d
     shl eax,10                  ; rows * 32 Q heads * 32 lanes
     ENQ_REG KSLOT_GQA_GATE_Q8, eax, 32, 0, 1
+    add rsp,8
     pop r14
+    pop r13
     pop r12
     pop rbx
     ret
 
 .g11_splitkv:
-    mov ecx,4                   ; n_splits = 16 for SWA or global < 8192
+    mov r13d,4                  ; n_splits = 16 for SWA or global < 8192
     cmp dword [rbp + MGLayer.is_swa],0
     jne .g11_skv_go
     cmp ebx,8192
     jb .g11_skv_go
-    mov ecx,5                   ; n_splits = 32 for global >= 8192
+    mov r13d,5                  ; n_splits = 32 for global >= 8192
 .g11_skv_go:
-    push rcx
     ALLOC_KA r9
     lea rax,[r15 + ACT_FFN_GU]
     mov [r9+0x00],rax           ; O_part
@@ -664,17 +666,18 @@ dispatch_dec_attn:
 .g11_sb_skv:
     mov [r9+0x2C],edx
     mov [r9+0x30],r12d          ; B
-    mov [r9+0x34],ecx           ; log2_splits
+    mov [r9+0x34],r13d          ; log2_splits
     lea rax,[r15 + ACT_FFN_GU + 0x4000000]
     mov [r9+0x38],rax           ; ml_part
     mov eax,r12d
     add eax,7
     shr eax,3                   ; n_rtiles = ceil(B / 8)
     shl eax,9                   ; n_rtiles * 2 * 256
+    mov ecx,r13d
     shl eax,cl                  ; * n_splits
     ENQ_REG KSLOT_GQA_SPLITKV_S1, eax, 256, 16384, 1
 
-    pop rcx
+    mov ecx,r13d
     mov edx,1
     shl edx,cl                  ; n_splits
     ALLOC_KA r9
@@ -693,7 +696,9 @@ dispatch_dec_attn:
     mov eax,r12d
     shl eax,12                  ; B * 32 * 128
     ENQ_REG KSLOT_GQA_SPLITKV_S2, eax, 128, 0, 1
+    add rsp,8
     pop r14
+    pop r13
     pop r12
     pop rbx
     ret
@@ -929,8 +934,11 @@ muse_forward_cb:
     jmp .gqa_done
 
 .gqa_df_verify:
-    ; Batched DFlash-2 verify (g_is_df_verify == 2) dispatches through dispatch_dec_attn
-    ; on both gfx1201 (k_gqa_dec_sk_s1/_s2) and gfx1151 (k_gqa_splitkv_s1/_s2 from 512 on).
+    ; Batched DFlash-2 verify (g_is_df_verify == 2), and all -DGFX1151 verifies, dispatch
+    ; through dispatch_dec_attn so pos0 vs max_pos split thresholds are uniform.
+%ifdef GFX1151
+    jmp .gqa_use_scalar_dec
+%endif
     cmp dword [g_is_df_verify],2
     je .gqa_use_scalar_dec
     ; Single-slot contiguous verify rows use the per-row Split-KV GQA decode kernels at every
@@ -1630,6 +1638,7 @@ dflash_inject_taps_ex:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     mov r12d,edi                ; B
     mov r13d,esi                ; row0 (used when row_idx == 0)
@@ -1738,6 +1747,7 @@ dflash_inject_taps_ex:
     test rax,rax
     js fatal_sync
 
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -2140,6 +2150,7 @@ dflash_draft_batch:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     mov r12d,edi                ; M
     mov r13d,esi                ; K
@@ -2584,6 +2595,7 @@ dflash_draft_batch:
     jmp .bd_walk_lp
 .bd_walk_done:
 
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -3526,7 +3538,9 @@ run_cb_server:
     push rbx
     push rbp
     push r8
+    sub rsp,8
     call cb_emit_tok
+    add rsp,8
     pop r8
     pop rbp
     pop rbx
@@ -3545,12 +3559,14 @@ run_cb_server:
 .bdf_finish_slot:
     mov rdi,rbp
     push rbx
+    sub rsp,8
     call cb_emit_spec
     mov edi,[rbp+CBSlot.req_id]
     mov esi,[rbp+CBSlot.emitted]
     mov dword [rbp+CBSlot.state],SLOT_FREE
     dec dword [cb_active]
     call cb_emit_done
+    add rsp,8
     pop rbx
 
 .bdf_em_m_next:
@@ -3558,8 +3574,6 @@ run_cb_server:
     jmp .bdf_em_m
 
 .got_solo:
-    mov [cb_df_rr],ecx
-
     ; --- DFlash-2 16-token speculative decode block for solo slot ecx (rbp) ---
     push rcx
     push rbp
@@ -3612,18 +3626,30 @@ run_cb_server:
     mov dword [g_save_taps],0
     mov dword [g_want_logits],0
 
+    ; Clamp max verifiable draft count to remaining tokens (matching .bdf_ver_m)
+    mov r13d,[rbp+CBSlot.max_new]
+    sub r13d,[rbp+CBSlot.emitted]
+    dec r13d                    ; max drafts verifiable before hitting max_new
+    cmp r13d,DF_N_DRAFT
+    jbe .df_jmax_ok
+    mov r13d,DF_N_DRAFT
+.df_jmax_ok:
     ; Greedy fast path vs exact lossless coupled rejection sampling!
     cmp dword [rbp+CBSlot.temp],0
     jne .df_reject_sample
 
-    ; Count n_accept (0..DF_N_DRAFT): consecutive matches out_ids[k] == df_draft_ids[k]
+    ; Count n_accept (0..r13d): consecutive matches out_ids[k] == df_draft_ids[k], stop at EOS/EOT
     mov r15,[g_arena]
     add r15,ARENA_OUT_IDS
     xor r12d,r12d               ; r12d = n_accept
 .df_chk_acc:
-    cmp r12d,DF_N_DRAFT
+    cmp r12d,r13d
     jae .df_acc_done
     mov eax,[r15 + r12*4]
+    cmp eax,MG_TOK_EOS
+    je .df_acc_done
+    cmp eax,MG_TOK_EOT
+    je .df_acc_done
     cmp eax,[df_draft_ids + r12*4]
     jne .df_acc_done
     inc r12d
@@ -3631,37 +3657,45 @@ run_cb_server:
 
 .df_reject_sample:
     ; Exact lossless speculative rejection sampling (coupled 1-uniform inverse-CDF!):
-    ;   For k = 0..DF_N_DRAFT-1: sample tok from row k's filtered target dist p_k.
+    ;   For k = 0..r13d-1: sample tok from row k's filtered target dist p_k.
     ;   P(tok == d_k) == p_k(d_k), and P(tok == x | tok != d_k) == p_k(x)/(1-p_k(d_k))!
     ;   Consumes EXACTLY 1 splitmix64 draw per emitted token -> 100% N=1 == N=4 batch invariant!
     mov r15,[g_arena]
     add r15,ARENA_OUT_IDS
     xor r12d,r12d               ; r12d = n_accept
 .df_rs_lp:
-    cmp r12d,DF_N_DRAFT
+    cmp r12d,r13d
     jae .df_rs_bonus
     push rcx
+    sub rsp,8
     mov edi,r12d
     mov rsi,rbp
     call cb_sample_row
+    add rsp,8
     pop rcx
     mov [r15 + r12*4],eax
+    cmp eax,MG_TOK_EOS
+    je .df_acc_done
+    cmp eax,MG_TOK_EOT
+    je .df_acc_done
     cmp eax,[df_draft_ids + r12*4]
     jne .df_acc_done            ; rejected at k: out_ids[0..k] ready, n_accept = k!
     inc r12d
     jmp .df_rs_lp
 .df_rs_bonus:
-    ; All DF_N_DRAFT drafts accepted -> sample bonus token from row DF_N_DRAFT!
+    ; All r13d drafts accepted -> sample bonus token from row r13d
     push rcx
-    mov edi,DF_N_DRAFT
+    sub rsp,8
+    mov edi,r13d
     mov rsi,rbp
     call cb_sample_row
+    add rsp,8
     pop rcx
-    mov [r15 + DF_N_DRAFT*4],eax
+    mov [r15 + r13*4],eax
 .df_acc_done:
     inc dword [rbp+CBSlot.df_attempts]
     add [rbp+CBSlot.df_acc],r12d
-    add dword [rbp+CBSlot.df_dft],DF_N_DRAFT
+    add [rbp+CBSlot.df_dft],r13d
     ; n_emit_max = n_accept + 1 (out_ids[0 .. n_accept] are ALL exact target tokens!)
     ; Inject taps for the accepted positions 0..n_accept into DFlash-2 KV cache!
     ; (ARENA_ROW_META[0..n_accept] still holds exact {pos+k, slot}!)
