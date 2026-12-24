@@ -3773,6 +3773,10 @@ hc_b8_body:
     mov r10d,10240
     call run_gemv_q8_b8
 
+%ifndef HC_UP_MIX
+    cmp dword [g_wmma_i8],0
+    jne .hc_b8_up_i8
+%endif
     ALLOC_KA r9
     lea rdx,[rbx+ACT_CUR]
     mov [r9+0x00],rdx
@@ -3784,6 +3788,39 @@ hc_b8_body:
     lea rdx,[rbx+ACT_XN]
     mov [r9+0x20],rdx
     ENQ KSLOT_HC_UP_MIX_B8, (64*1024), 1024, 3328, 1
+%ifndef HC_UP_MIX
+    jmp .hc_b8_done
+.hc_b8_up_i8:
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_LO_Q8]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_HC_LO_INJ]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],Q4_HC_LR
+    ENQ KSLOT_SCALE_SILU, (8*256), 256, 0, 1
+
+    lea rdi,[rbx+ACT_HC_GATE]
+    mov rsi,r14
+    lea rdx,[rbx+ACT_LO_Q8]
+    mov ecx,Q4_HC_DIM
+    mov r8d,Q4_HC_LR
+    mov r9d,1
+    mov eax,32768
+    mov r10d,320
+    call run_gemv_q8_b8
+
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_CUR]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_XN]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_HC_GATE]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov [r9+0x18],rdx
+    ENQ KSLOT_HC_PRE_MIX, (8*Q4_N_EMBD), 256, 0, 1
+.hc_b8_done:
+%endif
 
     pop r15
     pop r14

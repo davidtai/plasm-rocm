@@ -332,8 +332,8 @@ k_gqa_wmma_pf_i8:
     s_cmp_lt_u32 s19, 16
     s_cbranch_scc0 .Lnot_coop
 
-    s_mov_b32 s28, s54
-    s_mov_b32 s24, s40
+    s_mov_b32 s46, s40                      // min_pos = p0
+    s_mov_b32 s28, s54                      // max_pos = p7
     s_mov_b32 s40, 1
     s_branch .Lcoop_chk_done
 .Lnot_coop:
@@ -453,19 +453,33 @@ k_gqa_wmma_pf_i8:
     s_cbranch_scc1 .Lfallback_path
 
     // ========================================================================
-    // FAST 8-WAVE COOPERATIVE INT8-WMMA PATH
+    // FAST 8-WAVE COOPERATIVE INT8-WMMA PATH (strictly interior tiles only so
+    // V_T_i8 per-dim amax never sees future or out-of-window positions, making
+    // cooperative output bit-identical to fallback regardless of row%8/batch)
     // ========================================================================
+    s_mov_b32 s47, 0                        // s47 = coop_start
     s_cmp_eq_u32 s14, 0
-    s_cbranch_scc1 .Lwg_ts_zero
-    s_cmp_ge_u32 s24, 2048
-    s_cbranch_scc0 .Lwg_ts_zero
-    s_sub_u32 s24, s24, 2047
-    s_lshr_b32 s24, s24, 4
+    s_cbranch_scc1 .Lcoop_enter
+    s_cmp_ge_u32 s28, 2048
+    s_cbranch_scc0 .Lcoop_enter
+    // SWA with max_pos >= 2048: coop_start = align_up_16(max_pos - 2047) = (max_pos - 2032) & ~15
+    s_sub_u32 s47, s28, 2032
+    s_lshr_b32 s47, s47, 4
+    s_lshl_b32 s47, s47, 4
+    // Process any per-wave left SWA boundary tile(s) [align_down_16(s26) .. s47-1] via private LDS
+    s_lshr_b32 s24, s26, 4
     s_lshl_b32 s24, s24, 4
-    s_branch .Lwg_ts_done
-.Lwg_ts_zero:
-    s_mov_b32 s24, 0
-.Lwg_ts_done:
+    s_sub_u32 s48, s47, 1
+    s_cmp_ge_u32 s48, s24
+    s_cbranch_scc1 .Lfb_setup
+.Lswa_left_done:
+    s_barrier
+
+.Lcoop_enter:
+    s_mov_b32 s24, s47
+    s_add_u32 s19, s24, 15
+    s_cmp_ge_u32 s46, s19
+    s_cbranch_scc0 .Lfb_from_coop
 
     // Compute cooperative LDS offsets (see header):
     //   v2   = LDS_K_I8 + m * 144                         (16B-aligned K_i8 WMMA A read)
@@ -506,10 +520,9 @@ k_gqa_wmma_pf_i8:
     v_add_nc_u32_e32 v121, v121, v125       // + t
 
 .Lcoop_loop:
+    // Strictly interior tile: s26 <= t_blk and t_blk + 15 <= s46 <= s20 for all 8 waves
     v_lshrrev_b32_e32 v124, 4, v0
     v_add_nc_u32_e32 v124, s24, v124
-    v_cmp_ge_u32_e32 vcc_lo, s28, v124
-    s_mov_b32 s31, vcc_lo
 
     s_cmp_eq_u32 s14, 0
     s_cbranch_scc1 .Lcoop_nowrap
@@ -520,27 +533,8 @@ k_gqa_wmma_pf_i8:
     v_lshlrev_b32_e32 v125, 4, v125
     v_add_nc_u32_e32 v128, v124, v125
 
-    s_add_u32 s19, s24, 15
-    s_cmp_ge_u32 s28, s19
-    s_cbranch_scc0 .Lcoop_load_part
-
     global_load_b128 v[124:127], v128, s[8:9]
     global_load_b128 v[144:147], v128, s[10:11]
-    s_branch .Lcoop_k_quant
-
-.Lcoop_load_part:
-    v_mov_b32_e32 v124, 0
-    v_mov_b32_e32 v125, 0
-    v_mov_b32_e32 v126, 0
-    v_mov_b32_e32 v127, 0
-    v_mov_b32_e32 v144, 0
-    v_mov_b32_e32 v145, 0
-    v_mov_b32_e32 v146, 0
-    v_mov_b32_e32 v147, 0
-    s_and_saveexec_b32 s32, s31
-    global_load_b128 v[124:127], v128, s[8:9]
-    global_load_b128 v[144:147], v128, s[10:11]
-    s_mov_b32 exec_lo, s32
 
 .Lcoop_k_quant:
     s_waitcnt vmcnt(1)
@@ -713,11 +707,17 @@ k_gqa_wmma_pf_i8:
 
 .Lcoop_next_blk:
     s_add_u32 s24, s24, 16
-    s_cmp_ge_u32 s28, s24
+    s_add_u32 s19, s24, 15
+    s_cmp_ge_u32 s46, s19
     s_cbranch_scc1 .Lcoop_loop
 
     s_barrier
-    s_branch .Lepilogue
+.Lfb_from_coop:
+    // Diagonal right-boundary tile(s) [s24 .. s20] via private 2 KiB LDS (strictly causal)
+    s_mov_b32 s48, s20
+    s_cmp_ge_u32 s20, s24
+    s_cbranch_scc0 .Lepilogue
+    s_branch .Lfb_setup
 
     // ========================================================================
     // BARRIER-FREE FALLBACK PATH (<=1% tail or multi-slot boundary WGs)
@@ -726,6 +726,8 @@ k_gqa_wmma_pf_i8:
 .Lfallback_path:
     s_lshr_b32 s24, s26, 4
     s_lshl_b32 s24, s24, 4
+    s_mov_b32 s48, s20
+.Lfb_setup:
     s_lshl_b32 s32, s17, 11                 // wave_id * 2048
 
     v_lshlrev_b32_e32 v117, 2, v122
@@ -995,8 +997,10 @@ k_gqa_wmma_pf_i8:
     .endr
 
     s_add_u32 s24, s24, 16
-    s_cmp_ge_u32 s20, s24
+    s_cmp_ge_u32 s48, s24
     s_cbranch_scc1 .Lfb_loop
+    s_cmp_eq_u32 s48, s20
+    s_cbranch_scc0 .Lswa_left_done
 
     // ========================================================================
     // PARALLEL 8-WAVE EPILOGUE (Identical to k_gqa_wmma_pf.s)

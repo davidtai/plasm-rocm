@@ -170,6 +170,22 @@ def gen(arch: str, kv16: bool) -> str:
     e("    s_cmp_ge_u32 s30, s17")
     e("    s_cbranch_scc1 .Lexit")
 
+    # Per-pass dense flag s56 and causal bound s57 (fixes boundary pair r0=2050 dense / r1=2051 sparse):
+    #   joint_dense (s28==1): s56 = 1, s57 = r1 (s26)
+    #   split pass  (s28==0): s57 = pos0 + cur_row0, s56 = (((s57 + 1) >> 2) <= 512)
+    e("    s_cmp_eq_u32 s28, 1")
+    e("    s_cbranch_scc0 .Lpass_split_chk")
+    e("    s_mov_b32 s56, 1")
+    e("    s_mov_b32 s57, s26")
+    e("    s_branch .Lpass_mode_done")
+    e(".Lpass_split_chk:")
+    s_add("s57", "s16", "s30")
+    s_add("s31", "s57", "1")
+    e("    s_lshr_b32 s31, s31, 2")
+    e("    s_cmp_le_u32 s31, 512")
+    e("    s_cselect_b32 s56, 1, 0")
+    e(".Lpass_mode_done:")
+
     # Compute per-lane Q/out/gate address for col (0..15):
     #   joint_dense: row_c = (col < 8) ? row0 : row1_clamped; h_c = g*8 + (col & 7)
     #   sparse     : row_c = cur_row0;                        h_c = g*8 + (col & 7)
@@ -257,12 +273,12 @@ def gen(arch: str, kv16: bool) -> str:
     e("    s_mov_b32 s38, 1")                     # first_tile = 1
 
     # Setup tile count & mode:
-    #   joint_dense: n_tiles = (r1 + 16) >> 4 -> s39 (dense contiguous cells 0..r1)
-    #   sparse     : n_tiles = 128 + (tail > 0 ? 1 : 0) -> s39; s[40:41] = sel + cur_row0*4096 + 16
-    e("    s_cmp_eq_u32 s28, 1")
+    #   pass_is_dense (s56==1): n_tiles = (s57 + 16) >> 4 -> s39 (dense contiguous cells 0..s57)
+    #   sparse        (s56==0): n_tiles = 128 + (tail > 0 ? 1 : 0) -> s39; s[40:41] = sel + cur_row0*4096 + 16
+    e("    s_cmp_eq_u32 s56, 1")
     e("    s_cbranch_scc0 .Lsetup_sparse")
-    s_add("s39", "s26", "16")
-    e("    s_lshr_b32 s39, s39, 4")               # ceil((r1+1)/16)
+    s_add("s39", "s57", "16")
+    e("    s_lshr_b32 s39, s39, 4")               # ceil((r_max+1)/16)
     e("    s_mov_b32 s42, 0")                     # cur_r_sparse unused
     e("    s_branch .Lsetup_lds")
 
@@ -321,11 +337,11 @@ def gen(arch: str, kv16: bool) -> str:
     # =========================================================================
     e(".Ltile_lp:")
     # Compute v72 = cell_pos[m] (0..r) and s49 = valid_cell_mask for lane m (0..15)
-    e("    s_cmp_eq_u32 s28, 1")
+    e("    s_cmp_eq_u32 s56, 1")
     e("    s_cbranch_scc0 .Lcell_sparse")
     e("    s_lshl_b32 s50, s48, 4")               # t_blk = tile * 16
     e("    v_add_nc_u32_e32 v72, s50, v2")        # cell_pos = t_blk + m
-    e("    v_cmp_ge_u32_e32 vcc_lo, s26, v72")    # s26 >= v72 (<= r1)
+    e("    v_cmp_ge_u32_e32 vcc_lo, s57, v72")    # s57 >= v72 (<= pass_r_max)
     e("    s_mov_b32 s49, vcc_lo")
     e("    s_branch .Lcell_ready")
 
@@ -554,12 +570,14 @@ def gen(arch: str, kv16: bool) -> str:
         if q > 0:
             for r in range(8):
                 e(f"    v_add_f32_e32 v{64 + r}, v{64 + r}, v{84 + r}")
+    barrier()
 
     # Mask OOB/causal positions:
-    #   joint_dense: keep S[r] iff t_r <= r_c (v6)
-    #   sparse tail: keep S[r] iff t_r < tail (s44)
-    e("    s_cmp_eq_u32 s28, 1")
+    #   pass_is_dense: keep S[r] iff t_r <= r_c (v6)
+    #   sparse tail  : keep S[r] iff t_r < tail (s44)
+    e("    s_cmp_eq_u32 s56, 1")
     e("    s_cbranch_scc0 .Lmask_sparse")
+    e("    s_lshl_b32 s50, s48, 4")               # recompute t_blk (s50 was clobbered by saveexec)
     if is12:
         e("    v_lshlrev_b32_e32 v80, 3, v3")     # half * 8
         e("    v_add_nc_u32_e32 v80, s50, v80")   # t_blk + half * 8
@@ -710,7 +728,7 @@ def gen(arch: str, kv16: bool) -> str:
         vmax_dpp(84, "quad_perm:[2,3,0,1]")
         vmax_dpp(84, "row_xmask:4")
         vmax_dpp(84, "row_xmask:8")
-        e("    v_mul_f32_e32 v85, 0x37818389, v84")   # amax_v / (127 * 255)
+        e("    v_mul_f32_e32 v85, 0x38018388, v84")   # amax_v / (127 * 255)
         e("    s_and_saveexec_b32 s52, s50")
         e(f"    ds_store_b32 v82, v85 offset:{d * 4}")
         e("    s_mov_b32 exec_lo, s52")

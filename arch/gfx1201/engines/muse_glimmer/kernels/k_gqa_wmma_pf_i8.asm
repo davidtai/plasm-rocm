@@ -344,8 +344,8 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      19, R_IMM(16)
     R4_S_CBRANCH_SCC0    .not_coop
 
+    R4_S_MOV_B32         46, 40                     ; s46 = pos_min_wg = p0
     R4_S_MOV_B32         28, 54                     ; s28 = pos_max_wg = p7
-    R4_S_MOV_B32         24, 40                     ; s24 = p0
     R4_S_MOV_B32         40, R_IMM(1)               ; is_coop = 1
     R4_S_BRANCH          .coop_chk_done
 .not_coop:
@@ -478,21 +478,35 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .fallback_path
 
     ; =========================================================================
-    ; FAST 8-WAVE COOPERATIVE INT8-WMMA PATH
+    ; FAST 8-WAVE COOPERATIVE INT8-WMMA PATH (strictly interior tiles only so
+    ; V_T_i8 per-dim amax never sees future or out-of-window positions, making
+    ; cooperative output bit-identical to fallback regardless of row%8/batch)
     ; =========================================================================
+    R4_S_MOV_B32         47, R_IMM(0)               ; s47 = coop_start = 0
     R4_S_CMP_EQ_U32      14, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .wg_ts_zero
+    R4_S_CBRANCH_SCC1    .coop_enter
     R4_S_MOV_B32_LIT     19, 2048
-    R4_S_CMP_GE_U32      24, 19
-    R4_S_CBRANCH_SCC0    .wg_ts_zero
-    R4_S_MOV_B32_LIT     19, 2047
-    R4_S_SUB_CO_U32      24, 24, 19
-    R4_S_LSHR_B32        24, 24, R_IMM(4)
+    R4_S_CMP_GE_U32      28, 19
+    R4_S_CBRANCH_SCC0    .coop_enter
+    ; SWA with max_pos >= 2048: coop_start = align_up_16(max_pos - 2047) = (max_pos - 2032) & ~15
+    R4_S_MOV_B32_LIT     19, 2032
+    R4_S_SUB_CO_U32      47, 28, 19
+    R4_S_LSHR_B32        47, 47, R_IMM(4)
+    R4_S_LSHL_B32        47, 47, R_IMM(4)
+    ; Process any per-wave left SWA boundary tile(s) [align_down_16(s26) .. s47-1] via private LDS
+    R4_S_LSHR_B32        24, 26, R_IMM(4)
     R4_S_LSHL_B32        24, 24, R_IMM(4)
-    R4_S_BRANCH          .wg_ts_done
-.wg_ts_zero:
-    R4_S_MOV_B32         24, R_IMM(0)
-.wg_ts_done:
+    R4_S_SUB_CO_U32      48, 47, R_IMM(1)
+    R4_S_CMP_GE_U32      48, 24
+    R4_S_CBRANCH_SCC1    .fb_setup
+.swa_left_done:
+    R4_S_BARRIER
+
+.coop_enter:
+    R4_S_MOV_B32         24, 47
+    R4_S_ADD_CO_U32      19, 24, R_IMM(15)
+    R4_S_CMP_GE_U32      46, 19
+    R4_S_CBRANCH_SCC0    .fb_from_coop
 
     ; Precompute cooperative LDS addresses:
     ;   v2   = LDS_K_I8 + m * 136 + half * 8            (K_i8 WMMA A read, 0 bank conflicts)
@@ -548,10 +562,9 @@ times (256 - 64) db 0
 
 .coop_loop:
     ; 1. Coalesced K_f16 (v112..v115) + overlapped V_f16 (v120..v123) global loads
+    ;    (strictly interior tile: s26 <= t_blk and t_blk + 15 <= s46 <= s20 for all 8 waves)
     R4_V_LSHRREV_B32_E32 112, R_IMM(4), 0
     R4_V_ADD_NC_U32_E32  112, 24, 112               ; t_abs = t_blk + pos_t
-    R4_V_CMP_GE_U32_E32  28, 112
-    R4_S_MOV_B32         31, S_VCC_LO
 
     R4_S_CMP_EQ_U32      14, R_IMM(0)
     R4_S_CBRANCH_SCC1    .coop_nowrap
@@ -562,27 +575,8 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 113, R_IMM(4), 113
     R4_V_ADD_NC_U32_E32  116, R_VSRC(112), 113
 
-    R4_S_ADD_CO_U32      19, 24, R_IMM(15)
-    R4_S_CMP_GE_U32      28, 19
-    R4_S_CBRANCH_SCC0    .coop_load_part
-
     R4_GLOBAL_LOAD_B128  112, 116, 8,  0            ; K_f16 (8 f16)
     R4_GLOBAL_LOAD_B128  120, 116, 10, 0            ; V_f16 (8 f16, overlapped)
-    R4_S_BRANCH          .coop_k_quant
-
-.coop_load_part:
-    R4_V_MOV_B32_E32     112, R_IMM(0)
-    R4_V_MOV_B32_E32     113, R_IMM(0)
-    R4_V_MOV_B32_E32     114, R_IMM(0)
-    R4_V_MOV_B32_E32     115, R_IMM(0)
-    R4_V_MOV_B32_E32     120, R_IMM(0)
-    R4_V_MOV_B32_E32     121, R_IMM(0)
-    R4_V_MOV_B32_E32     122, R_IMM(0)
-    R4_V_MOV_B32_E32     123, R_IMM(0)
-    R4_S_AND_SAVEEXEC_B32 32, 31
-    R4_GLOBAL_LOAD_B128  112, 116, 8,  0
-    R4_GLOBAL_LOAD_B128  120, 116, 10, 0
-    R4_S_MOV_B32         S_EXEC_LO, 32
 
 .coop_k_quant:
     ; Wait for K_f16 (V_f16 remains in flight) -> unpack 8 f16 -> 8 f32 in v[104:111]
@@ -788,11 +782,17 @@ times (256 - 64) db 0
 
 .coop_next_blk:
     R4_S_ADD_CO_U32      24, 24, R_IMM(16)
-    R4_S_CMP_GE_U32      28, 24
+    R4_S_ADD_CO_U32      19, 24, R_IMM(15)
+    R4_S_CMP_GE_U32      46, 19
     R4_S_CBRANCH_SCC1    .coop_loop
 
     R4_S_BARRIER
-    R4_S_BRANCH          .epilogue
+.fb_from_coop:
+    ; Diagonal right-boundary tile(s) [s24 .. s20] via private 2 KiB LDS (strictly causal)
+    R4_S_MOV_B32         48, 20
+    R4_S_CMP_GE_U32      20, 24
+    R4_S_CBRANCH_SCC0    .epilogue
+    R4_S_BRANCH          .fb_setup
 
     ; =========================================================================
     ; BARRIER-FREE FALLBACK PATH (<=1% tail or multi-slot boundary WGs)
@@ -801,6 +801,8 @@ times (256 - 64) db 0
 .fallback_path:
     R4_S_LSHR_B32        24, 26, R_IMM(4)
     R4_S_LSHL_B32        24, 24, R_IMM(4)
+    R4_S_MOV_B32         48, 20
+.fb_setup:
     R4_S_LSHL_B32        32, 17, R_IMM(11)          ; s32 = wave_id * 2048 (private 2 KiB LDS)
     R4_V_AND_B32_E32     112, R_IMM(16), 0
     R4_V_LSHRREV_B32_E32 112, R_IMM(4), 112         ; half (0 or 1)
@@ -1093,8 +1095,10 @@ times (256 - 64) db 0
     FB_PV_1              7, 3
 
     R4_S_ADD_CO_U32      24, 24, R_IMM(16)
-    R4_S_CMP_GE_U32      20, 24
+    R4_S_CMP_GE_U32      48, 24
     R4_S_CBRANCH_SCC1    .fb_loop
+    R4_S_CMP_EQ_U32      48, 20
+    R4_S_CBRANCH_SCC0    .swa_left_done
 
     ; =========================================================================
     ; PARALLEL 8-WAVE EPILOGUE (Identical to k_gqa_wmma_pf.asm)

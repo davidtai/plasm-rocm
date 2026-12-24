@@ -159,8 +159,7 @@ class Engine:
     def start(self):
         self.ready = False
         env = os.environ.copy()
-        if self.wmma_i8:
-            env["PLASM_WMMA_I8"] = "1"
+        env["PLASM_WMMA_I8"] = "1" if self.wmma_i8 else "0"
         self.p = subprocess.Popen(
             [self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
         )

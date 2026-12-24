@@ -94,7 +94,7 @@ QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_c
 LMH_KERNELS=""
 [ "$LMH" = 1 ] && LMH_KERNELS="k_lmh_screen_b1 k_lmh_pick"
 LLVM="${LLVM:-/opt/rocm/llvm/bin}"
-if [ "$QSA_KV_F16" = 1 ] && [ "$PLACEHOLDER" != 1 ] && [ ! -f "$KBIN_QSA/k_qsa_attn_pf_i8.bin" ]; then
+if [ "$QSA_KV_F16" = 1 ] && [ "$PLACEHOLDER" != 1 ] && { [ ! -f "$KBIN_QSA/k_qsa_attn.bin" ] || [ ! -f "$KBIN_QSA/k_qsa_attn_pf_i8.bin" ]; }; then
   QSA_KV_F16=1 LLVM="$LLVM" OUT="$KBIN_QSA" bash "$PORT/arch/gfx1151/engines/qwen4ctx/build_qsa.sh"
 fi
 # Assemble native gfx1151 INT8 WMMA B=1..16 kernels (k_df_q8_wmma_i8, k_q4_0_wmma_b16_i8)
