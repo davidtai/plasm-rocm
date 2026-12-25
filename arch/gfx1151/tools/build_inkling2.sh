@@ -27,6 +27,8 @@ WMMA_KERNELS=(
   k_q8_wmma_pf_v2
   k_attn_wmma_pf
   k_attn_wmma_pf_i8
+  k_attn_wmma_pf_kv8
+  k_attn_wmma_pf_i8_kv8
   k_q8_wmma_b16_i8
   k_head_screen_2bit_ik_i8
   k_moe_gu_nvfp4_pf
@@ -51,11 +53,13 @@ TRANS_KERNELS=(
   k_sconv4
   k_sconv4_commit
   k_qkvr_prep
+  k_qkvr_prep_kv8
   k_copy_f32
   k_add_f32
   k_gemv_q8_fast
   k_gemv_small
   k_attn_dec_s1
+  k_attn_dec_s1_kv8
   k_attn_dec_s2
   k_router_ik
   k_router_dedup_ik

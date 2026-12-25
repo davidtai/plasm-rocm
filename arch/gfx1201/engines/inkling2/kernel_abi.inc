@@ -53,9 +53,13 @@
 %define KSLOT_MOE_GU_Q5K_PF     0xB4000
 %define KSLOT_MOE_DN_Q8_PF      0xB8000
 %define KSLOT_EMBED_TOKS        0xBC000
-%define KSLOT_ATTN_WMMA_PF_I8   0xC0000
 %define KSLOT_Q8_WMMA_B16_I8    0xC4000
 %define KSLOT_HEAD_SCREEN_2BIT_I8 0xC8000
-%define KSLOT_CODE_SIZE         0xCC000         ; 816 KiB executable VRAM
+%define KSLOT_QKVR_PREP_KV8     0xCC000
+%define KSLOT_ATTN_DEC_S1_KV8   0xD0000         ; 32 KiB slot (0xD0000..0xD7FFF)
+%define KSLOT_ATTN_WMMA_PF_KV8  0xD8000         ; 32 KiB slot (0xD8000..0xDFFFF)
+%define KSLOT_ATTN_WMMA_PF_I8_KV8 0xE0000       ; 32 KiB slot (0xE0000..0xE7FFF)
+%define KSLOT_ATTN_WMMA_PF_I8   0xE8000         ; 32 KiB slot (0xE8000..0xEFFFF)
+%define KSLOT_CODE_SIZE         0xF0000         ; 960 KiB executable VRAM
 
 ; Per-kernel kernarg layouts are documented in each kernel's header under kernels/.

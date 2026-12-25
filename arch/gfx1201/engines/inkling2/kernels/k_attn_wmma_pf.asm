@@ -88,7 +88,7 @@ bits 64
     R4_V_PACK_B32_F16    %1, R_VSRC(%1), R_VSRC(%4)
 %endmacro
 
-; Continuous ping-pong QK^T (8 WMMAs): K from LDS 0..4095 -> v120..v127, Q in v80..v111 -> S in v72..v79.
+; Continuous ping-pong QK^T (8 WMMAs): K from LDS 0..4095 -> v120..v127, Q in v80..v111 -> S in v72..v79. (see k_attn_wmma_pf_kv8.s)
 ; Preserves v112..v119 (in-flight V global loads).
 %macro WMMA_QK_PIPELINED 0
     R4_DS_LOAD_B128      120, 2, 0                  ; db=0
@@ -223,7 +223,7 @@ bits 64
 %%skip_v:
 %endmacro
 
-; Bit-exact online softmax + skip-rescale O *= alpha + RNE FP16 P pack.
+; Bit-exact online softmax + skip-rescale O *= alpha + RNE FP16 P pack. (see k_attn_wmma_pf.s)
 ; Q is pre-scaled by 1/sqrt(128) (matches original bit-for-bit); s50 = log2(e) = 0x3FB8AA3B.
 ; Uses v120..v125 only; preserves v112..v119 (in-flight K[t+1]).
 %macro ONLINE_SOFTMAX_BASE2_SKIP 0
@@ -296,7 +296,7 @@ bits 64
     PACK_RNE_F16         75, 78, 79, 124
 %endmacro
 
-; Interior (all 0 <= d_r < 1024) staggered VOPD rel_bias chunk c (0..3).
+; Interior (all 0 <= d_r < 1024) staggered VOPD rel_bias chunk c (0..3). (see k_attn_wmma_pf_i8.s)
 ; Caller masked EXEC by s28. Expects v126 = col * 34304, v127 = d0 * 64, s48 = -64.
 ; Staggered VOPD preserves 0+1+2+3 sum order (0.00e+00 bit-exact) in 5 cycles/pair.
 %macro REL_BIAS_FAST_CHUNK4 1               ; c = 0..3
@@ -361,7 +361,7 @@ bits 64
 %endrep
 %endmacro
 
-; Cooperative K or V global load for near-range tile s24 (handles SWA wrap + partial tail).
+; Cooperative K or V global load for near-range tile s24 (handles SWA wrap + partial tail). (see k_attn_wmma_pf.s)
 ; ptr_sreg = 32 (k_tile_ptr) or 34 (v_tile_ptr); dst = v112..v119 (Waves 0..3 only).
 %macro NEAR_ISSUE_KV_COOP 1                 ; ptr_sreg (32 for K, 34 for V)
     R4_S_ADD_CO_U32      19, 24, R_IMM(15)
@@ -578,7 +578,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_LIT     113, 4096
     R4_V_ADD_NC_U32_E32  3, R_VSRC(3), 113
 
-    ; Reuse v1 as cooperative global KV load offset for Waves 0..3:
+    ; Reuse v1 as cooperative global KV load offset for Waves 0..3: (see k_attn_wmma_pf.s)
     ;   p = tid >> 4 (0..7), pos0 = 2*p, col_t = tid & 15 -> v1 = (2*p)*2048 + col_t*16
     R4_V_LSHRREV_B32_E32 113, R_IMM(4), 0
     R4_V_AND_B32_E32     114, R_IMM(15), 0
@@ -615,7 +615,7 @@ times (256 - 64) db 0
 .kstart_done:
 
     ; =========================================================================
-    ; PHASE 1: Zero-Branch Software-Pipelined Far-Range Loop (dist >= 1024)
+    ; PHASE 1: Zero-Branch Software-Pipelined Far-Range Loop (dist >= 1024) (see k_attn_wmma_pf_i8.s)
     ;   Active when is_swa == 0 && q_pos_min_wg >= 1039.
     ;   far_end (s25) = ((q_pos_min_wg - 1023) & ~15).
     ;   Every tile k_base = 0, 16, ..., far_end - 16 has dist >= 1024 and k < q.
@@ -700,7 +700,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .far_loop
 
     ; =========================================================================
-    ; PHASE 2: 2-Barrier Software-Pipelined Near-Range & Boundary KV Loop
+    ; PHASE 2: 2-Barrier Software-Pipelined Near-Range & Boundary KV Loop (see k_attn_wmma_pf_i8.s)
     ;   Handles SWA-1024, Full near-range (dist < 1024), causal mask, partial tail.
     ;   Overlaps V[t] with QK WMMA and K[t+1] with PV WMMA; reads R from LDS_R.
     ; =========================================================================
@@ -832,7 +832,7 @@ times (256 - 64) db 0
 %endrep
 
 .ndo_sm:
-    ; 5. Skip-rescale online softmax + prefetch K[t+1] (Waves 0..3) + barrier + O += V_T @ P^T
+    ; 5. Skip-rescale online softmax + prefetch K[t+1] (Waves 0..3) + barrier + O += V_T @ P^T (see k_attn_wmma_pf.s)
     ONLINE_SOFTMAX_BASE2_SKIP
 
     R4_S_ADD_CO_U32      24, 24, R_IMM(16)          ; next k_base
@@ -872,7 +872,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .near_loop
 
     ; =========================================================================
-    ; Epilogue: normalize O / l, apply sigmoid(Gate), quantize to Q8_1
+    ; Epilogue: normalize O / l, apply sigmoid(Gate), quantize to Q8_1 (see k_attn_wmma_pf.s)
     ; Each of the 6 waves uses its private 2,048 B LDS slice (wave_id * 2048, 12,288 B total).
     ; =========================================================================
 .epilogue:

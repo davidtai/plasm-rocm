@@ -259,8 +259,15 @@ opt_min_p:      db '--min-p',0
 opt_seed:       db '--seed',0
 opt_no_vcut:    db '--no-verify-cut',0
 opt_max_draft:  db '--max-draft',0
-opt_wmma_i8:    db '--wmma-i8',0
-env_wmma_i8:    db 'PLASM_WMMA_I8=',0
+opt_wmma_i8:     db '--wmma-i8',0
+opt_wmma_i8_dec: db '--wmma-i8-decode',0
+opt_kv8:         db '--kv8',0
+opt_tf:          db '--tf',0
+env_wmma_i8:     db 'PLASM_WMMA_I8=',0
+env_wmma_i8_dec: db 'PLASM_WMMA_I8_DECODE=1',0
+env_kv8:         db 'PLASM_KV8=',0
+env_kld_dump:    db 'PLASM_KLD_DUMP=',0
+mslgt_magic:    db 'MSLGT001'
 m_banner:       db '=== INKLING-2-MINI PURE-NASM ZERO-LIBC /dev/kfd ENGINE ===',10,0
 m_fail:         db 'INKLING2-KFD FAIL code=0x',0
 m_nl:           db 10,0
@@ -345,6 +352,10 @@ INCBIN_K bk_embed_toks,         "build/k_embed_toks.bin"
 INCBIN_K bk_attn_wmma_pf_i8,    "build/k_attn_wmma_pf_i8.bin"
 INCBIN_K bk_q8_wmma_b16_i8,     "build/k_q8_wmma_b16_i8.bin"
 INCBIN_K bk_head_screen_2bit_i8,"build/k_head_screen_2bit_ik_i8.bin"
+INCBIN_K bk_qkvr_prep_kv8,      "build/k_qkvr_prep_kv8.bin"
+INCBIN_K bk_attn_dec_s1_kv8,    "build/k_attn_dec_s1_kv8.bin"
+INCBIN_K bk_attn_wmma_pf_kv8,   "build/k_attn_wmma_pf_kv8.bin"
+INCBIN_K bk_attn_wmma_pf_i8_kv8,"build/k_attn_wmma_pf_i8_kv8.bin"
 
 section .bss
 align 16
@@ -381,7 +392,14 @@ cli_no_vcut:    resd 1          ; 0 = adaptive verify-cut ON (default), 1 = fixe
 cli_max_draft:  resd 1          ; 0 -> default IK_N_DRAFT (7), else 1..7
 g_last_n_draft: resd 1          ; actual draft tokens verified in last spec_run_round
 g_pend_conv_n:  resd 1          ; >0: chain dispatch_sconv4_commit inside spec_inject_taps
+global g_wmma_i8
+global g_kv8
 g_wmma_i8:      resd 1          ; 1 = opt-in INT8 WMMA path (--wmma-i8 / PLASM_WMMA_I8=1)
+g_kv8:          resd 1          ; 1 = opt-in 8.5-bit affine KV8 cache (--kv8 / PLASM_KV8=1)
+g_want_logits:  resd 1          ; 1 = force full LM head + write ACT_LM_LOGITS (--tf / KLD)
+cli_tf_steps:   resd 1          ; >0: teacher-forcing steps for exact KLD / PPL measurement
+g_kld_dump_fd:  resd 1          ; fd for PLASM_KLD_DUMP binary f32[N, IK_VOCAB], -1 if closed
+g_kld_dump_path:resq 1          ; path from PLASM_KLD_DUMP=<file>
 cli_samp:       resb SampParams_size
 cli_draft_rng:  resq 1
 cli_seed_val:   resq 1
@@ -1282,7 +1300,13 @@ run_layer:
 .qkvr_fl_ok:
     mov [r9+0x54],edx
     imul eax,eax,40 * 128
+    cmp dword [g_kv8],0
+    jne .qkvr_kv8
     ENQ_REG KSLOT_QKVR_PREP, eax, 128, 512, 1
+    jmp .qkvr_done
+.qkvr_kv8:
+    ENQ_REG KSLOT_QKVR_PREP_KV8, eax, 128, 512, 1
+.qkvr_done:
 
     ; 7. Attention + output gate -> ACT_ATTN_Q8
     mov eax,[g_cur_B]
@@ -1395,7 +1419,13 @@ run_layer:
 .dec_ng_ok:
     imul eax,r8d
     imul eax,eax,8 * 96
+    cmp dword [g_kv8],0
+    jne .dec_s1_kv8
     ENQ_REG KSLOT_ATTN_DEC_S1, eax, 96, 0, 1
+    jmp .dec_s1_done
+.dec_s1_kv8:
+    ENQ_REG KSLOT_ATTN_DEC_S1_KV8, eax, 96, 0, 1
+.dec_s1_done:
     pop r8
 
     ALLOC_KA r9
@@ -1444,12 +1474,24 @@ run_layer:
     add eax,31
     shr eax,5
     imul eax,eax,1536
-    cmp dword [g_wmma_i8],0
-    jne .attn_pf_i8
+    cmp dword [g_kv8],0
+    jne .attn_pf_kv8
+    cmp dword [g_wmma_i8],1
+    je .attn_pf_i8
     ENQ_REG KSLOT_ATTN_WMMA_PF, eax, 192, 12288, 1
     jmp .attn_oproj
 .attn_pf_i8:
     ENQ_REG KSLOT_ATTN_WMMA_PF_I8, eax, 192, 12288, 1
+    jmp .attn_oproj
+.attn_pf_kv8:
+    mov edx,[r13 + IKCacheSlot.kv_cap]
+    mov [r9+0x3C],edx
+    cmp dword [g_wmma_i8],1
+    je .attn_pf_i8_kv8
+    ENQ_REG KSLOT_ATTN_WMMA_PF_KV8, eax, 192, 12288, 1
+    jmp .attn_oproj
+.attn_pf_i8_kv8:
+    ENQ_REG KSLOT_ATTN_WMMA_PF_I8_KV8, eax, 192, 12288, 1
 
     ; 8. Attention O-proj + post-conv + conditional residual
 .attn_oproj:
@@ -2093,8 +2135,10 @@ inkling2_forward:
     lea r13,[r15 + ACT_XQ8]
 
 .lm_select:
-    ; Use 2-bit head_screen when greedy, enabled, and lm_B <= 8
+    ; Use 2-bit head_screen when greedy, enabled, not dumping logits, and lm_B <= 8
     cmp dword [g_want_sample],0
+    jne .lm_full
+    cmp dword [g_want_logits],0
     jne .lm_full
     cmp dword [cli_no_screen],0
     jne .lm_full
@@ -2224,7 +2268,10 @@ inkling2_forward:
 .lmf_sb_ok:
     xor r8d,r8d
     cmp dword [g_want_sample],0
+    jne .lm_set_logits
+    cmp dword [g_want_logits],0
     je .lm_full_go
+.lm_set_logits:
     lea r8,[r15 + ACT_LM_LOGITS]
 .lm_full_go:
     ALLOC_KA r9
@@ -5515,6 +5562,155 @@ run_cli_request:
     mov eax,SYS_clock_gettime
     syscall
 
+    ; Optional teacher-forcing logit dump (--tf N + PLASM_KLD_DUMP=<file>)
+    cmp dword [cli_tf_steps],0
+    je .cli_normal_pf
+
+    ; Clamp n_tf (r13d) to [1, n_prompt - 1]; n_prefill (r12d) = n_prompt - n_tf
+    mov r13d,[cli_tf_steps]
+    cmp r12d,2
+    jb .cli_normal_pf
+    lea eax,[r12d - 1]
+    cmp r13d,eax
+    jbe .tf_cnt_ok
+    mov r13d,eax
+.tf_cnt_ok:
+    sub r12d,r13d               ; r12d = n_prefill (>= 1)
+
+    ; Open PLASM_KLD_DUMP file if set and write 16B MSLGT001 header (magic + u32 rows + u32 vocab)
+    mov rsi,[g_kld_dump_path]
+    test rsi,rsi
+    jz .tf_pf_start
+    mov edi,AT_FDCWD
+    mov edx,0x241               ; O_WRONLY | O_CREAT | O_TRUNC
+    mov r10d,0x1A4              ; 0644
+    mov eax,SYS_openat
+    syscall
+    test rax,rax
+    js .tf_pf_start
+    mov [g_kld_dump_fd],eax
+    sub rsp,16
+    mov rax,[mslgt_magic]
+    mov [rsp+0],rax
+    mov [rsp+8],r13d            ; u32 rows = n_tf
+    mov dword [rsp+12],IK_VOCAB ; u32 vocab = 200058
+    mov edi,[g_kld_dump_fd]
+    mov rsi,rsp
+    mov edx,16
+    mov eax,SYS_write
+    syscall
+    add rsp,16
+
+.tf_pf_start:
+    xor ebx,ebx                 ; pos = 0
+.tf_pf_lp:
+    mov eax,r12d
+    sub eax,ebx
+    mov ecx,eax
+    cmp ecx,IK_PF_CHUNK
+    jbe .tf_pf_cp
+    mov ecx,IK_PF_CHUNK
+.tf_pf_cp:
+    xor r8d,r8d
+.tf_cp_lp:
+    cmp r8d,ecx
+    jae .tf_cp_done
+    lea r9d,[ebx + r8d]
+    mov r10d,[prompt_ids + r9*4]
+    mov [b_tok_ids + r8*4],r10d
+    inc r8d
+    jmp .tf_cp_lp
+.tf_cp_done:
+    lea edx,[ebx + ecx]
+    xor eax,eax
+    cmp edx,r12d
+    sete al                     ; is_final
+    mov [g_want_logits],eax
+    mov dword [g_want_sample],0
+    mov dword [g_save_taps],0
+    mov dword [g_fwd_cb],0
+    mov dword [g_fwd_spec],0
+    push rcx
+    push rax
+    mov edi,ecx
+    mov esi,ebx
+    mov edx,eax
+    xor ecx,ecx
+    call inkling2_forward
+    pop rax
+    pop rcx
+    mov dword [g_want_logits],0
+    add ebx,ecx
+    test eax,eax
+    jz .tf_pf_lp
+
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[ts_t1]
+    mov eax,SYS_clock_gettime
+    syscall
+
+    ; Dump step 0 logits (predicting prompt_ids[n_prefill]) + teacher-force steps 1..n_tf-1
+    xor r15d,r15d
+.tf_step_lp:
+    ; Write f32[IK_VOCAB] from ACT_LM_LOGITS if dump fd open
+    mov edi,[g_kld_dump_fd]
+    test edi,edi
+    js .tf_no_wr
+    mov r8,[g_act]
+    add r8,ACT_LM_LOGITS
+    mov r9,IK_VOCAB * 4
+.tf_wr_lp:
+    test r9,r9
+    jz .tf_no_wr
+    mov edi,[g_kld_dump_fd]
+    mov rsi,r8
+    mov rdx,r9
+    mov eax,SYS_write
+    syscall
+    test rax,rax
+    jle .tf_no_wr
+    add r8,rax
+    sub r9,rax
+    jmp .tf_wr_lp
+.tf_no_wr:
+    mov rax,[g_arena]
+    mov r14d,[rax + ARENA_OUT_IDS]
+    lea rdi,[m_tok]
+    call kfd_print_str
+    mov edi,r14d
+    call kfd_print_hex64
+    lea rdi,[m_nl]
+    call kfd_print_str
+
+    inc r15d
+    cmp r15d,r13d
+    jae .tf_done
+    mov eax,[prompt_ids + rbx*4]
+    mov [b_tok_ids],eax
+    mov dword [g_want_logits],1
+    mov dword [g_want_sample],0
+    mov dword [g_save_taps],0
+    mov dword [g_fwd_cb],0
+    mov dword [g_fwd_spec],0
+    mov edi,1
+    mov esi,ebx
+    mov edx,1
+    xor ecx,ecx
+    call inkling2_forward
+    mov dword [g_want_logits],0
+    inc ebx
+    jmp .tf_step_lp
+
+.tf_done:
+    mov edi,[g_kld_dump_fd]
+    test edi,edi
+    js .dec_done
+    mov eax,SYS_close
+    syscall
+    mov dword [g_kld_dump_fd],-1
+    jmp .dec_done
+
+.cli_normal_pf:
     ; Chunked prefill (chunks up to IK_PF_CHUNK = 1024)
     xor ebx,ebx                 ; pos = 0
 .pf_lp:
@@ -5787,13 +5983,30 @@ _start:
     mov dword [cli_samp + SampParams.min_p],0
     mov qword [cli_seed_val],0
     mov dword [g_wmma_i8],0
+    mov dword [g_kv8],0
+    mov dword [g_want_logits],0
+    mov dword [cli_tf_steps],0
+    mov qword [g_kld_dump_path],0
+    mov dword [g_kld_dump_fd],-1
 
-    ; Parse PLASM_WMMA_I8=1/0 from envp (after argv[argc] NULL)
+    ; Parse PLASM_WMMA_I8=0/1/2 (explicit), PLASM_WMMA_I8_DECODE=1 (fallback),
+    ; PLASM_KV8=1/0, and PLASM_KLD_DUMP=<path> from envp
     lea r14,[r13 + r12*8 + 8]
+    xor r15d,r15d
 .env_lp:
     mov rdi,[r14]
     test rdi,rdi
     jz .env_done
+    lea rsi,[env_wmma_i8_dec]
+    call mp_str_eq
+    test eax,eax
+    jz .env_chk_prefix
+    test r15d,r15d
+    jnz .env_next
+    mov dword [g_wmma_i8],2
+    jmp .env_next
+.env_chk_prefix:
+    mov rdi,[r14]
     lea rsi,[env_wmma_i8]
     xor ecx,ecx
 .env_cmp:
@@ -5801,7 +6014,7 @@ _start:
     test al,al
     jz .env_hit
     cmp al,[rdi + rcx]
-    jne .env_next
+    jne .env_chk_kv8
     inc ecx
     jmp .env_cmp
 .env_hit:
@@ -5809,13 +6022,62 @@ _start:
     jne .env_next
     mov al,[rdi + rcx]
     cmp al,'1'
-    jne .env_chk0
+    jne .env_chk2
     mov dword [g_wmma_i8],1
+    mov r15d,1
+    jmp .env_next
+.env_chk2:
+    cmp al,'2'
+    jne .env_chk0
+    mov dword [g_wmma_i8],2
+    mov r15d,1
     jmp .env_next
 .env_chk0:
     cmp al,'0'
     jne .env_next
     mov dword [g_wmma_i8],0
+    mov r15d,1
+    jmp .env_next
+.env_chk_kv8:
+    lea rsi,[env_kv8]
+    xor ecx,ecx
+.env_kv8_cmp:
+    mov al,[rsi + rcx]
+    test al,al
+    jz .env_kv8_hit
+    cmp al,[rdi + rcx]
+    jne .env_chk_kld
+    inc ecx
+    jmp .env_kv8_cmp
+.env_kv8_hit:
+    cmp byte [rdi + rcx + 1],0
+    jne .env_next
+    mov al,[rdi + rcx]
+    cmp al,'1'
+    jne .env_kv8_chk0
+    mov dword [g_kv8],1
+    jmp .env_next
+.env_kv8_chk0:
+    cmp al,'0'
+    jne .env_next
+    mov dword [g_kv8],0
+    jmp .env_next
+.env_chk_kld:
+    lea rsi,[env_kld_dump]
+    xor ecx,ecx
+.env_kld_cmp:
+    mov al,[rsi + rcx]
+    test al,al
+    jz .env_kld_hit
+    cmp al,[rdi + rcx]
+    jne .env_next
+    inc ecx
+    jmp .env_kld_cmp
+.env_kld_hit:
+    cmp byte [rdi + rcx],0
+    je .env_next
+    lea rax,[rdi + rcx]
+    mov [g_kld_dump_path],rax
 .env_next:
     add r14,8
     jmp .env_lp
@@ -6007,8 +6269,40 @@ _start:
     lea rsi,[opt_wmma_i8]
     call mp_str_eq
     test eax,eax
-    jz .chk_num
+    jz .chk_wmma_i8_dec
     mov dword [g_wmma_i8],1
+    inc rbx
+    jmp .arg_lp
+.chk_wmma_i8_dec:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[opt_wmma_i8_dec]
+    call mp_str_eq
+    test eax,eax
+    jz .chk_kv8
+    mov dword [g_wmma_i8],2
+    inc rbx
+    jmp .arg_lp
+.chk_kv8:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[opt_kv8]
+    call mp_str_eq
+    test eax,eax
+    jz .chk_tf
+    mov dword [g_kv8],1
+    inc rbx
+    jmp .arg_lp
+.chk_tf:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[opt_tf]
+    call mp_str_eq
+    test eax,eax
+    jz .chk_num
+    inc rbx
+    cmp rbx,r12
+    jae .e_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u64_zstr
+    mov [cli_tf_steps],eax
     inc rbx
     jmp .arg_lp
 .chk_num:
@@ -6112,9 +6406,13 @@ _start:
     COPY_K KSLOT_DF2_TOPK16_S1,     bk_df2_topk16_s1,      0x4000
     COPY_K KSLOT_DF2_TOPK16_S2,     bk_df2_topk16_s2,      0x4000
     COPY_K KSLOT_EMBED_TOKS,        bk_embed_toks,         0x4000
-    COPY_K KSLOT_ATTN_WMMA_PF_I8,   bk_attn_wmma_pf_i8,    0x4000
+    COPY_K KSLOT_ATTN_WMMA_PF_I8,   bk_attn_wmma_pf_i8,    0x8000
     COPY_K KSLOT_Q8_WMMA_B16_I8,    bk_q8_wmma_b16_i8,     0x4000
     COPY_K KSLOT_HEAD_SCREEN_2BIT_I8, bk_head_screen_2bit_i8, 0x4000
+    COPY_K KSLOT_QKVR_PREP_KV8,     bk_qkvr_prep_kv8,      0x4000
+    COPY_K KSLOT_ATTN_DEC_S1_KV8,   bk_attn_dec_s1_kv8,    0x8000
+    COPY_K KSLOT_ATTN_WMMA_PF_KV8,  bk_attn_wmma_pf_kv8,   0x8000
+    COPY_K KSLOT_ATTN_WMMA_PF_I8_KV8, bk_attn_wmma_pf_i8_kv8, 0x8000
 
     mov rdi,ACT_TOTAL_BYTES
     mov rsi,KFD_ALLOC_VRAM_PUBLIC

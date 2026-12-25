@@ -23,6 +23,7 @@ default rel
 extern kfd_alloc
 extern kfd_print_str
 extern kfd_print_hex64
+extern g_kv8
 
 %define MAX_TENSORS         1024
 %define WEIGHT_VRAM_BYTES   (15 * 0x40000000 + 0x01000000)
@@ -887,9 +888,18 @@ inkling2_load_model:
     jmp .layer_lp
 
 .layers_done:
-    ; Allocate F16 KV cache: 40 SWA + 8 Full slots x IK_MAX_SLOTS x (K + V)
+    ; Allocate KV cache: 40 SWA + 8 Full slots x IK_MAX_SLOTS x (K + V)
+    ;   g_kv8 == 0: F16 (2048 B/pos)
+    ;   g_kv8 != 0: 8.5-bit affine KV8 (1088 B/pos, 1.88x smaller)
+    cmp dword [g_kv8],0
+    jne .kv_alloc_kv8
     mov rax,IK_N_SWA_SLOTS * IK_MAX_SLOTS * IK_SWA_SLOT_BYTES * 2
     mov rdx,IK_N_FULL_SLOTS * IK_MAX_SLOTS * IK_FULL_SLOT_BYTES * 2
+    jmp .kv_alloc_go
+.kv_alloc_kv8:
+    mov rax,IK_N_SWA_SLOTS * IK_MAX_SLOTS * IK_KV8_SWA_SLOT_BYTES * 2
+    mov rdx,IK_N_FULL_SLOTS * IK_MAX_SLOTS * IK_KV8_FULL_SLOT_BYTES * 2
+.kv_alloc_go:
     add rax,rdx
     mov rdi,rax
     call alloc_vram_contig
@@ -948,9 +958,13 @@ inkling2_load_model:
     mov dword [rbp+IKCacheSlot.is_swa],1
     mov dword [rbp+IKCacheSlot.kv_cap],IK_SWA_RING
     mov rax,IK_SWA_SLOT_BYTES
+    cmp dword [g_kv8],0
+    je .cs_swa_sz
+    mov rax,IK_KV8_SWA_SLOT_BYTES
+.cs_swa_sz:
     mov [rbp+IKCacheSlot.kv_seq_stride],rax
     mov [rbp+IKCacheSlot.k_cache],r14
-    mov rcx,IK_MAX_SLOTS * IK_SWA_SLOT_BYTES
+    imul rcx,rax,IK_MAX_SLOTS
     add r14,rcx
     mov [rbp+IKCacheSlot.v_cache],r14
     add r14,rcx
@@ -960,9 +974,13 @@ inkling2_load_model:
     mov dword [rbp+IKCacheSlot.is_swa],0
     mov dword [rbp+IKCacheSlot.kv_cap],IK_MAX_SEQ
     mov rax,IK_FULL_SLOT_BYTES
+    cmp dword [g_kv8],0
+    je .cs_full_sz
+    mov rax,IK_KV8_FULL_SLOT_BYTES
+.cs_full_sz:
     mov [rbp+IKCacheSlot.kv_seq_stride],rax
     mov [rbp+IKCacheSlot.k_cache],r14
-    mov rcx,IK_MAX_SLOTS * IK_FULL_SLOT_BYTES
+    imul rcx,rax,IK_MAX_SLOTS
     add r14,rcx
     mov [rbp+IKCacheSlot.v_cache],r14
     add r14,rcx
