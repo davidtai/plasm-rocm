@@ -25,8 +25,9 @@ default rel
 %define WS_COPY_RING_DW         16384
 %define WS_COPY_MAX_JOBS        2048            ; 64 KiB job ring (32 B/job)
 %define WS_COPY_MAX_BATCHES     256             ; 256 kernarg slots (16 B/slot)
-%define WS_COPY_CWSR_SIZE       0x2940000       ; matches gfx1201 kfd.asm
-%define WS_COPY_CTL_STACK_SZ    0x40000
+%define WS_COPY_CWSR_ALLOC_SZ   0x1d57000       ; matches gfx1201 kfd.asm
+%define WS_COPY_CWSR_SIZE       0x1d47000
+%define WS_COPY_CTL_STACK_SZ    0x7000
 
 struc WsKfdCopy
     .fd_kfd:            resd 1      ; +0x00
@@ -110,7 +111,7 @@ ws_kfd_copy_init:
     jz .fail
     mov [rbx + WsKfdCopy.va_eop], rax
 
-    mov rdi, WS_COPY_CWSR_SIZE
+    mov rdi, WS_COPY_CWSR_ALLOC_SZ
     mov rsi, KFD_ALLOC_GTT_CACHED
     call kfd_alloc
     test rax, rax
