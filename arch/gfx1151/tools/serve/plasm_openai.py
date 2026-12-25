@@ -169,10 +169,11 @@ class PlainTokenParser:
 
 
 class Engine:
-    def __init__(self, path, model_dir="", qwen4_stats=True, wmma_i8=False):
+    def __init__(self, path, model_dir="", qwen4_stats=True, wmma_i8=0, kv8=False):
         self.path = path
         self.model_dir = model_dir
-        self.wmma_i8 = bool(wmma_i8)
+        self.wmma_i8 = int(wmma_i8)
+        self.kv8 = bool(kv8)
         # Qwen4 SERVE_CB engines report speculation per request as M: (MTP=3) or F: (DFlash-2) lines; the Muse
         # Glimmer engine uses R: lines and prints M: / F: lines that mean something else.
         self.qwen4_stats = qwen4_stats
@@ -196,7 +197,9 @@ class Engine:
         env = os.environ.copy()
         if self.model_dir:
             env["PLASM_MODEL_DIR"] = self.model_dir
-        env["PLASM_WMMA_I8"] = "1" if self.wmma_i8 else "0"
+        env.pop("PLASM_WMMA_I8_DECODE", None)
+        env["PLASM_WMMA_I8"] = str(self.wmma_i8)
+        env["PLASM_KV8"] = "1" if self.kv8 else "0"
         self.p = subprocess.Popen(
             [self.path],
             stdin=subprocess.PIPE,
@@ -453,11 +456,21 @@ class App:
             if not a.udata:
                 raise SystemExit("--udata is required when serving qwen4 models")
             self.vocab = Vocab(a.gguf, a.udata)
+        wmma_i8_mode = getattr(a, "wmma_i8_mode", None)
+        if wmma_i8_mode is None:
+            env_i8 = os.environ.get("PLASM_WMMA_I8", "")
+            if env_i8 in ("0", "1", "2"):
+                wmma_i8_mode = int(env_i8)
+            elif os.environ.get("PLASM_WMMA_I8_DECODE", "0") == "1":
+                wmma_i8_mode = 2
+            else:
+                wmma_i8_mode = 0
         self.eng = Engine(
             a.engine,
             getattr(a, "model_dir", ""),
             qwen4_stats=self.arch == "qwen4",
-            wmma_i8=getattr(a, "wmma_i8", False),
+            wmma_i8=wmma_i8_mode,
+            kv8=getattr(a, "kv8", False),
         )
 
     def make_parser(self, chat):
@@ -938,9 +951,24 @@ def main():
     ap.add_argument("--model-id", default="", help="served model id (default: auto from arch)")
     ap.add_argument(
         "--wmma-i8",
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=1,
+        default=None,
+        help="enable full opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+    )
+    ap.add_argument(
+        "--wmma-i8-decode",
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=2,
+        help="enable INT8 WMMA for concurrent decode and batched DFlash-2 only (sets PLASM_WMMA_I8=2)",
+    )
+    ap.add_argument(
+        "--kv8",
         action="store_true",
-        default=os.environ.get("PLASM_WMMA_I8", "0") == "1",
-        help="enable opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+        default=os.environ.get("PLASM_KV8", "0") == "1",
+        help="enable opt-in 8.5-bit affine KV8 cache in the child engine (sets PLASM_KV8=1)",
     )
     a = ap.parse_args()
     Handler.app = App(a)

@@ -2445,7 +2445,7 @@ def build_bf16_i8(cfg):
         k("ds_store_b128 v%d, v[%d:%d] offset:0" % (vxs, vxpf, vxpf + 3))
         k("ds_store_b128 v%d, v[%d:%d] offset:16" % (vxs, vxpf + 4, vxpf + 7))
 
-        # 2. Quantize W (64 bf16 in vwpf[0..31]) across 2 lanes/row -> 1 DPP max -> 4x ds_store_b128 + scale_w
+        # 2. Quantize W (64 bf16 in vwpf[0..31]) across 2 lanes/row -> 1 DPP max -> 4x ds_store_b128 + scale_w (see pfgen.py)
         k("v_mov_b32 v%d, 0" % vt)
         for i in range(32):
             k("v_lshlrev_b32 v%d, 16, v%d" % (vt + 1, vwpf + i))

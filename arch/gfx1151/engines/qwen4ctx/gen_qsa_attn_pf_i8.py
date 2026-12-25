@@ -1,846 +1,348 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""Generate native INT8-WMMA QSA Prefill Attention (`k_qsa_attn_pf_i8`) for gfx1201 & gfx1151.
+"""Generate shape-optimized direct FP16-WMMA QSA Prefill Attention (k_qsa_attn_pf_i8)
+on FP16/F32 KV cache for BOTH gfx1201 (RDNA4) and gfx1151 (RDNA3.5).
 
-Opt-in INT8 WMMA path (--wmma-i8 / PLASM_WMMA_I8=1):
-  - Exact 64B KA_APF_* kernarg ABI of k_qsa_attn_pf (qsa_attn_pf.s).
-  - 4 waves/WG (block_x = 128), wave w = 0..3 owns dim quarter qd = w*64..w*64+63 (4x16).
-  - KV-head-major grid: ceil(nrows / 2) * 2 * 128 threads.
-  - Dense positions (r1 + 1 <= 2051): 2 consecutive rows x 8 Q heads = 16 WMMA columns (0% padding!).
-  - Sparse positions (nv > 512): exact 512 selected 4-cell blocks + tail per row (16 cells/tile).
-  - S_i32 = K_i8 @ Q_i8^T (4x v_wmma_i32_16x16x16_iu8 neg_lo:[1,1,0]) -> 4-wave LDS sum (4 KiB).
-  - O_i32 = V_T_i8 @ P_u8 (4x v_wmma_i32_16x16x16_iu8 neg_lo:[1,0,0]) -> private 1 KiB V_T LDS/wave.
-  - Supports both F16 KV (--kv16, default) and F32 KV, on both gfx1201 (RDNA4) and gfx1151 (RDNA3.5).
+Eliminates on-the-fly FP16 -> INT8 K/V re-quantization (which cost >1000 VALU ops/tile):
+  - Reads FP16 K cache straight into v_wmma_f32_16x16x16_f16 (zero conversion, zero scale_k).
+  - Reads FP16 V cache -> 2x2 f16 register transpose -> zero-bank-conflict ds_store_b32 into
+    wave-private LDS slot (overlapping wave's own S_part[qd] with zero races; total LDS 14,352 B).
+  - Direct v_wmma_f32_16x16x16_f16 into F32 O[0..31] (native accumulate on gfx1201).
+  - 2-row sparse block union (~1.55x fewer tiles), lane-major S_part, batched epilogue.
+  - Supports both --kv16 (default FP16 KV) and F32 KV.
 """
 
 import argparse
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from qsa_pf_common import (
+    LDS_SPART,
+    AsmCtx,
+    emit_col_addr_setup,
+    emit_epilogue,
+    emit_kd_footer,
+    emit_online_softmax,
+    emit_prologue_dispatch,
+    emit_score_mask,
+    emit_spart_reduce,
+    emit_tile_cells,
+    emit_union_build,
+)
+
+# Wave-private slot stride = 2112 B (1024 B half0 + 64 B bank pad + 1024 B half1).
+# S_part[qd] lives in slot_qd[0..1023] during S reduction; V_T_f16[qd] lives in slot_qd[0..2111]
+# after Barrier 2 (no cross-wave overlap -> zero races, total tile LDS = 4160 + 4*2112 = 12,608 B).
+SLOT_STRIDE = 2112
 
 
 def gen(arch: str, kv16: bool) -> str:
-    is12 = arch == "gfx1201"
-    L = []
-    e = L.append
+    ctx = AsmCtx(arch)
+    e = ctx.e
+    is12 = ctx.is12
 
-    def wait_lgkm(n=0):
-        e(f"    s_wait_dscnt {n}" if is12 else f"    s_waitcnt lgkmcnt({n})")
+    S = 64 if is12 else 80
+    VCELL = 72 if is12 else 88
+    VOFF = VCELL + 1
+    VADDR = VCELL + 2
+    VSEL_F16 = VCELL + 3          # 2x2 f16 transpose selector (0x05040100 even, 0x03020706 odd)
+    PF16 = 76 if is12 else 92     # 4 VGPRs on gfx12, 8 on gfx11
+    T = 80 if is12 else 100       # scratch base (28+ VGPRs)
+    NVGPR = 112 if is12 else 128
 
-    def wait_km(n=0):
-        e(f"    s_wait_kmcnt {n}" if is12 else f"    s_waitcnt lgkmcnt({n})")
-
-    def wait_vm(n=0):
-        e(f"    s_wait_loadcnt {n}" if is12 else f"    s_waitcnt vmcnt({n})")
-
-    def barrier():
-        e("    s_barrier_signal -1" if is12 else "    s_barrier")
+    def wmma_f16(d, a, b, c_reg):
+        c_str = "0" if c_reg is None else f"v[{c_reg}:{c_reg + 7}]"
         if is12:
-            e("    s_barrier_wait -1")
-
-    def s_add(d, a, b):
-        e(f"    s_add_co_u32 {d}, {a}, {b}" if is12 else f"    s_add_u32 {d}, {a}, {b}")
-
-    def s_addc(d, a, b):
-        e(f"    s_add_co_ci_u32 {d}, {a}, {b}" if is12 else f"    s_addc_u32 {d}, {a}, {b}")
-
-    def s_sub(d, a, b):
-        e(f"    s_sub_co_u32 {d}, {a}, {b}" if is12 else f"    s_sub_u32 {d}, {a}, {b}")
-
-    def vmin_f32(d, a, b):
-        e(f"    v_min_num_f32_e32 {d}, {a}, {b}" if is12 else f"    v_min_f32_e32 {d}, {a}, {b}")
-
-    def vmax_f32(d, a, b):
-        e(f"    v_max_num_f32_e32 {d}, {a}, {b}" if is12 else f"    v_max_f32_e32 {d}, {a}, {b}")
-
-    def vmax_dpp(v, ctrl):
-        op = "v_max_num_f32_dpp" if is12 else "v_max_f32_dpp"
-        e(f"    {op} v{v}, v{v}, v{v} {ctrl} row_mask:0xf bank_mask:0xf")
-
-    def q4_pack(dst, f0, f1, f2, f3, vinv, vt0, vt1):
-        # Quantize 4 f32 -> signed i8x4 in dst. Uses s32=0xFF, s33=+127.0f, s34=-127.0f
-        for idx, fr in enumerate((f0, f1, f2, f3)):
-            e(f"    v_mul_f32_e32 v{vt0}, v{fr}, v{vinv}")
-            e(f"    v_rndne_f32_e32 v{vt0}, v{vt0}")
-            vmin_f32(f"v{vt0}", "s33", f"v{vt0}")
-            vmax_f32(f"v{vt0}", "s34", f"v{vt0}")
-            if idx == 0:
-                e(f"    v_cvt_i32_f32_e32 v{dst}, v{vt0}")
-                e(f"    v_and_b32_e32 v{dst}, s32, v{dst}")
-            else:
-                e(f"    v_cvt_i32_f32_e32 v{vt1}, v{vt0}")
-                if idx < 3:
-                    e(f"    v_and_b32_e32 v{vt1}, s32, v{vt1}")
-                e(f"    v_lshlrev_b32_e32 v{vt1}, {idx * 8}, v{vt1}")
-                e(f"    v_or_b32_e32 v{dst}, v{dst}, v{vt1}")
-
-    def wmma_s(d, a, b, c_zero):
-        c_str = "0" if c_zero else f"v[{d}:{d+7}]"
-        if is12:
-            e(f"    v_wmma_i32_16x16x16_iu8 v[{d}:{d+7}], v[{a}:{a+1}], v[{b}:{b+1}], {c_str} neg_lo:[1,1,0]")
+            e(f"    v_wmma_f32_16x16x16_f16 v[{d}:{d + 7}], v[{a}:{a + 3}], v[{b}:{b + 3}], {c_str}")
         else:
-            e(f"    v_wmma_i32_16x16x16_iu8 v[{d}:{d+7}], v[{a}:{a+3}], v[{b}:{b+3}], {c_str} neg_lo:[1,1,0]")
+            e(f"    v_wmma_f32_16x16x16_f16 v[{d}:{d + 7}], v[{a}:{a + 7}], v[{b}:{b + 7}], {c_str}")
 
-    def wmma_o(d, a, b):
-        if is12:
-            e(f"    v_wmma_i32_16x16x16_iu8 v[{d}:{d+7}], v[{a}:{a+1}], v[{b}:{b+1}], 0 neg_lo:[1,0,0]")
+    def pack_f32_to_f16x2(dst, f0, f1, vinv, vt0, vt1):
+        if vinv is not None:
+            e(f"    v_mul_f32_e32 v{vt0}, v{f0}, v{vinv}")
+            e(f"    v_mul_f32_e32 v{vt1}, v{f1}, v{vinv}")
+            ctx.cvt_f16_f32(f"v{vt0}", f"v{vt0}")
+            ctx.cvt_f16_f32(f"v{vt1}", f"v{vt1}")
         else:
-            e(f"    v_wmma_i32_16x16x16_iu8 v[{d}:{d+7}], v[{a}:{a+3}], v[{b}:{b+3}], 0 neg_lo:[1,0,0]")
+            ctx.cvt_f16_f32(f"v{vt0}", f"v{f0}")
+            ctx.cvt_f16_f32(f"v{vt1}", f"v{f1}")
+        e(f"    v_pack_b32_f16 v{dst}, v{vt0}, v{vt1}")
 
-    # LDS layout (9,216 B total):
-    #   0    .. 4095 : S_part[4 waves][16 cols][16 rows] (1024 B/wave)
-    #   4096 .. 8191 : V_T_i8[4 waves][64 dims][16 pos]  (1024 B/wave, private)
-    #   8192 .. 9215 : scale_v_div255[4 waves][64 dims]  (256 B/wave, private)
-    #                  (also temporarily holds scale_k[4 waves][16] at 8192 + qd*256 during K)
     e(f"// Generated by gen_qsa_attn_pf_i8.py ({arch}, kv16={int(kv16)}); do not edit.")
     e(f'.amdgcn_target "amdgcn-amd-amdhsa--{arch}"')
-    e(".text")
-    e(".globl k_qsa_attn_pf_i8")
-    e(".p2align 8")
-    e(".type k_qsa_attn_pf_i8,@function")
-    e("k_qsa_attn_pf_i8:")
+    emit_prologue_dispatch(ctx, "k_qsa_attn_pf_i8")
 
-    if is12:
-        e("    s_mov_b32 s2, ttmp9")
-    e("    s_load_b512 s[4:19], s[0:1], 0x0")
-    # s[4:5]=out, s[6:7]=Q, s[8:9]=K, s[10:11]=V, s[12:13]=gate, s[14:15]=sel,
-    # s16=pos0, s17=nrows, s18=scale, s19=pad
-    e("    v_and_b32_e32 v1, 31, v0")             # v1 = lane (0..31)
-    e("    v_lshrrev_b32_e32 v2, 5, v0")
-    e("    v_readfirstlane_b32 s20, v2")          # s20 = wave = qd (0..3)
-    e("    v_and_b32_e32 v2, 15, v1")             # v2 = col = m (0..15)
-    e("    v_lshrrev_b32_e32 v3, 4, v1")          # v3 = half (0 or 1)
-    e("    v_xor_b32_e32 v4, 16, v1")
-    e("    v_lshlrev_b32_e32 v4, 2, v4")          # v4 = (lane ^ 16) * 4
-    wait_km(0)
-
-    # KV-head-major dispatch: n_pairs = (nrows + 1) >> 1 -> s21
-    s_add("s21", "s17", "1")
-    e("    s_lshr_b32 s21, s21, 1")
-    e("    s_cmp_ge_u32 s2, s21")
-    e("    s_cselect_b32 s22, 1, 0")              # s22 = g (KV head 0 or 1)
-    e("    s_cselect_b32 s23, s21, 0")
-    s_sub("s23", "s2", "s23")                     # s23 = pair (0..n_pairs-1)
-    e("    s_lshl_b32 s24, s23, 1")               # s24 = row0 = pair * 2
-    e("    s_cmp_ge_u32 s24, s17")
-    e("    s_cbranch_scc1 .Lexit")
-
-    # Constants
-    e("    s_mov_b32 s32, 0xFF")
-    e("    s_mov_b32 s33, 0x42FE0000")            # +127.0f
-    e("    s_mov_b32 s34, 0xC2FE0000")            # -127.0f
-    e("    s_mov_b32 s35, 0x7FFFFFFF")            # abs mask
-    e("    s_mov_b32 s36, 0xFFFF")                # lo16 mask
-    e("    s_mov_b32 s37, 0xF1000000")            # -inf
-
-    # Offset K_cache & V_cache to KV head g and dim quarter qd:
-    #   kv16: cell stride = 1024 B (2*256*2), g stride = 512 B, qd stride = 128 B
-    #   f32 : cell stride = 2048 B (2*256*4), g stride = 1024 B, qd stride = 256 B
+    # Offset K_cache & V_cache to KV head g and dim quarter qd
     if kv16:
-        e("    s_lshl_b32 s25, s22, 9")           # g * 512
-        e("    s_lshl_b32 s26, s20, 7")           # qd * 128
+        e("    s_lshl_b32 s31, s22, 9")           # g * 512
+        e("    s_lshl_b32 s32, s20, 7")           # qd * 128
     else:
-        e("    s_lshl_b32 s25, s22, 10")          # g * 1024
-        e("    s_lshl_b32 s26, s20, 8")           # qd * 256
-    s_add("s25", "s25", "s26")
-    s_add("s8", "s8", "s25")
-    s_addc("s9", "s9", "0")
-    s_add("s10", "s10", "s25")
-    s_addc("s11", "s11", "0")
+        e("    s_lshl_b32 s31, s22, 10")          # g * 1024
+        e("    s_lshl_b32 s32, s20, 8")           # qd * 256
+    ctx.s_add("s31", "s31", "s32")
+    ctx.s_add("s8", "s8", "s31")
+    ctx.s_addc("s9", "s9", "0")
+    ctx.s_add("s10", "s10", "s31")
+    ctx.s_addc("s11", "s11", "0")
 
-    # Select 2-row dense or per-row sparse mode (see header):
-    # row1_valid = min(row0 + 1, nrows - 1) -> s25; r1 = pos0 + row1_valid -> s26
-    s_add("s25", "s24", "1")
-    s_sub("s26", "s17", "1")
-    e("    s_cmp_gt_u32 s25, s26")
-    e("    s_cselect_b32 s25, s26, s25")          # s25 = row1_clamped
-    s_add("s26", "s16", "s25")                    # r1 = pos0 + row1_clamped
-    s_add("s27", "s26", "1")
-    e("    s_lshr_b32 s27, s27, 2")               # nv1 = (r1 + 1) >> 2
-    e("    s_cmp_le_u32 s27, 512")
-    e("    s_cselect_b32 s28, 1, 0")              # s28 = is_joint_dense (1 iff dense)
+    emit_union_build(ctx)
 
-    # Row-pass loop (see header):
-    #   if is_joint_dense == 1: run 1 pass covering BOTH row0 (cols 0..7) and row1 (cols 8..15)
-    #   else (sparse): pass 0 runs row0 (cols 0..7), pass 1 runs row1 if row0+1 < nrows
-    e("    s_mov_b32 s29, 0")                     # s29 = pass_idx (0 or 1)
+    e("    s_mov_b32 s35, 0x7FFFFFFF")
+    e("    s_mov_b32 s37, 0x05040100")
+    e("    s_mov_b32 s38, 0x07060302")
 
-    e(".Lrow_pass:")
-    # cur_row0 = row0 + pass_idx -> s30
-    s_add("s30", "s24", "s29")
-    e("    s_cmp_ge_u32 s30, s17")
-    e("    s_cbranch_scc1 .Lexit")
+    emit_col_addr_setup(ctx, T)
 
-    # Per-pass dense flag s56 and causal bound s57 (fixes boundary pair r0=2050 dense / r1=2051 sparse):
-    #   joint_dense (s28==1): s56 = 1, s57 = r1 (s26)
-    #   split pass  (s28==0): s57 = pos0 + cur_row0, s56 = (((s57 + 1) >> 2) <= 512)
-    e("    s_cmp_eq_u32 s28, 1")
-    e("    s_cbranch_scc0 .Lpass_split_chk")
-    e("    s_mov_b32 s56, 1")
-    e("    s_mov_b32 s57, s26")
-    e("    s_branch .Lpass_mode_done")
-    e(".Lpass_split_chk:")
-    s_add("s57", "s16", "s30")
-    s_add("s31", "s57", "1")
-    e("    s_lshr_b32 s31, s31, 2")
-    e("    s_cmp_le_u32 s31, 512")
-    e("    s_cselect_b32 s56, 1, 0")
-    e(".Lpass_mode_done:")
-
-    # Compute per-lane Q/out/gate address for col (0..15):
-    #   joint_dense: row_c = (col < 8) ? row0 : row1_clamped; h_c = g*8 + (col & 7)
-    #   sparse     : row_c = cur_row0;                        h_c = g*8 + (col & 7)
-    e("    v_and_b32_e32 v5, 7, v2")              # col & 7
-    e("    s_lshl_b32 s31, s22, 3")               # g * 8
-    e("    v_add_nc_u32_e32 v5, s31, v5")         # v5 = h_c (0..15)
-    e("    v_mov_b32_e32 v6, s30")                # default row_c = cur_row0
-    e("    s_cmp_eq_u32 s28, 1")
-    e("    s_cbranch_scc0 .Lrc_set")
-    e("    v_cmp_le_u32_e32 vcc_lo, 8, v2")
-    e("    v_mov_b32_e32 v82, s25")
-    e("    v_cndmask_b32_e32 v6, s30, v82, vcc_lo")  # v6 = (col >= 8) ? row1_clamped : row0
-    e(".Lrc_set:")
-    # v7 = ((row_c * 16 + h_c) * 256 + qd * 64) * 4
-    e("    v_lshlrev_b32_e32 v7, 4, v6")
-    e("    v_add_nc_u32_e32 v7, v7, v5")
-    e("    v_lshlrev_b32_e32 v7, 10, v7")         # rh * 1024
-    e("    s_lshl_b32 s31, s20, 8")               # qd * 256
-    e("    v_add_nc_u32_e32 v7, s31, v7")         # v7 = base byte offset into Q / gate / out
-
-    # Per-lane causal limit r_c = pos0 + row_c -> v6 (kept live)
-    e("    v_add_nc_u32_e32 v6, s16, v6")
-
-    # -------------------------------------------------------------------------
-    # 1. Quantize Q (64 dims for wave qd) -> Q_i8 in v[48:55] (gfx12) or v[48:63] (gfx11)
-    #    and v47 = (amax_q / 127.0f) * scale * log2(e)
-    # -------------------------------------------------------------------------
+    # 1. Load Q (64 dims) -> scale by 1/amax_q -> packed Q_f16 in v[48:63] (gfx12) or v[48:79] (gfx11)
+    #    v47 = amax_q * scale * log2(e)
     if is12:
-        # gfx1201: half=0 loads dims 0..7, 16..23, 32..39, 48..55; half=1 loads +8..+15
-        e("    v_lshlrev_b32_e32 v80, 5, v3")     # half * 32
-        e("    v_add_nc_u32_e32 v80, v7, v80")
-        e("    v_mov_b32_e32 v81, 0")
+        e(f"    v_lshlrev_b32_e32 v{T}, 5, v3")
+        e(f"    v_add_nc_u32_e32 v{T}, v7, v{T}")
+        e(f"    v_mov_b32_e32 v{T + 1}, 0")
         for db in range(4):
-            e(f"    global_load_b128 v[84:87], v80, s[6:7] offset:{db * 64 + 0}")
-            e(f"    global_load_b128 v[88:91], v80, s[6:7] offset:{db * 64 + 16}")
-            wait_vm(0)
+            e(f"    global_load_b128 v[{T + 4}:{T + 7}], v{T}, s[6:7] offset:{db * 64 + 0}")
+            e(f"    global_load_b128 v[{T + 8}:{T + 11}], v{T}, s[6:7] offset:{db * 64 + 16}")
+            ctx.wait_vm(0)
             for j in range(8):
-                e(f"    v_and_b32_e32 v82, s35, v{84 + j}")
-                vmax_f32("v81", "v81", "v82")
-        e("    ds_bpermute_b32 v82, v4, v81")
-        wait_lgkm(0)
-        vmax_f32("v81", "v81", "v82")             # amax_q
+                e(f"    v_and_b32_e32 v{T + 2}, s35, v{T + 4 + j}")
+                ctx.vmax_f32(f"v{T + 1}", f"v{T + 1}", f"v{T + 2}")
+        e(f"    ds_bpermute_b32 v{T + 2}, v4, v{T + 1}")
+        ctx.wait_lgkm(0)
+        ctx.vmax_f32(f"v{T + 1}", f"v{T + 1}", f"v{T + 2}")
     else:
-        # gfx1151: replicated across half-waves, load all 64 floats (4 dbs x 16)
-        e("    v_mov_b32_e32 v80, v7")
-        e("    v_mov_b32_e32 v81, 0")
+        e(f"    v_mov_b32_e32 v{T}, v7")
+        e(f"    v_mov_b32_e32 v{T + 1}, 0")
         for db in range(4):
             for c in range(4):
-                e(f"    global_load_b128 v[{84 + c*4}:{87 + c*4}], v80, s[6:7] offset:{db * 64 + c * 16}")
-            wait_vm(0)
+                e(f"    global_load_b128 v[{T + 4 + c * 4}:{T + 7 + c * 4}], v{T}, s[6:7] offset:{db * 64 + c * 16}")
+            ctx.wait_vm(0)
             for j in range(16):
-                e(f"    v_and_b32_e32 v82, s35, v{84 + j}")
-                vmax_f32("v81", "v81", "v82")
+                e(f"    v_and_b32_e32 v{T + 2}, s35, v{T + 4 + j}")
+                ctx.vmax_f32(f"v{T + 1}", f"v{T + 1}", f"v{T + 2}")
 
-    # v47 = (amax_q / 127.0f) * scale * log2(e)
-    e("    v_mul_f32_e32 v47, 0x3C010204, v81")   # amax_q / 127
-    e("    v_mul_f32_e32 v47, s18, v47")          # * scale
-    e("    v_mul_f32_e32 v47, 0x3FB8AA3B, v47")   # * log2(e)
-    # v83 = inv_sq
-    e("    v_rcp_f32_e32 v83, v81")
-    e("    v_mul_f32_e32 v83, s33, v83")
-    e("    v_cmp_lt_f32_e32 vcc_lo, 0, v81")
-    e("    v_cndmask_b32_e32 v83, 0, v83, vcc_lo")
+    e(f"    v_mul_f32_e32 v47, s18, v{T + 1}")
+    e("    v_mul_f32_e32 v47, 0x3FB8AA3B, v47")
+    e(f"    v_rcp_f32_e32 v{T + 3}, v{T + 1}")
+    e(f"    v_cmp_lt_f32_e32 vcc_lo, 0, v{T + 1}")
+    e(f"    v_cndmask_b32_e32 v{T + 3}, 0, v{T + 3}, vcc_lo")
 
     if is12:
         for db in range(4):
-            e(f"    global_load_b128 v[84:87], v80, s[6:7] offset:{db * 64 + 0}")
-            e(f"    global_load_b128 v[88:91], v80, s[6:7] offset:{db * 64 + 16}")
-            wait_vm(0)
-            q4_pack(48 + db * 2 + 0, 84, 85, 86, 87, 83, 81, 82)
-            q4_pack(48 + db * 2 + 1, 88, 89, 90, 91, 83, 81, 82)
+            e(f"    global_load_b128 v[{T + 4}:{T + 7}], v{T}, s[6:7] offset:{db * 64 + 0}")
+            e(f"    global_load_b128 v[{T + 8}:{T + 11}], v{T}, s[6:7] offset:{db * 64 + 16}")
+            ctx.wait_vm(0)
+            for j in range(4):
+                pack_f32_to_f16x2(48 + db * 4 + j, T + 4 + j * 2, T + 5 + j * 2, T + 3, T + 1, T + 2)
     else:
         for db in range(4):
             for c in range(4):
-                e(f"    global_load_b128 v[{84 + c*4}:{87 + c*4}], v80, s[6:7] offset:{db * 64 + c * 16}")
-            wait_vm(0)
-            for c in range(4):
-                q4_pack(48 + db * 4 + c, 84 + c * 4, 85 + c * 4, 86 + c * 4, 87 + c * 4, 83, 81, 82)
+                e(f"    global_load_b128 v[{T + 4 + c * 4}:{T + 7 + c * 4}], v{T}, s[6:7] offset:{db * 64 + c * 16}")
+            ctx.wait_vm(0)
+            for j in range(8):
+                pack_f32_to_f16x2(48 + db * 8 + j, T + 4 + j * 2, T + 5 + j * 2, T + 3, T + 1, T + 2)
 
-    # Zero O[0..31] in v[8:39], m_run (v40) = -inf, l_run (v41) = 0, first_tile (s38) = 1
+    # Zero O[8..39], init m_run = -1e20f (s30), l_run = 0
     for r in range(8, 40):
         e(f"    v_mov_b32_e32 v{r}, 0")
-    e("    v_mov_b32_e32 v40, s37")               # m_run = -inf
-    e("    v_mov_b32_e32 v41, 0")                 # l_run = 0
-    e("    s_mov_b32 s38, 1")                     # first_tile = 1
+    e("    v_mov_b32_e32 v40, s30")
+    e("    v_mov_b32_e32 v41, 0")
 
-    # Setup tile count & mode:
-    #   pass_is_dense (s56==1): n_tiles = (s57 + 16) >> 4 -> s39 (dense contiguous cells 0..s57)
-    #   sparse        (s56==0): n_tiles = 128 + (tail > 0 ? 1 : 0) -> s39; s[40:41] = sel + cur_row0*4096 + 16
-    e("    s_cmp_eq_u32 s56, 1")
-    e("    s_cbranch_scc0 .Lsetup_sparse")
-    s_add("s39", "s57", "16")
-    e("    s_lshr_b32 s39, s39, 4")               # ceil((r_max+1)/16)
-    e("    s_mov_b32 s42, 0")                     # cur_r_sparse unused
-    e("    s_branch .Lsetup_lds")
-
-    e(".Lsetup_sparse:")
-    s_add("s42", "s16", "s30")                    # s42 = r = pos0 + cur_row0
-    s_add("s43", "s42", "1")
-    e("    s_and_b32 s44, s43, 3")                # s44 = tail (0..3)
-    e("    s_cmp_gt_u32 s44, 0")
-    e("    s_cselect_b32 s39, 1, 0")
-    s_add("s39", "s39", "128")                    # 128 blocks-of-4 + optional tail tile
-    e("    s_lshl_b32 s43, s30, 12")              # cur_row0 * 4096
-    s_add("s43", "s43", "16")                     # +16 -> sel[row][4]
-    s_add("s40", "s14", "s43")
-    s_addc("s41", "s15", "0")
-
-    e(".Lsetup_lds:")
-    # Precompute LDS addresses:
-    #   v42 = S_part store addr = qd*1024 + col*64 + (half*32 if gfx12 else half*4)
-    #   v43 = S_part read addr  = col*64 + (half*32 if gfx12 else half*4)
-    #   v44 = V_T_i8 store addr = 4096 + qd*1024 + half*512 + m (each half-wave handles 32 dims)
-    #   v45 = V_T_i8 read addr  = 4096 + qd*1024 + m*16 + (half*8 if gfx12 else 0)
-    #   v46 = scale_v/k base    = 8192 + qd*256 + (half*32 if gfx12 else half*4)
-    e("    s_lshl_b32 s45, s20, 10")              # qd * 1024
-    e("    v_lshlrev_b32_e32 v43, 6, v2")         # col * 64
-    if is12:
-        e("    v_lshlrev_b32_e32 v80, 5, v3")     # half * 32
-    else:
-        e("    v_lshlrev_b32_e32 v80, 2, v3")     # half * 4
-    e("    v_add_nc_u32_e32 v43, v43, v80")
+    # Precompute LDS addresses (slot_w = LDS_SPART + qd * 2112):
+    #   v42 = slot_w + lane * 32                 (S_part store)
+    #   v43 = LDS_SPART + lane * 32              (S_part read, stride 2112)
+    #   v44 = slot_w + half * 1088 + (m&1)*32 + (m>>1)*4  (0-bank-conflict V_T_f16 b32 store)
+    #   v45 = slot_w + m * 32 + (half * 16 if gfx12 else 0) (WMMA V_T_f16 b128 read)
+    #   VSEL_F16 = (m&1)==0 ? 0x05040100 : 0x03020706
+    e(f"    s_mul_i32 s45, s20, {SLOT_STRIDE}")
+    ctx.s_add("s46", "s45", str(LDS_SPART))       # slot_w
+    e(f"    v_lshl_add_u32 v43, v1, 5, {LDS_SPART}")
     e("    v_add_nc_u32_e32 v42, s45, v43")
 
-    e("    s_mov_b32 s46, 4096")
-    s_add("s46", "s46", "s45")                    # s46 = 4096 + qd * 1024
-    e("    v_lshlrev_b32_e32 v44, 9, v3")         # half * 512 (32 dims * 16 B)
-    e("    v_add_nc_u32_e32 v44, v44, v2")        # + m (= t)
+    e(f"    v_and_b32_e32 v{T}, 1, v2")           # r = m & 1
+    e(f"    v_lshrrev_b32_e32 v{T + 1}, 1, v2")   # p = m >> 1 (0..7)
+    e(f"    v_cmp_eq_u32_e32 vcc_lo, 0, v{T}")
+    e(f"    v_mov_b32_e32 v{T + 2}, 0x03020706")
+    e(f"    v_cndmask_b32_e64 v{VSEL_F16}, v{T + 2}, s37, vcc_lo")
+    e("    v_mul_lo_u32 v44, v3, 1088")           # half * 1088
+    e(f"    v_lshl_add_u32 v44, v{T}, 5, v44")    # + r * 32
+    e(f"    v_lshl_add_u32 v44, v{T + 1}, 2, v44")  # + p * 4
     e("    v_add_nc_u32_e32 v44, s46, v44")
 
-    e("    v_lshlrev_b32_e32 v45, 4, v2")         # m * 16
+    e("    v_lshlrev_b32_e32 v45, 5, v2")         # m * 32
     if is12:
-        e("    v_lshlrev_b32_e32 v80, 3, v3")     # half * 8
-        e("    v_add_nc_u32_e32 v45, v45, v80")
+        e("    v_lshl_add_u32 v45, v3, 4, v45")   # + half * 16
     e("    v_add_nc_u32_e32 v45, s46, v45")
 
-    e("    s_lshl_b32 s47, s20, 8")               # qd * 256
-    s_add("s47", "s47", "8192")                   # s47 = 8192 + qd * 256
-    if is12:
-        e("    v_lshlrev_b32_e32 v46, 5, v3")
-    else:
-        e("    v_lshlrev_b32_e32 v46, 2, v3")
-    e("    v_add_nc_u32_e32 v46, s47, v46")
-
-    e("    s_mov_b32 s48, 0")                     # tile = 0 .. n_tiles - 1
+    e("    s_mov_b32 s48, 0")
+    cell_shift = 10 if kv16 else 11
 
     # =========================================================================
-    # Main KV Tile Loop (16 cells per tile)
+    # Main KV Tile Loop (16 cells per tile; direct FP16 WMMA, zero requant)
     # =========================================================================
     e(".Ltile_lp:")
-    # Compute v72 = cell_pos[m] (0..r) and s49 = valid_cell_mask for lane m (0..15)
-    e("    s_cmp_eq_u32 s56, 1")
-    e("    s_cbranch_scc0 .Lcell_sparse")
-    e("    s_lshl_b32 s50, s48, 4")               # t_blk = tile * 16
-    e("    v_add_nc_u32_e32 v72, s50, v2")        # cell_pos = t_blk + m
-    e("    v_cmp_ge_u32_e32 vcc_lo, s57, v72")    # s57 >= v72 (<= pass_r_max)
-    e("    s_mov_b32 s49, vcc_lo")
-    e("    s_branch .Lcell_ready")
+    emit_tile_cells(ctx, VCELL, T)
+    e(f"    v_lshlrev_b32_e32 v{VOFF}, {cell_shift}, v{VCELL}")
 
-    e(".Lcell_sparse:")
-    e("    s_cmp_lt_u32 s48, 128")
-    e("    s_cbranch_scc0 .Lcell_tail")
-    # Load 4 block IDs from sel_ptr -> s[52:55]
-    e("    s_lshl_b32 s50, s48, 4")               # tile * 16 bytes
-    e("    s_load_b128 s[52:55], s[40:41], s50")
-    wait_km(0)
-    # Select blk_id for m >> 2 in {0,1,2,3}
-    e("    v_lshrrev_b32_e32 v80, 2, v2")         # blk_idx (0..3)
-    e("    v_and_b32_e32 v81, 3, v2")             # cell_in_blk (0..3)
-    e("    v_mov_b32_e32 v72, s52")
-    e("    v_cmp_eq_u32_e32 vcc_lo, 1, v80")
-    e("    v_mov_b32_e32 v82, s53")
-    e("    v_cndmask_b32_e32 v72, v72, v82, vcc_lo")
-    e("    v_cmp_eq_u32_e32 vcc_lo, 2, v80")
-    e("    v_mov_b32_e32 v82, s54")
-    e("    v_cndmask_b32_e32 v72, v72, v82, vcc_lo")
-    e("    v_cmp_eq_u32_e32 vcc_lo, 3, v80")
-    e("    v_mov_b32_e32 v82, s55")
-    e("    v_cndmask_b32_e32 v72, v72, v82, vcc_lo")
-    e("    v_lshlrev_b32_e32 v72, 2, v72")
-    e("    v_add_nc_u32_e32 v72, v72, v81")       # cell_pos = blk_id * 4 + (m & 3)
-    e("    s_mov_b32 s49, -1")                    # all 16 cells valid
-    e("    s_branch .Lcell_ready")
-
-    e(".Lcell_tail:")
-    # Tail cells: (r + 1) & ~3 .. r (1..3 cells)
-    s_add("s50", "s42", "1")
-    e("    s_and_b32 s50, s50, 0xFFFFFFFC")
-    e("    v_add_nc_u32_e32 v72, s50, v2")
-    e("    v_cmp_ge_u32_e32 vcc_lo, s42, v72")
-    e("    s_mov_b32 s49, vcc_lo")
-
-    e(".Lcell_ready:")
-    # Compute byte offset v73 = cell_pos * cell_stride (+ half offset on gfx12)
-    cell_shift = 10 if kv16 else 11
-    e(f"    v_lshlrev_b32_e32 v73, {cell_shift}, v72")  # cell_pos * (1024 or 2048)
-
-    # -------------------------------------------------------------------------
-    # 2. Load & quantize K[cell[m], g, qd*64..+63] -> 4x INT8 WMMA -> S_part in v[64:71]
-    # -------------------------------------------------------------------------
-    # Pass A: compute amax_k[m, qd]
-    e("    v_mov_b32_e32 v74, 0")                 # amax_k = 0
+    # 2. Load K straight into FP16 WMMA operands -> 4x v_wmma_f32_16x16x16_f16 -> S_part
     if is12:
-        half_k_shift = 4 if kv16 else 5           # 8 f16 = 16 B, 8 f32 = 32 B
-        e(f"    v_lshlrev_b32_e32 v75, {half_k_shift}, v3")
-        e("    v_add_nc_u32_e32 v75, v73, v75")
+        if kv16:
+            e(f"    v_lshlrev_b32_e32 v{VADDR}, 4, v3")       # half * 16 B (8 f16)
+            e(f"    v_add_nc_u32_e32 v{VADDR}, v{VOFF}, v{VADDR}")
+            for r in range(T, T + 16):
+                e(f"    v_mov_b32_e32 v{r}, 0")
+            e("    s_and_saveexec_b32 s50, s49")
+            for db in range(4):
+                e(f"    global_load_b128 v[{T + db * 4}:{T + db * 4 + 3}], v{VADDR}, s[8:9] offset:{db * 32}")
+            e("    s_mov_b32 exec_lo, s50")
+            for db in range(4):
+                ctx.wait_vm(3 - db)
+                wmma_f16(S, T + db * 4, 48 + db * 4, None if db == 0 else S)
+        else:
+            e(f"    v_lshlrev_b32_e32 v{VADDR}, 5, v3")       # half * 32 B (8 f32)
+            e(f"    v_add_nc_u32_e32 v{VADDR}, v{VOFF}, v{VADDR}")
+            for db in range(4):
+                for r in range(T, T + 8):
+                    e(f"    v_mov_b32_e32 v{r}, 0")
+                e("    s_and_saveexec_b32 s50, s49")
+                e(f"    global_load_b128 v[{T}:{T + 3}], v{VADDR}, s[8:9] offset:{db * 64 + 0}")
+                e(f"    global_load_b128 v[{T + 4}:{T + 7}], v{VADDR}, s[8:9] offset:{db * 64 + 16}")
+                e("    s_mov_b32 exec_lo, s50")
+                ctx.wait_vm(0)
+                for j in range(4):
+                    pack_f32_to_f16x2(T + 8 + j, T + j * 2, T + j * 2 + 1, None, T + 12, T + 13)
+                wmma_f16(S, T + 8, 48 + db * 4, None if db == 0 else S)
     else:
-        e("    v_mov_b32_e32 v75, v73")
-
-    for db in range(4):
-        if is12:
-            if kv16:
-                for r in range(84, 88):
+        if kv16:
+            # Load 2 db steps at a time (16 VGPRs = 4x b128) to stay within 128 VGPRs
+            for blk in (0, 2):
+                for r in range(T, T + 16):
                     e(f"    v_mov_b32_e32 v{r}, 0")
                 e("    s_and_saveexec_b32 s50, s49")
-                e(f"    global_load_b128 v[84:87], v75, s[8:9] offset:{db * 32}")
+                for dbi in range(2):
+                    db = blk + dbi
+                    e(f"    global_load_b128 v[{T + dbi * 8}:{T + dbi * 8 + 3}], v{VOFF}, s[8:9] offset:{db * 32 + 0}")
+                    e(f"    global_load_b128 v[{T + dbi * 8 + 4}:{T + dbi * 8 + 7}], v{VOFF}, s[8:9] offset:{db * 32 + 16}")
                 e("    s_mov_b32 exec_lo, s50")
-                wait_vm(0)
-                for k in range(4):
-                    e(f"    v_and_b32_e32 v80, s36, v{84 + k}")
-                    e(f"    v_lshrrev_b32_e32 v81, 16, v{84 + k}")
-                    e("    v_cvt_f32_f16_e32 v80, v80")
-                    e("    v_cvt_f32_f16_e32 v81, v81")
-                    e("    v_and_b32_e32 v80, s35, v80")
-                    e("    v_and_b32_e32 v81, s35, v81")
-                    vmax_f32("v74", "v74", "v80")
-                    vmax_f32("v74", "v74", "v81")
-            else:
-                for r in range(84, 92):
+                ctx.wait_vm(2)
+                wmma_f16(S, T, 48 + blk * 8, None if blk == 0 else S)
+                ctx.wait_vm(0)
+                wmma_f16(S, T + 8, 48 + (blk + 1) * 8, S)
+        else:
+            for db in range(4):
+                for r in range(T, T + 16):
                     e(f"    v_mov_b32_e32 v{r}, 0")
                 e("    s_and_saveexec_b32 s50, s49")
-                e(f"    global_load_b128 v[84:87], v75, s[8:9] offset:{db * 64 + 0}")
-                e(f"    global_load_b128 v[88:91], v75, s[8:9] offset:{db * 64 + 16}")
+                for c in range(4):
+                    e(f"    global_load_b128 v[{T + c * 4}:{T + c * 4 + 3}], v{VOFF}, s[8:9] offset:{db * 64 + c * 16}")
                 e("    s_mov_b32 exec_lo, s50")
-                wait_vm(0)
+                ctx.wait_vm(0)
                 for j in range(8):
-                    e(f"    v_and_b32_e32 v80, s35, v{84 + j}")
-                    vmax_f32("v74", "v74", "v80")
-        else:
-            if kv16:
-                for r in range(84, 92):
-                    e(f"    v_mov_b32_e32 v{r}, 0")
-                e("    s_and_saveexec_b32 s50, s49")
-                e(f"    global_load_b128 v[84:87], v75, s[8:9] offset:{db * 32 + 0}")
-                e(f"    global_load_b128 v[88:91], v75, s[8:9] offset:{db * 32 + 16}")
-                e("    s_mov_b32 exec_lo, s50")
-                wait_vm(0)
-                for k in range(8):
-                    e(f"    v_and_b32_e32 v80, s36, v{84 + k}")
-                    e(f"    v_lshrrev_b32_e32 v81, 16, v{84 + k}")
-                    e("    v_cvt_f32_f16_e64 v80, v80")
-                    e("    v_cvt_f32_f16_e64 v81, v81")
-                    e("    v_and_b32_e32 v80, s35, v80")
-                    e("    v_and_b32_e32 v81, s35, v81")
-                    vmax_f32("v74", "v74", "v80")
-                    vmax_f32("v74", "v74", "v81")
-            else:
-                for r in range(84, 100):
-                    e(f"    v_mov_b32_e32 v{r}, 0")
-                e("    s_and_saveexec_b32 s50, s49")
-                for c in range(4):
-                    e(f"    global_load_b128 v[{84 + c*4}:{87 + c*4}], v75, s[8:9] offset:{db * 64 + c * 16}")
-                e("    s_mov_b32 exec_lo, s50")
-                wait_vm(0)
-                for j in range(16):
-                    e(f"    v_and_b32_e32 v80, s35, v{84 + j}")
-                    vmax_f32("v74", "v74", "v80")
+                    pack_f32_to_f16x2(T + 16 + j, T + j * 2, T + j * 2 + 1, None, T + 24, T + 25)
+                wmma_f16(S, T + 16, 48 + db * 8, None if db == 0 else S)
 
-    if is12:
-        e("    ds_bpermute_b32 v80, v4, v74")
-        wait_lgkm(0)
-        vmax_f32("v74", "v74", "v80")
-
-    # Store scale_k[m] = amax_k / 127.0f to 8192 + qd*256 + m*4 (half==0 only)
-    e("    v_mul_f32_e32 v80, 0x3C010204, v74")
-    e("    v_cmp_eq_u32_e32 vcc_lo, 0, v3")
-    e("    s_and_saveexec_b32 s50, vcc_lo")
-    e("    v_lshlrev_b32_e32 v81, 2, v2")
-    e("    v_add_nc_u32_e32 v81, s47, v81")
-    e("    ds_store_b32 v81, v80")
-    e("    s_mov_b32 exec_lo, s50")
-
-    # v74 = inv_sk
-    e("    v_rcp_f32_e32 v80, v74")
-    e("    v_mul_f32_e32 v80, s33, v80")
-    e("    v_cmp_lt_f32_e32 vcc_lo, 0, v74")
-    e("    v_cndmask_b32_e32 v74, 0, v80, vcc_lo")
-
-    # Pass B: quantize K -> 4x INT8 WMMA -> S_i32 in v[64:71]
-    for db in range(4):
-        if is12:
-            if kv16:
-                for r in range(84, 88):
-                    e(f"    v_mov_b32_e32 v{r}, 0")
-                e("    s_and_saveexec_b32 s50, s49")
-                e(f"    global_load_b128 v[84:87], v75, s[8:9] offset:{db * 32}")
-                e("    s_mov_b32 exec_lo, s50")
-                wait_vm(0)
-                for k in range(4):
-                    e(f"    v_and_b32_e32 v80, s36, v{84 + k}")
-                    e(f"    v_lshrrev_b32_e32 v81, 16, v{84 + k}")
-                    e(f"    v_cvt_f32_f16_e32 v{92 + k * 2 + 0}, v80")
-                    e(f"    v_cvt_f32_f16_e32 v{92 + k * 2 + 1}, v81")
-                q4_pack(82, 92, 93, 94, 95, 74, 80, 81)
-                q4_pack(83, 96, 97, 98, 99, 74, 80, 81)
-            else:
-                for r in range(84, 92):
-                    e(f"    v_mov_b32_e32 v{r}, 0")
-                e("    s_and_saveexec_b32 s50, s49")
-                e(f"    global_load_b128 v[84:87], v75, s[8:9] offset:{db * 64 + 0}")
-                e(f"    global_load_b128 v[88:91], v75, s[8:9] offset:{db * 64 + 16}")
-                e("    s_mov_b32 exec_lo, s50")
-                wait_vm(0)
-                q4_pack(82, 84, 85, 86, 87, 74, 80, 81)
-                q4_pack(83, 88, 89, 90, 91, 74, 80, 81)
-            wmma_s(64, 82, 48 + db * 2, db == 0)
-        else:
-            if kv16:
-                for r in range(84, 92):
-                    e(f"    v_mov_b32_e32 v{r}, 0")
-                e("    s_and_saveexec_b32 s50, s49")
-                e(f"    global_load_b128 v[84:87], v75, s[8:9] offset:{db * 32 + 0}")
-                e(f"    global_load_b128 v[88:91], v75, s[8:9] offset:{db * 32 + 16}")
-                e("    s_mov_b32 exec_lo, s50")
-                wait_vm(0)
-                for q in range(4):
-                    e(f"    v_and_b32_e32 v92, s36, v{84 + q * 2 + 0}")
-                    e(f"    v_lshrrev_b32_e32 v93, 16, v{84 + q * 2 + 0}")
-                    e(f"    v_and_b32_e32 v94, s36, v{84 + q * 2 + 1}")
-                    e(f"    v_lshrrev_b32_e32 v95, 16, v{84 + q * 2 + 1}")
-                    e("    v_cvt_f32_f16_e64 v92, v92")
-                    e("    v_cvt_f32_f16_e64 v93, v93")
-                    e("    v_cvt_f32_f16_e64 v94, v94")
-                    e("    v_cvt_f32_f16_e64 v95, v95")
-                    q4_pack(96 + q, 92, 93, 94, 95, 74, 80, 81)
-            else:
-                for r in range(84, 100):
-                    e(f"    v_mov_b32_e32 v{r}, 0")
-                e("    s_and_saveexec_b32 s50, s49")
-                for c in range(4):
-                    e(f"    global_load_b128 v[{84 + c*4}:{87 + c*4}], v75, s[8:9] offset:{db * 64 + c * 16}")
-                e("    s_mov_b32 exec_lo, s50")
-                wait_vm(0)
-                for q in range(4):
-                    q4_pack(96 + q, 84 + q * 4, 85 + q * 4, 86 + q * 4, 87 + q * 4, 74, 80, 81)
-            wmma_s(64, 96, 48 + db * 4, db == 0)
-
-    # Convert S_i32 -> S_part_log2 = float(S_i32) * scale_k[t] * q_eff_scale
-    wait_lgkm(0)
-    if is12:
-        e("    ds_load_b128 v[84:87], v46 offset:0")
-        e("    ds_load_b128 v[88:91], v46 offset:16")
-    else:
-        for r in range(8):
-            e(f"    ds_load_b32 v{84 + r}, v46 offset:{r * 8}")
-    wait_lgkm(0)
+    # Scale S_part by v47 = amax_q * scale * log2(e)
     for r in range(8):
-        e(f"    v_cvt_f32_i32_e32 v{64 + r}, v{64 + r}")
-        e(f"    v_mul_f32_e32 v{84 + r}, v{84 + r}, v47")
-        e(f"    v_mul_f32_e32 v{64 + r}, v{64 + r}, v{84 + r}")
+        e(f"    v_mul_f32_e32 v{S + r}, v{S + r}, v47")
 
-    # Store S_part[qd] -> LDS 0..4095 + barrier + fixed-order 0+1+2+3 reduction across all 4 waves
-    if is12:
-        e("    ds_store_b128 v42, v[64:67] offset:0")
-        e("    ds_store_b128 v42, v[68:71] offset:16")
-    else:
-        for r in range(8):
-            e(f"    ds_store_b32 v42, v{64 + r} offset:{r * 8}")
-    wait_lgkm(0)
-    barrier()
+    emit_spart_reduce(ctx, S, T, SLOT_STRIDE)
+    emit_score_mask(ctx, S, T, T + 1, T + 2, T + 3)
 
-    # Fixed-order sum: S = S_part[0] + S_part[1] + S_part[2] + S_part[3]
-    for q in range(4):
-        dst = 64 if q == 0 else 84
-        if is12:
-            e(f"    ds_load_b128 v[{dst}:{dst+3}], v43 offset:{q * 1024 + 0}")
-            e(f"    ds_load_b128 v[{dst+4}:{dst+7}], v43 offset:{q * 1024 + 16}")
-        else:
-            for r in range(8):
-                e(f"    ds_load_b32 v{dst + r}, v43 offset:{q * 1024 + r * 8}")
-        wait_lgkm(0)
-        if q > 0:
-            for r in range(8):
-                e(f"    v_add_f32_e32 v{64 + r}, v{64 + r}, v{84 + r}")
-    barrier()
+    # 3. Issue V global loads BEFORE softmax when kv16=True (overlaps V load with exp2) (see gen_qsa_attn_pf_f16_kv8.py)
+    if kv16:
+        e(f"    v_lshlrev_b32_e32 v{VADDR}, 6, v3")           # half * 64 B (32 f16)
+        e(f"    v_add_nc_u32_e32 v{VADDR}, v{VOFF}, v{VADDR}")
+        for r in range(T + 6, T + 22):
+            e(f"    v_mov_b32_e32 v{r}, 0")
+        e("    s_and_saveexec_b32 s50, s49")
+        for c in range(4):
+            e(f"    global_load_b128 v[{T + 6 + c * 4}:{T + 9 + c * 4}], v{VADDR}, s[10:11] offset:{c * 16}")
+        e("    s_mov_b32 exec_lo, s50")
 
-    # Mask OOB/causal positions:
-    #   pass_is_dense: keep S[r] iff t_r <= r_c (v6)
-    #   sparse tail  : keep S[r] iff t_r < tail (s44)
-    e("    s_cmp_eq_u32 s56, 1")
-    e("    s_cbranch_scc0 .Lmask_sparse")
-    e("    s_lshl_b32 s50, s48, 4")               # recompute t_blk (s50 was clobbered by saveexec)
-    if is12:
-        e("    v_lshlrev_b32_e32 v80, 3, v3")     # half * 8
-        e("    v_add_nc_u32_e32 v80, s50, v80")   # t_blk + half * 8
-        step = 1
-    else:
-        e("    v_add_nc_u32_e32 v80, s50, v3")    # t_blk + half
-        step = 2
-    for r in range(8):
-        e("    v_cmp_le_u32_e32 vcc_lo, v80, v6")
-        e(f"    v_cndmask_b32_e32 v{64 + r}, s37, v{64 + r}, vcc_lo")
-        if r < 7:
-            e(f"    v_add_nc_u32_e32 v80, {step}, v80")
-    e("    s_branch .Lsoftmax")
+    emit_online_softmax(ctx, S, T, T + 1, T + 2, T + 3, T + 4)
 
-    e(".Lmask_sparse:")
-    e("    s_cmp_lt_u32 s48, 128")
-    e("    s_cbranch_scc1 .Lsoftmax")
-    if is12:
-        e("    v_lshlrev_b32_e32 v80, 3, v3")
-        step = 1
-    else:
-        e("    v_mov_b32_e32 v80, v3")
-        step = 2
-    for r in range(8):
-        e("    v_cmp_gt_u32_e32 vcc_lo, s44, v80")
-        e(f"    v_cndmask_b32_e32 v{64 + r}, s37, v{64 + r}, vcc_lo")
-        if r < 7:
-            e(f"    v_add_nc_u32_e32 v80, {step}, v80")
-
-    # -------------------------------------------------------------------------
-    # 3. Online Softmax + Pack Unsigned P_u8 (v[76:77] on gfx12, v[76:79] on gfx11)
-    # -------------------------------------------------------------------------
-    e(".Lsoftmax:")
-    vmax_f32("v80", "v64", "v65")
-    vmax_f32("v81", "v66", "v67")
-    vmax_f32("v82", "v68", "v69")
-    vmax_f32("v83", "v70", "v71")
-    vmax_f32("v80", "v80", "v81")
-    vmax_f32("v82", "v82", "v83")
-    vmax_f32("v80", "v80", "v82")
-    e("    ds_bpermute_b32 v81, v4, v80")
-    wait_lgkm(0)
-    vmax_f32("v80", "v80", "v81")                 # m_tile
-
-    vmax_f32("v82", "v40", "v80")                 # m_new
-    e("    v_sub_f32_e32 v81, v40, v82")
-    e("    v_exp_f32_e32 v81, v81")               # v81 = alpha
-    e("    v_mov_b32_e32 v40, v82")               # m_run = m_new
-
-    for r in range(8):
-        e(f"    v_sub_f32_e32 v{64 + r}, v{64 + r}, v82")
-        e(f"    v_exp_f32_e32 v{64 + r}, v{64 + r}")
-
-    e("    v_add_f32_e32 v80, v64, v65")
-    e("    v_add_f32_e32 v82, v66, v67")
-    e("    v_add_f32_e32 v83, v68, v69")
-    e("    v_add_f32_e32 v84, v70, v71")
-    e("    v_add_f32_e32 v80, v80, v82")
-    e("    v_add_f32_e32 v83, v83, v84")
-    e("    v_add_f32_e32 v80, v80, v83")
-    e("    ds_bpermute_b32 v82, v4, v80")
-    wait_lgkm(0)
-    e("    v_add_f32_e32 v80, v80, v82")
-    e("    v_fmac_f32_e32 v80, v41, v81")
-    e("    v_mov_b32_e32 v41, v80")               # l_run
-
-    # Rescale O[0..31] *= alpha (skip on first tile)
-    e("    s_cmp_eq_u32 s38, 0")
-    e("    s_cbranch_scc0 .Lskip_resc")
-    for r in range(8, 40):
-        e(f"    v_mul_f32_e32 v{r}, v81, v{r}")
-    e(".Lskip_resc:")
-    e("    s_mov_b32 s38, 0")
-
-    # Pack P_u8 = clamp(rndne(P * 255), 0, 255)
-    e("    s_mov_b32 s50, 0x437F0000")            # 255.0f
-    for blk, dst in ((0, 76), (4, 77)):
-        for i in range(4):
-            e(f"    v_mul_f32_e32 v80, s50, v{64 + blk + i}")
-            e("    v_rndne_f32_e32 v80, v80")
-            vmin_f32("v80", "s50", "v80")
-            if i == 0:
-                e(f"    v_cvt_u32_f32_e32 v{dst}, v80")
-            else:
-                e("    v_cvt_u32_f32_e32 v82, v80")
-                e(f"    v_lshlrev_b32_e32 v82, {i * 8}, v82")
-                e(f"    v_or_b32_e32 v{dst}, v{dst}, v82")
+    # Pack P (in [0, 1]) directly to P_f16 in v[PF16..PF16+3] (gfx12) or v[PF16..PF16+7] (gfx11)
+    for j in range(4):
+        pack_f32_to_f16x2(PF16 + j, S + j * 2, S + j * 2 + 1, None, T, T + 1)
 
     if not is12:
-        # Replicate P_u8 across both half-waves into v[76:79] via 2 bpermutes
-        e("    ds_bpermute_b32 v80, v4, v76")
-        e("    ds_bpermute_b32 v81, v4, v77")
-        wait_lgkm(0)
+        for j in range(4):
+            e(f"    ds_bpermute_b32 v{T + j}, v4, v{PF16 + j}")
+        ctx.wait_lgkm(0)
         e("    v_cmp_eq_u32_e32 vcc_lo, 0, v3")
-        e("    v_cndmask_b32_e32 v82, v80, v76, vcc_lo")
-        e("    v_cndmask_b32_e32 v83, v76, v80, vcc_lo")
-        e("    v_cndmask_b32_e32 v84, v81, v77, vcc_lo")
-        e("    v_cndmask_b32_e32 v85, v77, v81, vcc_lo")
-        e("    s_mov_b32 s50, 0x05010400")
-        e("    s_mov_b32 s51, 0x07030602")
-        e("    v_perm_b32 v76, v83, v82, s50")
-        e("    v_perm_b32 v77, v83, v82, s51")
-        e("    v_perm_b32 v78, v85, v84, s50")
-        e("    v_perm_b32 v79, v85, v84, s51")
+        for j in range(4):
+            e(f"    v_cndmask_b32_e32 v{T + 22 + j}, v{T + j}, v{PF16 + j}, vcc_lo")
+            e(f"    v_cndmask_b32_e32 v{S + j}, v{PF16 + j}, v{T + j}, vcc_lo")
+        for j in range(4):
+            e(f"    v_perm_b32 v{PF16 + 2 * j + 0}, v{S + j}, v{T + 22 + j}, s37")
+            e(f"    v_perm_b32 v{PF16 + 2 * j + 1}, v{S + j}, v{T + 22 + j}, s38")
 
-    # -------------------------------------------------------------------------
-    # 4. Load V[cell[m], g, qd*64..+63] -> per-dim quant -> private V_T_i8 LDS -> 4x INT8 WMMA
-    #    Half=0 handles dims 0..31 (4 chunks of 8), half=1 handles dims 32..63 (4 chunks of 8)
-    # -------------------------------------------------------------------------
-    v_half_shift = 6 if kv16 else 7               # 32 f16 = 64 B, 32 f32 = 128 B
-    e(f"    v_lshlrev_b32_e32 v80, {v_half_shift}, v3")
-    e("    v_add_nc_u32_e32 v80, v73, v80")       # V global addr for (cell[m], half*32)
-    e("    v_mov_b32_e32 v81, v44")               # running private V_T_i8 LDS addr
-    e("    v_lshlrev_b32_e32 v82, 7, v3")         # half * 128 (32 f32 scales)
-    e("    v_add_nc_u32_e32 v82, s47, v82")       # running private scale_v LDS addr
-
-    e("    v_cmp_eq_u32_e32 vcc_lo, 0, v2")       # t == 0?
-    e("    s_mov_b32 s50, vcc_lo")
-    e("    s_mov_b32 s51, 0")                     # ch = 0..3 (8 dims each -> 32 dims/half = 64 dims/wave)
-    e(".Lv_quant_lp:")
+    # 4. Transpose V_f16 -> wave-private slot (16x zero-bank-conflict ds_store_b32)
     if kv16:
-        for r in range(84, 88):
-            e(f"    v_mov_b32_e32 v{r}, 0")
-        e("    s_and_saveexec_b32 s52, s49")
-        e("    global_load_b128 v[84:87], v80, s[10:11]")
-        e("    s_mov_b32 exec_lo, s52")
-        wait_vm(0)
-        for k in range(4):
-            e(f"    v_and_b32_e32 v88, s36, v{84 + k}")
-            e(f"    v_lshrrev_b32_e32 v89, 16, v{84 + k}")
-            cvt = "v_cvt_f32_f16_e32" if is12 else "v_cvt_f32_f16_e64"
-            e(f"    {cvt} v{92 + k * 2 + 0}, v88")
-            e(f"    {cvt} v{92 + k * 2 + 1}, v89")
-        e("    v_add_nc_u32_e32 v80, 16, v80")
+        ctx.wait_vm(0)
+        for k in range(16):
+            src = T + 6 + k
+            e(f"    v_mov_b32_dpp v{T}, v{src} quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf")
+            e(f"    v_perm_b32 v{T + 1}, v{T}, v{src}, v{VSEL_F16}")
+            e(f"    ds_store_b32 v44, v{T + 1} offset:{k * 64}")
     else:
-        for r in range(92, 100):
-            e(f"    v_mov_b32_e32 v{r}, 0")
-        e("    s_and_saveexec_b32 s52, s49")
-        e("    global_load_b128 v[92:95], v80, s[10:11] offset:0")
-        e("    global_load_b128 v[96:99], v80, s[10:11] offset:16")
-        e("    s_mov_b32 exec_lo, s52")
-        wait_vm(0)
-        e("    v_add_nc_u32_e32 v80, 32, v80")
+        e(f"    v_lshlrev_b32_e32 v{VADDR}, 7, v3")           # half * 128 B (32 f32)
+        e(f"    v_add_nc_u32_e32 v{VADDR}, v{VOFF}, v{VADDR}")
+        for ch in range(4):
+            for r in range(T + 4, T + 12):
+                e(f"    v_mov_b32_e32 v{r}, 0")
+            e("    s_and_saveexec_b32 s50, s49")
+            e(f"    global_load_b128 v[{T + 4}:{T + 7}], v{VADDR}, s[10:11] offset:{ch * 32 + 0}")
+            e(f"    global_load_b128 v[{T + 8}:{T + 11}], v{VADDR}, s[10:11] offset:{ch * 32 + 16}")
+            e("    s_mov_b32 exec_lo, s50")
+            ctx.wait_vm(0)
+            for j in range(4):
+                pack_f32_to_f16x2(T + 12 + j, T + 4 + j * 2, T + 5 + j * 2, None, T, T + 1)
+            if not is12:
+                e("    s_nop 1")
+            for j in range(4):
+                src = T + 12 + j
+                e(f"    v_mov_b32_dpp v{T}, v{src} quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf")
+                e(f"    v_perm_b32 v{T + 1}, v{T}, v{src}, v{VSEL_F16}")
+                e(f"    ds_store_b32 v44, v{T + 1} offset:{(ch * 4 + j) * 64}")
+    ctx.wait_lgkm(0)
 
-    for d in range(8):
-        e(f"    v_and_b32_e32 v84, s35, v{92 + d}")
-        vmax_dpp(84, "quad_perm:[1,0,3,2]")
-        vmax_dpp(84, "quad_perm:[2,3,0,1]")
-        vmax_dpp(84, "row_xmask:4")
-        vmax_dpp(84, "row_xmask:8")
-        e("    v_mul_f32_e32 v85, 0x38018388, v84")   # amax_v / (127 * 255)
-        e("    s_and_saveexec_b32 s52, s50")
-        e(f"    ds_store_b32 v82, v85 offset:{d * 4}")
-        e("    s_mov_b32 exec_lo, s52")
-        e("    v_rcp_f32_e32 v86, v84")
-        e("    v_mul_f32_e32 v86, s33, v86")
-        e("    v_cmp_lt_f32_e32 vcc_lo, 0, v84")
-        e("    v_cndmask_b32_e32 v86, 0, v86, vcc_lo")
-        e(f"    v_mul_f32_e32 v87, v{92 + d}, v86")
-        e("    v_rndne_f32_e32 v87, v87")
-        vmin_f32("v87", "s33", "v87")
-        vmax_f32("v87", "s34", "v87")
-        e("    v_cvt_i32_f32_e32 v87, v87")
-        e(f"    ds_store_b8 v81, v87 offset:{d * 16}")
+    # 5. Prefetch V_T_f16 -> 4x FP16 WMMA into O[8..39]
+    vt_offs = (0, 512, 1088, 1600)
+    if is12:
+        for db, off in enumerate(vt_offs):
+            e(f"    ds_load_b128 v[{T + db * 4}:{T + db * 4 + 3}], v45 offset:{off}")
+        for db in range(4):
+            ctx.wait_lgkm(3 - db)
+            wmma_f16(8 + db * 8, T + db * 4, PF16, 8 + db * 8)
+    else:
+        # gfx1151: 2x ds_load_b128 per db; accumulate into S from 0 then round-to-nearest add into O
+        for blk in (0, 2):
+            for dbi in range(2):
+                off = vt_offs[blk + dbi]
+                e(f"    ds_load_b128 v[{T + dbi * 8}:{T + dbi * 8 + 3}], v45 offset:{off + 0}")
+                e(f"    ds_load_b128 v[{T + dbi * 8 + 4}:{T + dbi * 8 + 7}], v45 offset:{off + 16}")
+            for dbi in range(2):
+                ctx.wait_lgkm(2 if dbi == 0 else 0)
+                db = blk + dbi
+                wmma_f16(S, T + dbi * 8, PF16, None)
+                for r in range(8):
+                    e(f"    v_add_f32_e32 v{8 + db * 8 + r}, v{8 + db * 8 + r}, v{S + r}")
 
-    e("    v_add_nc_u32_e32 v81, 128, v81")
-    e("    v_add_nc_u32_e32 v82, 32, v82")
-    s_add("s51", "s51", "1")
-    e("    s_cmp_lt_u32 s51, 4")
-    e("    s_cbranch_scc1 .Lv_quant_lp")
-    wait_lgkm(0)
-
-    # 4x INT8 WMMA for O[0..31] (db = 0..3 -> 64 dims for this wave)
-    for db in range(4):
-        if is12:
-            e(f"    ds_load_b64 v[80:81], v45 offset:{db * 256}")
-            e(f"    ds_load_b128 v[84:87], v46 offset:{db * 64 + 0}")
-            e(f"    ds_load_b128 v[88:91], v46 offset:{db * 64 + 16}")
-        else:
-            e(f"    ds_load_b128 v[80:83], v45 offset:{db * 256}")
-            for r in range(8):
-                e(f"    ds_load_b32 v{84 + r}, v46 offset:{db * 64 + r * 8}")
-        wait_lgkm(0)
-        wmma_o(64, 80, 76)
-        for r in range(8):
-            e(f"    v_cvt_f32_i32_e32 v{64 + r}, v{64 + r}")
-            e(f"    v_fmac_f32_e32 v{8 + db * 8 + r}, v{84 + r}, v{64 + r}")
-
-    s_add("s48", "s48", "1")
+    ctx.s_add("s48", "s48", "1")
     e("    s_cmp_lt_u32 s48, s39")
     e("    s_cbranch_scc1 .Ltile_lp")
 
-    # =========================================================================
-    # 5. Epilogue: out = (O / l_run) * sigmoid(gate)
-    # =========================================================================
-    e("    v_rcp_f32_e32 v41, v41")               # 1 / l_run
-    # Valid column guard:
-    #   joint_dense: if row0 + 1 >= nrows, only cols 0..7 store (avoid double-writing row0)
-    #   sparse     : only cols 0..7 store
-    e("    s_mov_b32 s50, 8")
-    e("    s_cmp_eq_u32 s28, 1")
-    e("    s_cbranch_scc0 .Lepi_cols_set")
-    s_add("s51", "s24", "1")
-    e("    s_cmp_lt_u32 s51, s17")
-    e("    s_cselect_b32 s50, 16, 8")
-    e(".Lepi_cols_set:")
-    e("    v_cmp_gt_u32_e32 vcc_lo, s50, v2")
-    e("    s_and_saveexec_b32 s51, vcc_lo")
-
-    if is12:
-        e("    v_lshlrev_b32_e32 v80, 5, v3")
-    else:
-        e("    v_lshlrev_b32_e32 v80, 2, v3")
-    e("    v_add_nc_u32_e32 v80, v7, v80")
-    for db in range(4):
-        for r in range(8):
-            off = db * 64 + (r * 4 if is12 else r * 8)
-            e(f"    global_load_b32 v81, v80, s[12:13] offset:{off}")
-            wait_vm(0)
-            e("    v_mul_f32_e32 v81, 0xBFB8AA3B, v81")
-            e("    v_exp_f32_e32 v81, v81")
-            e("    v_add_f32_e32 v81, 1.0, v81")
-            e("    v_rcp_f32_e32 v81, v81")
-            e(f"    v_mul_f32_e32 v82, v{8 + db * 8 + r}, v41")
-            e("    v_mul_f32_e32 v82, v82, v81")
-            e(f"    global_store_b32 v80, v82, s[4:5] offset:{off}")
-
-    e("    s_mov_b32 exec_lo, s51")
-
-    # If sparse and pass_idx == 0, advance to pass_idx = 1 (row0 + 1)
-    e("    s_cmp_eq_u32 s28, 1")
-    e("    s_cbranch_scc1 .Lexit")
-    e("    s_cmp_eq_u32 s29, 0")
-    e("    s_cbranch_scc0 .Lexit")
-    e("    s_mov_b32 s29, 1")
-    barrier()
-    e("    s_branch .Lrow_pass")
-
-    e(".Lexit:")
-    e("    s_endpgm")
-    e(".size k_qsa_attn_pf_i8, .-k_qsa_attn_pf_i8")
-    e("")
-    e(".rodata")
-    e(".p2align 6")
-    e(".amdhsa_kernel k_qsa_attn_pf_i8")
-    e("    .amdhsa_group_segment_fixed_size 9216")
-    e("    .amdhsa_private_segment_fixed_size 0")
-    e("    .amdhsa_kernarg_size 64")
-    e("    .amdhsa_user_sgpr_kernarg_segment_ptr 1")
-    e("    .amdhsa_system_sgpr_workgroup_id_x 1")
-    e("    .amdhsa_next_free_vgpr 104")
-    e("    .amdhsa_next_free_sgpr 64")
-    e("    .amdhsa_wavefront_size32 1")
-    if not is12:
-        e("    .amdhsa_ieee_mode 0")
-    e(".end_amdhsa_kernel")
-    return "\n".join(L) + "\n"
+    emit_epilogue(ctx, T, T + 1)
+    emit_kd_footer(ctx, "k_qsa_attn_pf_i8", NVGPR, 80)
+    return ctx.text()
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arch", choices=("gfx1201", "gfx1151"), required=True)
-    ap.add_argument("--kv16", action="store_true")
+    ap.add_argument("--kv16", action="store_true", help="F16 K/V cache layout (QSA_KV_F16=1)")
     ap.add_argument("-o", "--out", required=True)
     args = ap.parse_args()
     Path(args.out).write_text(gen(args.arch, args.kv16))

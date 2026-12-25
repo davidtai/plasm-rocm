@@ -165,8 +165,9 @@
 %define PFK_G_ROUTER_I8 (30*8)
 %define PFK_G_PLE_I8    (31*8)
 %define PFK_G_INDEXER_I8 (32*8)
-%define PF_NKERN        33
-%define PF_CODE_SIZE    0x90000     ; 576 KiB (pf_gemm blobs + i8 router/ple/indexer)
+%define PFK_QSA_F16_KV8 (33*8)
+%define PF_NKERN        34
+%define PF_CODE_SIZE    0x90000     ; 576 KiB (pf_gemm blobs + i8 router/ple/indexer + qsa f16 kv8)
 
 %define PF_GDN_LDS      20736       ; pf_gdn_scan 64-WG group segment (gen_pf.py GDN_LDS = 0x5100)
 

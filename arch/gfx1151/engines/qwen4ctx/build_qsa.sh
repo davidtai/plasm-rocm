@@ -56,25 +56,32 @@ for s in "${SRCS[@]}"; do
       "$OUT/$k.bin" | tail -n 1
   fi
 done
-# Also build opt-in INT8-WMMA QSA prefill attention (k_qsa_attn_pf_i8.bin) when building default QSA set
+# Also build WMMA QSA prefill attention kernels:
+#   - k_qsa_attn_pf_i8.bin      (Arm 2: direct FP16 WMMA on FP16/F32 KV)
+#   - k_qsa_attn_pf_f16_kv8.bin (Arm 3/6: direct FP16 WMMA on 8.5-bit affine KV8)
+#   - k_qsa_attn_pf_i8_kv8.bin  (Arm 4: direct zero-requant INT8 WMMA on 8.5-bit affine KV8)
 if [ $# -eq 0 ] && [ -f "$HERE/gen_qsa_attn_pf_i8.py" ]; then
   KV_FLAG=""
   [ "$QSA_KV_F16" = 1 ] && KV_FLAG="--kv16"
-  python3 -I "$HERE/gen_qsa_attn_pf_i8.py" --arch "$MCPU" $KV_FLAG -o "$OUT/qsa_attn_pf_i8.$MCPU.s"
-  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32 -filetype=obj \
-    "$OUT/qsa_attn_pf_i8.$MCPU.s" -o "$OUT/k_qsa_attn_pf_i8.o"
-  if [ "${NOLINK:-0}" = 1 ]; then
-    cp "$OUT/k_qsa_attn_pf_i8.o" "$OUT/k_qsa_attn_pf_i8.so"
-  else
-    "$LLVM/ld.lld" -shared "$OUT/k_qsa_attn_pf_i8.o" -o "$OUT/k_qsa_attn_pf_i8.so" 2>/dev/null || cp "$OUT/k_qsa_attn_pf_i8.o" "$OUT/k_qsa_attn_pf_i8.so"
-  fi
-  "$LLVM/llvm-objdump" -d --mcpu="$MCPU" "$OUT/k_qsa_attn_pf_i8.so" > "$OUT/k_qsa_attn_pf_i8.dis"
-  if grep -qiE 'invalid|<unknown>' "$OUT/k_qsa_attn_pf_i8.dis"; then echo "BAD DECODE in k_qsa_attn_pf_i8" >&2; exit 1; fi
-  python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$OUT/k_qsa_attn_pf_i8.so" k_qsa_attn_pf_i8 "$OUT/k_qsa_attn_pf_i8.bin"
-  python3 -I "$HERE/../../tests/qwen4ctx/kd_check.py" "$OUT/k_qsa_attn_pf_i8.bin" 0x4000
-  if [ "$MCPU" = "gfx1201" ]; then
-    python3 -I "$PORT/toolchain/verify/amdgpu.py" --objdump "$LLVM/llvm-objdump" --skip-desc 256 \
-      "$OUT/k_qsa_attn_pf_i8.bin" | tail -n 1
-  fi
+  for gen_pair in "gen_qsa_attn_pf_i8.py:k_qsa_attn_pf_i8:$KV_FLAG" "gen_qsa_attn_pf_f16_kv8.py:k_qsa_attn_pf_f16_kv8:" "gen_qsa_attn_pf_i8_kv8.py:k_qsa_attn_pf_i8_kv8:"; do
+    IFS=: read -r gpy kname gflag <<< "$gen_pair"
+    [ -f "$HERE/$gpy" ] || continue
+    python3 -I "$HERE/$gpy" --arch "$MCPU" $gflag -o "$OUT/${kname#k_}.$MCPU.s"
+    "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32 -filetype=obj \
+      "$OUT/${kname#k_}.$MCPU.s" -o "$OUT/$kname.o"
+    if [ "${NOLINK:-0}" = 1 ]; then
+      cp "$OUT/$kname.o" "$OUT/$kname.so"
+    else
+      "$LLVM/ld.lld" -shared "$OUT/$kname.o" -o "$OUT/$kname.so" 2>/dev/null || cp "$OUT/$kname.o" "$OUT/$kname.so"
+    fi
+    "$LLVM/llvm-objdump" -d --mcpu="$MCPU" "$OUT/$kname.so" > "$OUT/$kname.dis"
+    if grep -qiE 'invalid|<unknown>' "$OUT/$kname.dis"; then echo "BAD DECODE in $kname" >&2; exit 1; fi
+    python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$OUT/$kname.so" "$kname" "$OUT/$kname.bin"
+    python3 -I "$HERE/../../tests/qwen4ctx/kd_check.py" "$OUT/$kname.bin" 0x4000
+    if [ "$MCPU" = "gfx1201" ]; then
+      python3 -I "$PORT/toolchain/verify/amdgpu.py" --objdump "$LLVM/llvm-objdump" --skip-desc 256 \
+        "$OUT/$kname.bin" | tail -n 1
+    fi
+  done
 fi
 echo QSA BUILD OK "$MCPU" "$OUT"

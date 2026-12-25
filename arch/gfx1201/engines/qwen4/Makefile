@@ -48,7 +48,7 @@ KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
 ifeq ($(PF),1)
-QSA_KERNELS := k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_attn_pf_i8 k_qsa_pack_w2bit k_qsa_samp_topk
+QSA_KERNELS := k_qsa_qk_rope k_qsa_qk_rope_kv8 k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_attn_kv8 k_qsa_combine k_qsa_attn_pf k_qsa_attn_pf_kv8 k_qsa_attn_pf_f16_kv8 k_qsa_attn_pf_i8 k_qsa_attn_pf_i8_kv8 k_qsa_pack_w2bit k_qsa_samp_topk
 PF_KERNELS := pf_gdn_scan pf_conv_c pf_misc_ple_gate pf_misc_ple_conv \
               pf_misc_attn_dense pf_misc_rowdot pf_misc_mtp_pack pf_misc_rowcopy
 PF_GEMM_BASE := gdn_in gdn_ba qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer \
@@ -69,7 +69,7 @@ COMMON_DEFS := -DQSA_CTX -DQ4_MAX_SEQ=$(MAX_SEQ) $(QSA_KV_DEF)
 PF_DEFS := -DPF_CHUNK -DPF_C=$(PF_C) -DPF_QSA
 PF_OBJS := $(BUILD)/prefill_qwen4.o
 CB_VRAM_FIXED := 23303749632 + 11 * 640 * 2048 * 2 \
-                 + 0xC8000 + 0x28000000 + 0x080E0000 + $(PF_C) * 588160 + 0x100000 + 0x90000
+                 + 0xD2000 + 0x28000000 + 0x080E0000 + $(PF_C) * 588160 + 0x100000 + 0x90000
 CB_VRAM_SLOT := 0x8000 + 0x4000000 \
                 + (11 * $(MAX_SEQ) * $(QSA_KV_BPP) + 64 * ($(MAX_SEQ) / 4 + 64) * 4 + 0xFFFF) / 0x10000 * 0x10000
 else
@@ -80,7 +80,7 @@ CB_BINS := $(BUILD)/k_qsa_samp_topk.bin
 COMMON_DEFS :=
 PF_DEFS :=
 PF_OBJS :=
-CB_VRAM_FIXED := 23303749632 + 0xC8000 + 0x28000000
+CB_VRAM_FIXED := 23303749632 + 0xD2000 + 0x28000000
 CB_VRAM_SLOT := 0x8000 + 0x4000000 + 0x5800000
 endif
 
@@ -150,7 +150,7 @@ $(BUILD)/%.bin: kernels/%.asm kernels/q8_1_inline.inc $(ROOT)/toolchain/isa/rdna
 	nasm $(NASM_INC) -Wall -Werror -I kernels -f bin $< -o $@
 
 ifeq ($(PF),1)
-$(BUILD)/.qsa_stamp: $(wildcard $(Q4CTX)/qsa_*.s $(Q4CTX)/qsa_*.inc) $(Q4CTX)/gen_qsa_attn_pf_i8.py $(Q4CTX)/gfx12_asm.py $(Q4CTX)/build_qsa.sh $(BUILD)/.cfg_QSA_KV_F16 | $(BUILD)
+$(BUILD)/.qsa_stamp: $(wildcard $(Q4CTX)/qsa_*.s $(Q4CTX)/qsa_*.inc) $(Q4CTX)/qsa_pf_common.py $(Q4CTX)/gen_qsa_attn_pf_i8.py $(Q4CTX)/gen_qsa_attn_pf_f16_kv8.py $(Q4CTX)/gen_qsa_attn_pf_i8_kv8.py $(Q4CTX)/gfx12_asm.py $(Q4CTX)/build_qsa.sh $(BUILD)/.cfg_QSA_KV_F16 | $(BUILD)
 	@test -n "$(LLVM)" || { echo "PF=1 requires LLVM (llvm-mc/ld.lld/llvm-objdump); pass LLVM=<dir> or PF=0" >&2; exit 1; }
 	MCPU=gfx1201 QSA_KV_F16=$(QSA_KV_F16) LLVM=$(LLVM) OUT=$(CURDIR)/$(BUILD)/qsa bash $(Q4CTX)/build_qsa.sh
 	cp $(BUILD)/qsa/k_qsa_*.bin $(BUILD)/

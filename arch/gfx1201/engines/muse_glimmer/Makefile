@@ -16,9 +16,13 @@ TP_SLOTS ?= 16
 OBJDUMP ?= $(if $(wildcard /opt/rocm/llvm/bin/llvm-objdump),/opt/rocm/llvm/bin/llvm-objdump,$(if $(wildcard /usr/lib/llvm-21/bin/llvm-objdump),/usr/lib/llvm-21/bin/llvm-objdump,$(shell command -v llvm-objdump-21 || command -v llvm-objdump)))
 
 KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
-           k_q4k_wmma_pf_gu k_embed_q4k k_qk_norm_rope_kv k_gqa_gate_q8 k_gqa_wmma_pf \
-           k_gqa_wmma_pf_i8 k_gqa_splitkv_s1 k_gqa_splitkv_s1_i8 k_gqa_splitkv_s2 k_swiglu_q8 \
-           k_lmhead_q4k_argmax k_argmax_partials k_gqa_dec_sk_s1 k_gqa_dec_sk_s1_i8 k_gqa_dec_sk_s2 k_gather_rows k_row_nll \
+           k_q4k_wmma_pf_gu k_embed_q4k k_qk_norm_rope_kv k_qk_norm_rope_kv_kv8 \
+           k_gqa_gate_q8 k_gqa_gate_q8_kv8 k_gqa_wmma_pf \
+           k_gqa_wmma_pf_i8 k_gqa_wmma_pf_kv8 k_gqa_wmma_pf_i8_kv8 \
+           k_gqa_splitkv_s1 k_gqa_splitkv_s1_i8 k_gqa_splitkv_s1_kv8 k_gqa_splitkv_s1_i8_kv8 \
+           k_gqa_splitkv_s2 k_swiglu_q8 \
+           k_lmhead_q4k_argmax k_argmax_partials k_gqa_dec_sk_s1 k_gqa_dec_sk_s1_i8 \
+           k_gqa_dec_sk_s1_kv8 k_gqa_dec_sk_s1_i8_kv8 k_gqa_dec_sk_s2 k_gather_rows k_row_nll \
            k_df_concat_q8 k_df_bf16_mm k_df_bf16_mm_i8 k_df_dyn_conv_q8 \
            k_df_qk_rope_kv k_df_noncausal_gqa_q8 k_df_topk16_s1 k_df_topk16_s2 \
            k_logit_sample k_ar_sandwich_q8 k_q4k_wmma_sk

@@ -296,6 +296,7 @@
 %define PFK_G_DN_Q5K_I8 (45*8)
 %define PFK_G_DN_Q6K_I8 (46*8)
 %define PFK_G_COMBINE_I8 (47*8)
+%define PFK_QSA_F16_KV8 (48*8)
 ; pf_moe_group kernarg (56 B; gen_pf_route.py), independent of C
 %define PFMG_TOPK_IDS   0x00        ; u64 topk_ids u32 [C][8]
 %define PFMG_TOPK_W     0x08        ; u64 topk_w f32 [C][8]
@@ -304,7 +305,7 @@
 %define PFMG_SLOT_TOK   0x20        ; u64 slot_tok u32 [C * 8]
 %define PFMG_SLOT_W     0x28        ; u64 slot_w f32 [C * 8]
 %define PFMG_TOK_SLOT   0x30        ; u64 tok_slot u32 [C][8]
-%define PF_NKERN        48
+%define PF_NKERN        49
 %define PF_CODE_SIZE    0x100000    ; 1 MiB (f16 + opt-in iu8 pf_gemm blobs at one PF_C)
 
 %define PF_GDN_LDS      41472       ; pf_gdn_scan group segment (gen_pf.py GDN_LDS)

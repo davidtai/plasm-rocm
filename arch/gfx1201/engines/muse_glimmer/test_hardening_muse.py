@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Live hardening & edge-case torture test suite for Muse Glimmer Plasm engine + OpenAI server.
 
 Verifies every bug fix behaviorally on real GPU hardware:
