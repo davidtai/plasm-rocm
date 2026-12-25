@@ -224,6 +224,7 @@ global kfd_enqueue_pgm
 global kfd_kick
 global kfd_sync
 global kfd_fini
+global kfd_get_device_info
 global kfd_print_str
 global kfd_print_hex64
 global kfd_hdp_flush
@@ -1948,6 +1949,22 @@ kfd_probe_bar:
     mov dword [kfd_large_bar],1
 .r:
     pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_get_device_info(rdi = u32 *out_fd_kfd, rsi = u32 *out_gpu_id)
+; ----------------------------------------------------------------------------
+kfd_get_device_info:
+    test rdi,rdi
+    jz .gdi_gpu
+    mov eax,[fd_kfd]
+    mov [rdi],eax
+.gdi_gpu:
+    test rsi,rsi
+    jz .gdi_done
+    mov eax,[gpu_id]
+    mov [rsi],eax
+.gdi_done:
     ret
 
 ; ----------------------------------------------------------------------------

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1151/runtime/kfd.asm - host runtime of the gfx1151 (RDNA 3.5 APU) port of Plasm.
 ;
@@ -199,6 +202,7 @@ global kfd_enqueue
 global kfd_kick
 global kfd_sync
 global kfd_fini
+global kfd_get_device_info
 global kfd_print_str
 global kfd_print_hex64
 ; diagnostics for the P1 test (data symbols, read-only use)
@@ -1793,6 +1797,22 @@ kfd_helper_run:
     xor edi,edi
     mov eax,SYS_exit_group
     syscall
+
+; ----------------------------------------------------------------------------
+; kfd_get_device_info(rdi = u32 *out_fd_kfd, rsi = u32 *out_gpu_id)
+; ----------------------------------------------------------------------------
+kfd_get_device_info:
+    test rdi,rdi
+    jz .gdi_gpu
+    mov eax,[fd_kfd]
+    mov [rdi],eax
+.gdi_gpu:
+    test rsi,rsi
+    jz .gdi_done
+    mov eax,[gpu_id]
+    mov [rsi],eax
+.gdi_done:
+    ret
 
 ; ----------------------------------------------------------------------------
 ; kfd_fini() -> void

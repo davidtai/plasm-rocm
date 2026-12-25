@@ -17,7 +17,7 @@ NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs
 CFLAGS    := -O2 -Wall -Wextra -Werror -std=c11
 PYTHON    ?= python3
 
-CORE_OBJS := http_epoll.o paged_kv.o radix_tree.o scheduler.o kv_host_tier.o kv_offload.o
+CORE_OBJS := http_epoll.o paged_kv.o radix_tree.o scheduler.o kv_host_tier.o kv_offload.o weight_stream.o
 LIB_OBJS  := $(CORE_OBJS) plasm_serve.o
 TEST_OBJS := paged_kv.o radix_tree.o
 SCHED_TEST_OBJS := paged_kv.o radix_tree.o scheduler.o
@@ -41,6 +41,7 @@ SWA_PRESSURE_TEST := test_scheduler_swa_pressure
 HOST_TIER_TEST_OBJS := paged_kv_w128.o radix_tree_w128.o kv_host_tier_w128.o
 OFFLOAD_TEST := test_kv_offload
 OFFLOAD_TEST_OBJS := $(HOST_TIER_TEST_OBJS) kv_offload_w128.o
+WEIGHT_STREAM_TEST := test_weight_stream
 
 %_w128.o: %.asm serving_consts.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 $< -o $@
@@ -48,7 +49,7 @@ OFFLOAD_TEST_OBJS := $(HOST_TIER_TEST_OBJS) kv_offload_w128.o
 .PHONY: all objs test test-sanitize verify-zero-libc clean
 
 all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
-     $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) \
+     $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) $(WEIGHT_STREAM_TEST) \
      $(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) $(TOOL_TEST) $(CONN_TEST)
 
 objs: $(LIB_OBJS) $(TOOL_OBJS)
@@ -67,6 +68,12 @@ kv_host_tier.o: kv_host_tier.asm serving_consts.inc
 
 kv_offload.o: kv_offload.asm serving_consts.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
+
+weight_stream.o: weight_stream.asm weight_stream_consts.inc
+	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
+
+$(WEIGHT_STREAM_TEST): test_weight_stream.c weight_stream.o
+	$(CC) $(CFLAGS) $< weight_stream.o -o $@
 
 scheduler.o: scheduler.asm scheduler_consts.inc serving_consts.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
@@ -139,11 +146,12 @@ $(SWA_PRESSURE_TEST): test_scheduler_swa_pressure.c paged_kv_w128.o radix_tree_w
 	$(CC) $(CFLAGS) $^ -o $@
 
 test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
-      $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) \
+      $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) $(WEIGHT_STREAM_TEST) \
       $(TOOL_TEST) $(CONN_TEST) $(TOOL_LIB) $(SERVE_BIN)
 	./$(TARGET)
 	./$(HOST_TIER_TEST)
 	./$(OFFLOAD_TEST)
+	./$(WEIGHT_STREAM_TEST)
 	./$(EVICT_TEST)
 	./$(PREEMPT_TEST)
 	./$(SWA_MATCH_TEST)
