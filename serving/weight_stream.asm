@@ -17,6 +17,7 @@
 ;   ws_init(ws, cfg) -> i32
 ;   ws_destroy(ws)
 ;   ws_set_rec(ws, rec_id, desc) -> i32
+;   ws_set_rec_file(ws, rec_id, file_idx) -> i32
 ;   ws_preload_host(ws, rec_id, host_slot) -> i32
 ;   ws_poll(ws) -> u32
 ;   ws_prefetch_batch(ws, rec_ids, count, flags) -> i32
@@ -36,6 +37,7 @@ global ws_meta_size
 global ws_init
 global ws_destroy
 global ws_set_rec
+global ws_set_rec_file
 global ws_preload_host
 global ws_poll
 global ws_prefetch_batch
@@ -531,6 +533,12 @@ ws_init:
     mov [rbx + WsEngine.copy_done], rax
     mov rax, [r12 + WsConfig.copy_flush]
     mov [rbx + WsEngine.copy_flush], rax
+    mov eax, [r12 + WsConfig.num_files]
+    mov [rbx + WsEngine.num_files], eax
+    mov rax, [r12 + WsConfig.file_fds]
+    mov [rbx + WsEngine.file_fds], rax
+    mov eax, [r12 + WsConfig.cfg_flags]
+    mov [rbx + WsEngine.cfg_flags], eax
     mov dword [rbx + WsEngine.uring_fd], -1
 
     ; Partition meta_mem (descs: n*64, recs: n*32, host_slots: h*32, vram_slots: v*32)
@@ -624,10 +632,56 @@ ws_init:
     jnz .vs_init
 
 .try_uring:
-    cmp dword [r12 + WsConfig.ssd_fd], 0
-    jl .init_ok
+    ; Enable O_DIRECT alignment handling if WS_CFG_ODIRECT set or any fd has O_DIRECT
+    test dword [rbx + WsEngine.cfg_flags], WS_CFG_ODIRECT
+    jnz .odirect_on
+    mov edi, [rbx + WsEngine.ssd_fd]
+    test edi, edi
+    js .chk_shard_odirect
+    mov eax, WS_SYS_fcntl
+    mov esi, WS_F_GETFL
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .chk_shard_odirect
+    test eax, WS_O_DIRECT
+    jnz .odirect_on
+.chk_shard_odirect:
+    mov r8, [rbx + WsEngine.file_fds]
+    test r8, r8
+    jz .odirect_done
+    mov r9d, [rbx + WsEngine.num_files]
+    xor r10d, r10d
+.od_shard_lp:
+    cmp r10d, r9d
+    jae .odirect_done
+    mov edi, [r8 + r10*4]
+    test edi, edi
+    js .od_shard_next
+    mov eax, WS_SYS_fcntl
+    mov esi, WS_F_GETFL
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .od_shard_next
+    test eax, WS_O_DIRECT
+    jnz .odirect_on
+.od_shard_next:
+    inc r10d
+    jmp .od_shard_lp
+.odirect_on:
+    mov dword [rbx + WsEngine.odirect], 1
+.odirect_done:
+
     cmp dword [r12 + WsConfig.use_uring], 0
     je .init_ok
+    cmp dword [rbx + WsEngine.ssd_fd], 0
+    jge .do_uring
+    cmp qword [rbx + WsEngine.file_fds], 0
+    je .init_ok
+    cmp dword [rbx + WsEngine.num_files], 0
+    je .init_ok
+.do_uring:
     mov rdi, rbx
     call ws_uring_init              ; fallback to pread64 silently on failure
 
@@ -682,10 +736,19 @@ ws_destroy:
 .d_fd:
     mov edi, [rbx + WsEngine.uring_fd]
     test edi, edi
-    js .d_done
+    js .d_bounce
     mov eax, WS_SYS_close
     syscall
     mov dword [rbx + WsEngine.uring_fd], -1
+.d_bounce:
+    mov rdi, [rbx + WsEngine.bounce_buf]
+    test rdi, rdi
+    jz .d_done
+    mov rsi, [rbx + WsEngine.bounce_sz]
+    mov eax, WS_SYS_munmap
+    syscall
+    mov qword [rbx + WsEngine.bounce_buf], 0
+    mov qword [rbx + WsEngine.bounce_sz], 0
 .d_done:
     pop rbx
     ret
@@ -733,6 +796,83 @@ ws_set_rec:
     ret
 .sr_bad:
     mov eax, -1
+    ret
+
+; ============================================================================
+; i32 ws_set_rec_file(WsEngine *ws [rdi], u32 rec_id [esi], u32 file_idx [edx])
+; Stores per-record u16 shard index in the upper 16 bits of recs[rec_id].flags.
+; ============================================================================
+ws_set_rec_file:
+    cmp esi, [rdi + WsEngine.n_records]
+    jae .srf_bad
+    cmp edx, 0xFFFF
+    ja .srf_bad
+    mov r8, [rdi + WsEngine.recs]
+    mov eax, esi
+    shl rax, 5
+    mov ecx, [r8 + rax + WsRecState.flags]
+    and ecx, 0xFFFF
+    shl edx, WS_REC_FILE_IDX_SHIFT
+    or ecx, edx
+    mov [r8 + rax + WsRecState.flags], ecx
+    xor eax, eax
+    ret
+.srf_bad:
+    mov eax, -1
+    ret
+
+; ============================================================================
+; Internal: ws_resolve_rec_fd(WsEngine *ws [rdi], u32 rec_id [esi]) -> i32
+; Resolves file_fds[file_idx] when file_fds != NULL && file_idx < num_files,
+; otherwise returns ws->ssd_fd.
+; ============================================================================
+ws_resolve_rec_fd:
+    mov r8, [rdi + WsEngine.file_fds]
+    test r8, r8
+    jz .rfd_default
+    mov r9, [rdi + WsEngine.recs]
+    mov eax, esi
+    shl rax, 5
+    mov eax, [r9 + rax + WsRecState.flags]
+    shr eax, WS_REC_FILE_IDX_SHIFT
+    cmp eax, [rdi + WsEngine.num_files]
+    jae .rfd_default
+    mov eax, [r8 + rax*4]
+    ret
+.rfd_default:
+    mov eax, [rdi + WsEngine.ssd_fd]
+    ret
+
+; ============================================================================
+; Internal: ws_ensure_bounce(WsEngine *ws [rdi]) -> void* (0 on mmap failure)
+; Lazily allocates a 4 KiB-aligned anonymous bounce buffer of slot_bytes + 8192.
+; ============================================================================
+ws_ensure_bounce:
+    mov rax, [rdi + WsEngine.bounce_buf]
+    test rax, rax
+    jnz .eb_ok
+    push rbx
+    mov rbx, rdi
+    mov rsi, [rbx + WsEngine.slot_bytes]
+    add rsi, WS_BOUNCE_PAD
+    mov [rbx + WsEngine.bounce_sz], rsi
+    xor edi, edi
+    mov edx, WS_PROT_READ | WS_PROT_WRITE
+    mov r10d, WS_MAP_PRIVATE | WS_MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, WS_SYS_mmap
+    syscall
+    cmp rax, -4095
+    jae .eb_fail
+    mov [rbx + WsEngine.bounce_buf], rax
+    pop rbx
+    ret
+.eb_fail:
+    mov qword [rbx + WsEngine.bounce_sz], 0
+    xor eax, eax
+    pop rbx
+.eb_ok:
     ret
 
 ; ============================================================================
@@ -803,18 +943,25 @@ ws_preload_host:
 
 ; ============================================================================
 ; Internal: ws_ssd_queue_seg(WsEngine *ws [rdi], u32 host_slot [esi],
-;                            u64 file_off [rdx], void *dst_cpu [rcx], u32 len [r8d]) -> i32
+;                            u64 file_off [rdx], void *dst_cpu [rcx],
+;                            u32 len [r8d], i32 fd [r9d]) -> i32
 ; Queues one SSD read via io_uring (preferred) or synchronous pread64 fallback.
-; Returns 0 if async io_uring SQE queued, 1 if completed synchronously via pread64,
-; or -1 on error.
+; When O_DIRECT is active:
+;   - 4 KiB-aligned (file_off, len, dst_cpu) takes zero-copy direct io_uring/pread64
+;   - Unaligned segment uses outward 4 KiB-aligned pread64 into per-engine bounce
+;     buffer (slot_bytes + 8192) and rep movsb into dst_cpu.
+; Returns 0 if async io_uring SQE queued, 1 if completed synchronously, -1 on error.
 ; ============================================================================
 ws_ssd_queue_seg:
     push rbx
+    push rbp
     push r12
     push r13
     push r14
     push r15
+    sub rsp, 40                     ; [0]=bounce, [8]=lead, [16]=min_need, [24]=al_off, [32]=al_len
     mov rbx, rdi
+    mov ebp, r9d                    ; resolved fd
     mov r12d, esi                   ; host_slot
     mov r13, rdx                    ; file_off
     mov r14, rcx                    ; dst_cpu
@@ -824,6 +971,17 @@ ws_ssd_queue_seg:
     mov eax, r15d
     add [rbx + WsEngine.stats + WsStats.ssd_bytes], rax
 
+    cmp dword [rbx + WsEngine.odirect], 0
+    je .direct_io
+    ; Zero-copy iff (file_off & 4095) == 0 && (len & 4095) == 0 && (dst_cpu & 4095) == 0
+    mov rax, r13
+    or rax, r14
+    mov ecx, r15d
+    or rax, rcx
+    test rax, WS_PAGE_MASK
+    jnz .odirect_bounce
+
+.direct_io:
     cmp dword [rbx + WsEngine.uring_fd], 0
     jl .use_pread
 
@@ -871,8 +1029,7 @@ ws_ssd_queue_seg:
 
     ; Populate IORING_OP_READ SQE
     mov byte [r11 + 0x00], IORING_OP_READ
-    mov r8d, [rbx + WsEngine.ssd_fd]
-    mov [r11 + 0x04], r8d
+    mov [r11 + 0x04], ebp           ; resolved fd
     mov [r11 + 0x08], r13           ; off
     mov [r11 + 0x10], r14           ; addr
     mov [r11 + 0x18], r15d          ; len
@@ -889,12 +1046,7 @@ ws_ssd_queue_seg:
     inc dword [rbx + WsEngine.uring_inflight]
 
     xor eax, eax                    ; 0 = async queued
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
+    jmp .seg_ret
 
 .use_pread:
     ; Loop pread64 until all r15d bytes read
@@ -903,30 +1055,84 @@ ws_ssd_queue_seg:
     cmp r9d, r15d
     jae .pr_ok
     mov eax, WS_SYS_pread64
-    mov edi, [rbx + WsEngine.ssd_fd]
+    mov edi, ebp                    ; resolved fd
     lea rsi, [r14 + r9]
     mov edx, r15d
     sub edx, r9d
     lea r10, [r13 + r9]
     syscall
+    cmp rax, -4                     ; EINTR
+    je .pr_loop
     test rax, rax
     jle .pr_err
     add r9, rax
     jmp .pr_loop
 .pr_ok:
     mov eax, 1                      ; 1 = synchronous complete
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
+    jmp .seg_ret
+
+.odirect_bounce:
+    ; Unaligned O_DIRECT segment: outward 4 KiB-aligned read into bounce_buf, then rep movsb
+    mov rdi, rbx
+    call ws_ensure_bounce
+    test rax, rax
+    jz .pr_err
+    mov [rsp + 0], rax              ; bounce_buf
+
+    mov r10, r13
+    and r10, -WS_PAGE_SIZE          ; aligned_off
+    mov [rsp + 24], r10
+    mov r11, r13
+    and r11, WS_PAGE_MASK           ; lead
+    mov [rsp + 8], r11
+    mov ecx, r15d                   ; seg_len (zero-extended)
+    lea rdx, [r11 + rcx]            ; min_needed = lead + seg_len
+    mov [rsp + 16], rdx
+    lea rax, [rdx + WS_PAGE_MASK]
+    and rax, -WS_PAGE_SIZE          ; aligned_len = align4k(lead + seg_len)
+    cmp rax, [rbx + WsEngine.bounce_sz]
+    ja .pr_err
+    mov [rsp + 32], rax
+
+    xor r9d, r9d                    ; done = 0
+.ob_loop:
+    cmp r9, [rsp + 16]              ; done >= lead + seg_len?
+    jae .ob_copy
+    mov rdx, [rsp + 32]
+    sub rdx, r9                     ; rem = aligned_len - done
+    mov rsi, [rsp + 0]
+    add rsi, r9                     ; buf = bounce_buf + done
+    mov r10, [rsp + 24]
+    add r10, r9                     ; off = aligned_off + done
+    mov edi, ebp                    ; resolved fd
+    mov eax, WS_SYS_pread64
+    syscall
+    cmp rax, -4                     ; EINTR
+    je .ob_loop
+    test rax, rax
+    jle .pr_err
+    add r9, rax
+    jmp .ob_loop
+
+.ob_copy:
+    mov rdi, r14                    ; dst_cpu
+    mov rsi, [rsp + 0]
+    add rsi, [rsp + 8]              ; bounce_buf + lead
+    mov ecx, r15d                   ; seg_len
+    cld
+    rep movsb
+    mov eax, 1                      ; 1 = synchronous complete
+    jmp .seg_ret
+
 .pr_err:
     mov eax, -1
+.seg_ret:
+    add rsp, 40
     pop r15
     pop r14
     pop r13
     pop r12
+    pop rbp
     pop rbx
     ret
 
@@ -1127,14 +1333,21 @@ ws_try_promote_vram:
     js .pr_skip
     mov r14d, eax                   ; vram_slot
 
-    ; Copy length = recs[rec_id].total_bytes (fallback slot_bytes)
+    ; Copy length = min(align16(recs[rec_id].total_bytes), slot_bytes)
     mov r8, [rbx + WsEngine.recs]
     mov eax, r12d
     shl rax, 5
     mov ecx, [r8 + rax + WsRecState.total_bytes]
     test ecx, ecx
-    jnz .pr_len_ok
+    jnz .pr_round16
     mov rcx, [rbx + WsEngine.slot_bytes]
+    jmp .pr_len_ok
+.pr_round16:
+    add rcx, 15
+    and rcx, -16
+    mov rax, [rbx + WsEngine.slot_bytes]
+    cmp rcx, rax
+    cmova rcx, rax
 .pr_len_ok:
     mov r8, rcx                     ; copy bytes
 
@@ -1212,7 +1425,7 @@ ws_prefetch_batch:
     push r13
     push r14
     push r15
-    sub rsp, 24                     ; [rsp+0]=idx, [rsp+8]=h2d_queued, [rsp+16]=flags
+    sub rsp, 32                     ; [0]=idx, [8]=h2d_queued, [16]=flags, [24]=rec_fd
     mov rbx, rdi
     mov r12, rsi                    ; rec_ids
     mov r13d, edx                   ; count
@@ -1323,9 +1536,13 @@ ws_prefetch_batch:
     jmp .pb_next
 
 .pb_host_miss:
-    ; Pool B miss: requires SSD (Mode 2 or Mode 3)
-    cmp dword [rbx + WsEngine.ssd_fd], 0
-    jl .pb_err
+    ; Pool B miss: resolve per-record fd (shard table or single ssd_fd)
+    mov rdi, rbx
+    mov esi, r14d
+    call ws_resolve_rec_fd
+    test eax, eax
+    js .pb_err
+    mov [rsp + 24], eax             ; resolved fd
     inc qword [rbx + WsEngine.stats + WsStats.host_misses]
 
     mov rdi, rbx
@@ -1371,11 +1588,13 @@ ws_prefetch_batch:
     mov edx, ecx
     imul rdx, rax
     add rdx, [rbx + WsEngine.pool_host + WsPool.arena_cpu]
-    sub rsp, 32                     ; [rsp+0]=desc, [rsp+8]=host_slot, [rsp+16]=slot_cpu, [rsp+24]=seg_idx
+    mov eax, [rsp + 24]             ; resolved fd
+    sub rsp, 48                     ; [0]=desc, [8]=host_slot, [16]=slot_cpu, [24]=seg_idx, [32]=fd
     mov [rsp + 0], r11
     mov [rsp + 8], rcx
     mov [rsp + 16], rdx
     mov qword [rsp + 24], 0
+    mov [rsp + 32], eax
 
 .pb_seg_loop:
     mov rax, [rsp + 24]
@@ -1391,11 +1610,12 @@ ws_prefetch_batch:
     mov rcx, [rsp + 16]             ; slot_cpu_base
     mov eax, [r11 + WsRecDesc.seg_dst_off + rax*4]
     add rcx, rax
+    mov r9d, [rsp + 32]             ; resolved fd
     call ws_ssd_queue_seg
     test eax, eax
     js .pb_io_err
     jz .pb_seg_next
-    ; Synchronous pread64 completed segment
+    ; Synchronous read completed segment (pread64 or O_DIRECT bounce)
     mov rdi, rbx
     mov rsi, [rsp + 8]
     call ws_host_slot_complete
@@ -1404,11 +1624,11 @@ ws_prefetch_batch:
     jmp .pb_seg_loop
 
 .pb_io_done:
-    add rsp, 32
+    add rsp, 48
     jmp .pb_next
 
 .pb_io_err:
-    add rsp, 32
+    add rsp, 48
     jmp .pb_err
 
 .pb_next:
@@ -1440,7 +1660,7 @@ ws_prefetch_batch:
 
 .pb_ok:
     xor eax, eax
-    add rsp, 24
+    add rsp, 32
     pop r15
     pop r14
     pop r13
@@ -1450,7 +1670,7 @@ ws_prefetch_batch:
 
 .pb_err:
     mov eax, -1
-    add rsp, 24
+    add rsp, 32
     pop r15
     pop r14
     pop r13

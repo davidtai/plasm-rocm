@@ -1,0 +1,1365 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; ============================================================================
+; arch/gfx1201/engines/deepseek_v41/dsv41_main.asm
+; Zero-Libc Static ELF64 CLI for DeepSeek-V4.1-Flash STQ Streaming Engine
+; (gfx1201 R9700 + gfx1151 Strix Halo).
+; ============================================================================
+
+bits 64
+default rel
+
+%include "kfd_consts.inc"
+%include "ws_bridge.inc"
+%include "dsv41_engine.inc"
+
+%define MAIN_MAX_PROMPT_TOKS    16384
+%define MAIN_DEFAULT_MAX_TOKS   64
+
+extern kfd_init
+extern kfd_fini
+extern ws_parse_env
+extern ws_parse_arg
+extern ws_resolve_opts
+extern ws_print_banner
+extern dsv41_weights_get_stats
+extern dsv41_tok_init
+extern dsv41_tok_fini
+extern dsv41_tok_encode
+extern dsv41_tok_decode
+extern g_dsv41_tok_bos
+extern g_dsv41_tok_eos
+extern g_dsv41_tok_user
+extern g_dsv41_tok_assistant
+extern g_dsv41_tok_eot
+extern g_dsv41_tok_think
+extern dsv41_ctx_init
+extern dsv41_ctx_fini
+extern dsv41_step_token
+extern dsv41_prefill_chunk
+
+section .rodata
+
+s_default_model:    db '/home/davidtai/plasm-work/models/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw',0
+s_default_prompt:   db 'The capital of France is',0
+s_nl_str:           db 10,0
+s_proc_status:      db '/proc/self/status',0
+s_vmhwm_key:        db 'VmHWM:',0
+
+s_opt_model:        db '--model',0
+s_opt_prompt:       db '--prompt',0
+s_opt_prompt_file:  db '--prompt-file',0
+s_opt_max_tokens:   db '--max-tokens',0
+s_opt_max_seq:      db '--max-seq',0
+s_opt_pf_chunk:     db '--pf-chunk',0
+s_opt_no_head_scr:  db '--no-head-screen',0
+s_opt_smoke_layers: db '--smoke-layers',0
+s_opt_no_engram:    db '--no-engram',0
+s_opt_chat:         db '--chat',0
+s_opt_debug:        db '--debug-stats',0
+s_opt_help:         db '--help',0
+s_opt_h:            db '-h',0
+
+s_usage:
+    db 'Usage: plasm-dsv41 [--model <dir>] [--prompt <text>|--prompt-file <path>]',10
+    db '                   [--max-tokens <N>] [--max-seq <N>] [--pf-chunk <N>]',10
+    db '                   [--no-head-screen] [--smoke-layers <N>] [--chat] [--no-engram]',10
+    db '                   [--debug-stats] [--stream-mode <ram|ssd|unified>]',10
+    db '                   [--stream-vram-gb <G>] [--stream-ram-gb <G>]',10
+    db '                   [--stream-odirect] [--stream-promote <N>] [prompt] [max_tokens]',10,0
+
+s_err_kfd:          db 'ERROR: kfd_init failed: ',0
+s_err_tok:          db 'ERROR: dsv41_tok_init failed: ',0
+s_err_ctx:          db 'ERROR: dsv41_ctx_init failed: ',0
+s_err_enc:          db 'ERROR: dsv41_tok_encode failed',10,0
+s_err_step:         db 'ERROR: dsv41_step_token failed: ',0
+s_err_pfile:        db 'ERROR: failed to read --prompt-file',10,0
+
+s_hdr_prompt:       db '[DSV41] prompt_toks=',0
+s_hdr_maxtok:       db ' max_tokens=',0
+s_hdr_maxseq:       db ' max_seq=',0
+s_hdr_eng:          db ' engram_mask=',0
+s_hdr_pfc:          db ' pf_chunk=',0
+s_hdr_hscr:         db ' head_screen=',0
+s_hdr_layers:       db ' layers=',0
+s_hdr_out:          db '--- OUTPUT ---',10,0
+s_hdr_end:          db 10,'--- BENCHMARK ---',10,0
+
+s_m_prefill:        db 'Prefill tok/s:            ',0
+s_m_decode:         db 'Decode tok/s:             ',0
+s_m_ttft:           db 'TTFT (s):                 ',0
+s_m_wall:           db 'Wall time (s):            ',0
+s_m_spec:           db 'Spec-decode hit rate (%): -',10,0
+s_m_mem:            db 'Peak memory (GiB):        ',0
+s_m_mem_gpu:        db ' (GPU=',0
+s_m_mem_host:       db ' GiB, Host VmHWM=',0
+s_m_mem_end:        db ' GiB)',10,0
+s_m_toks:           db 'Tokens:                   prompt=',0
+s_m_gen:            db ' generated=',0
+
+s_st_pool_a:        db '[STREAM] Pool A (VRAM):   hits=',0
+s_st_pool_b:        db '[STREAM] Pool B (RAM):    hits=',0
+s_st_miss:          db ' misses=',0
+s_st_evict:         db ' evictions=',0
+s_st_hitpct:        db ' hit_rate=',0
+s_st_pct:           db '%',10,0
+s_st_ssd:           db '[STREAM] SSD I/O:         reads=',0
+s_st_gib:           db ' bytes=',0
+s_st_gib_u:         db ' GiB (uring=',0
+s_st_rp:            db ')',10,0
+s_st_eng0:          db '[ENGRAM] L1  table:       hits=',0
+s_st_eng1:          db '[ENGRAM] L14 table:       hits=',0
+s_st_ssd_r:         db ' ssd_reads=',0
+s_st_eng_off:       db '[ENGRAM] Disabled or shards incomplete (mask=0)',10,0
+s_st_warm:          db '[WARM]   Pool B warmed:   slots=',0
+s_st_warm_t:        db ' time=',0
+s_st_warm_s:        db ' s',10,0
+
+s_dot:              db '.',0
+s_neg:              db '-',0
+s_nl:               db 10,0
+
+align 8
+f64_1e9:            dq 1000000000.0
+f64_100:            dq 100.0
+f64_1000:           dq 1000.0
+f64_gib:            dq 1073741824.0
+f64_kib_to_gib:     dq 1048576.0
+
+section .bss
+
+alignb 64
+g_ctx:              resb Dsv41Ctx_size
+alignb 16
+g_ws_opts:          resb WsCliOpts_size
+g_init_cfg:         resb Dsv41InitCfg_size
+g_ws_stats:         resb WsStats_size
+alignb 16
+g_prompt_ids:       resd MAIN_MAX_PROMPT_TOKS
+g_dec_buf:          resb 1024
+g_status_buf:       resb 4096
+g_prompt_file_buf:  resb 65536
+
+section .text
+
+global _start
+
+; ============================================================================
+; Internal: m_now_ns() -> rax (CLOCK_MONOTONIC ns)
+; ============================================================================
+m_now_ns:
+    sub rsp, 24
+    mov edi, CLOCK_MONOTONIC
+    lea rsi, [rsp]
+    mov eax, SYS_clock_gettime
+    syscall
+    mov rax, [rsp]
+    imul rax, rax, 1000000000
+    add rax, [rsp + 8]
+    add rsp, 24
+    ret
+
+; ============================================================================
+; Internal: m_strlen(rdi = zstr) -> rax
+; ============================================================================
+m_strlen:
+    xor eax, eax
+.lp:
+    cmp byte [rdi + rax], 0
+    je .done
+    inc rax
+    jmp .lp
+.done:
+    ret
+
+; ============================================================================
+; Internal: m_streq(rdi = a, rsi = b) -> eax (1 eq, 0 ne)
+; ============================================================================
+m_streq:
+.lp:
+    mov al, [rdi]
+    cmp al, [rsi]
+    jne .ne
+    test al, al
+    jz .eq
+    inc rdi
+    inc rsi
+    jmp .lp
+.eq:
+    mov eax, 1
+    ret
+.ne:
+    xor eax, eax
+    ret
+
+; ============================================================================
+; Internal: m_parse_u32(rdi = zstr) -> eax (and edx = 1 if >=1 digit else 0)
+; ============================================================================
+m_parse_u32:
+    xor eax, eax
+    xor edx, edx
+    test rdi, rdi
+    jz .done
+.lp:
+    movzx ecx, byte [rdi]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .done
+    mov edx, 1
+    imul eax, eax, 10
+    add eax, ecx
+    inc rdi
+    jmp .lp
+.done:
+    ret
+
+; ============================================================================
+; Internal: m_write_fd(edi = fd, rsi = buf, rdx = len)
+; ============================================================================
+m_write_fd:
+    push rbx
+    push r12
+    push r13
+    mov ebx, edi
+    mov r12, rsi
+    mov r13, rdx
+.lp:
+    test r13, r13
+    jz .done
+    mov eax, SYS_write
+    mov edi, ebx
+    mov rsi, r12
+    mov rdx, r13
+    syscall
+    cmp rax, -4                     ; EINTR
+    je .lp
+    test rax, rax
+    jle .done
+    add r12, rax
+    sub r13, rax
+    jmp .lp
+.done:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: m_eprint(rdi = zstr) -> writes to stderr
+; ============================================================================
+m_eprint:
+    push rbx
+    mov rbx, rdi
+    call m_strlen
+    mov rdx, rax
+    mov edi, 2
+    mov rsi, rbx
+    call m_write_fd
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: m_eprint_u64(rdi = val)
+; ============================================================================
+m_eprint_u64:
+    sub rsp, 40
+    lea rsi, [rsp + 32]
+    mov byte [rsi], 0
+    mov rax, rdi
+    mov r8d, 10
+    test rax, rax
+    jnz .lp
+    dec rsi
+    mov byte [rsi], '0'
+    jmp .wr
+.lp:
+    test rax, rax
+    jz .wr
+    xor edx, edx
+    div r8
+    add dl, '0'
+    dec rsi
+    mov [rsi], dl
+    jmp .lp
+.wr:
+    lea rdx, [rsp + 32]
+    sub rdx, rsi
+    mov edi, 2
+    call m_write_fd
+    add rsp, 40
+    ret
+
+; ============================================================================
+; Internal: m_eprint_i64(rdi = signed val)
+; ============================================================================
+m_eprint_i64:
+    push rbx
+    mov rbx, rdi
+    test rbx, rbx
+    jns .pos
+    lea rdi, [s_neg]
+    call m_eprint
+    neg rbx
+.pos:
+    mov rdi, rbx
+    call m_eprint_u64
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: m_eprint_f64_2(xmm0 = val) - prints non-negative f64 with 2 decimals
+; ============================================================================
+m_eprint_f64_2:
+    sub rsp, 24
+    mulsd xmm0, [f64_100]
+    cvtsd2si rax, xmm0
+    test rax, rax
+    jns .ok
+    xor eax, eax
+.ok:
+    xor edx, edx
+    mov rcx, 100
+    div rcx
+    mov [rsp + 8], rdx              ; frac 0..99
+    mov rdi, rax
+    call m_eprint_u64
+    lea rdi, [s_dot]
+    call m_eprint
+    mov rax, [rsp + 8]
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    add al, '0'
+    mov [rsp], al
+    add dl, '0'
+    mov [rsp + 1], dl
+    mov edi, 2
+    lea rsi, [rsp]
+    mov edx, 2
+    call m_write_fd
+    add rsp, 24
+    ret
+
+; ============================================================================
+; Internal: m_eprint_f64_3(xmm0 = val) - prints non-negative f64 with 3 decimals
+; ============================================================================
+m_eprint_f64_3:
+    sub rsp, 24
+    mulsd xmm0, [f64_1000]
+    cvtsd2si rax, xmm0
+    test rax, rax
+    jns .ok
+    xor eax, eax
+.ok:
+    xor edx, edx
+    mov rcx, 1000
+    div rcx
+    mov [rsp + 8], rdx              ; frac 0..999
+    mov rdi, rax
+    call m_eprint_u64
+    lea rdi, [s_dot]
+    call m_eprint
+    mov rax, [rsp + 8]
+    xor edx, edx
+    mov ecx, 100
+    div ecx
+    add al, '0'
+    mov [rsp], al
+    mov eax, edx
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    add al, '0'
+    mov [rsp + 1], al
+    add dl, '0'
+    mov [rsp + 2], dl
+    mov edi, 2
+    lea rsi, [rsp]
+    mov edx, 3
+    call m_write_fd
+    add rsp, 24
+    ret
+
+; ============================================================================
+; Internal: m_read_vmhwm_kib() -> rax (peak host RSS KiB from /proc/self/status)
+; ============================================================================
+m_read_vmhwm_kib:
+    push rbx
+    push r12
+    sub rsp, 8
+
+    mov eax, SYS_openat
+    mov edi, AT_FDCWD
+    lea rsi, [s_proc_status]
+    mov edx, O_RDONLY
+    xor r10d, r10d
+    syscall
+    test rax, rax
+    js .zero
+    mov ebx, eax
+
+    mov eax, SYS_read
+    mov edi, ebx
+    lea rsi, [g_status_buf]
+    mov edx, 4095
+    syscall
+    mov r12, rax
+    mov eax, SYS_close
+    mov edi, ebx
+    syscall
+    test r12, r12
+    jle .zero
+    mov byte [g_status_buf + r12], 0
+
+    ; Search for "VmHWM:"
+    lea r8, [g_status_buf]
+    lea r9, [g_status_buf + r12]
+.scan:
+    lea rax, [r8 + 6]
+    cmp rax, r9
+    ja .zero
+    cmp byte [r8 + 0], 'V'
+    jne .nx
+    cmp byte [r8 + 1], 'm'
+    jne .nx
+    cmp byte [r8 + 2], 'H'
+    jne .nx
+    cmp byte [r8 + 3], 'W'
+    jne .nx
+    cmp byte [r8 + 4], 'M'
+    jne .nx
+    cmp byte [r8 + 5], ':'
+    jne .nx
+    add r8, 6
+.ws:
+    movzx eax, byte [r8]
+    cmp al, ' '
+    je .ws_inc
+    cmp al, 9
+    je .ws_inc
+    jmp .parse
+.ws_inc:
+    inc r8
+    jmp .ws
+.parse:
+    xor rax, rax
+.dig:
+    movzx ecx, byte [r8]
+    sub ecx, '0'
+    cmp ecx, 9
+    ja .ret
+    imul rax, rax, 10
+    add rax, rcx
+    inc r8
+    jmp .dig
+.nx:
+    inc r8
+    jmp .scan
+.zero:
+    xor eax, eax
+.ret:
+    add rsp, 8
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Entry Point: _start
+; ============================================================================
+_start:
+    mov r12, [rsp]                  ; argc
+    lea r13, [rsp + 8]              ; argv
+    and rsp, -16
+    sub rsp, 160
+    ; Stack locals:
+    ;   [rsp + 0x00]: const char *model_dir
+    ;   [rsp + 0x08]: const char *prompt_str
+    ;   [rsp + 0x10]: u32 max_tokens
+    ;   [rsp + 0x14]: u32 max_seq
+    ;   [rsp + 0x18]: u32 no_engram
+    ;   [rsp + 0x1C]: u32 chat_mode
+    ;   [rsp + 0x20]: u32 debug_stats
+    ;   [rsp + 0x24]: u32 pf_chunk
+    ;   [rsp + 0x28]: u64 n_prompt
+    ;   [rsp + 0x30]: u64 t_start
+    ;   [rsp + 0x38]: u64 t_first
+    ;   [rsp + 0x40]: u64 t_end
+    ;   [rsp + 0x48]: u64 gen_count
+    ;   [rsp + 0x50]: u32 cur_tok
+    ;   [rsp + 0x54]: u32 cur_pos
+    ;   [rsp + 0x58]: u32 kfd_ok
+    ;   [rsp + 0x5C]: u32 tok_ok
+    ;   [rsp + 0x60]: u32 ctx_ok
+    ;   [rsp + 0x64]: u32 no_head_screen
+    ;   [rsp + 0x80]: u32 smoke_layers
+    ;   [rsp + 0x88]: const char *prompt_file
+
+    lea rax, [s_default_model]
+    mov [rsp + 0x00], rax
+    mov qword [rsp + 0x08], 0
+    mov dword [rsp + 0x10], MAIN_DEFAULT_MAX_TOKS
+    mov dword [rsp + 0x14], DSV41_DEFAULT_MAX_SEQ
+    mov dword [rsp + 0x18], 0
+    mov dword [rsp + 0x1C], 0
+    mov dword [rsp + 0x20], 0
+    mov dword [rsp + 0x24], DSV41_DEFAULT_PF_CHUNK
+    mov dword [rsp + 0x58], 0
+    mov dword [rsp + 0x5C], 0
+    mov dword [rsp + 0x60], 0
+    mov dword [rsp + 0x64], 0
+    mov dword [rsp + 0x80], 0
+    mov qword [rsp + 0x88], 0
+
+    ; Initialize streaming options from env
+    lea rdi, [g_ws_opts]
+%ifdef GFX1151
+    mov esi, 1
+%else
+    xor esi, esi
+%endif
+    call ws_parse_env
+
+    ; Parse CLI arguments (i = 1 .. argc-1)
+    mov r14d, 1
+.arg_lp:
+    cmp r14, r12
+    jae .args_done
+    mov r15, [r13 + r14*8]          ; arg = argv[i]
+    xor rbx, rbx
+    lea rax, [r14 + 1]
+    cmp rax, r12
+    jae .no_next
+    mov rbx, [r13 + rax*8]          ; next_arg = argv[i+1]
+.no_next:
+    ; Try ws_parse_arg first
+    lea rdi, [g_ws_opts]
+    mov rsi, r15
+    mov rdx, rbx
+    call ws_parse_arg
+    test eax, eax
+    jz .chk_model
+    add r14, rax
+    jmp .arg_lp
+
+.chk_model:
+    mov rdi, r15
+    lea rsi, [s_opt_model]
+    call m_streq
+    test eax, eax
+    jz .chk_prompt
+    test rbx, rbx
+    jz .arg_inc1
+    mov [rsp + 0x00], rbx
+    add r14, 2
+    jmp .arg_lp
+
+.chk_prompt:
+    mov rdi, r15
+    lea rsi, [s_opt_prompt]
+    call m_streq
+    test eax, eax
+    jz .chk_pfile
+    test rbx, rbx
+    jz .arg_inc1
+    mov [rsp + 0x08], rbx
+    add r14, 2
+    jmp .arg_lp
+
+.chk_pfile:
+    mov rdi, r15
+    lea rsi, [s_opt_prompt_file]
+    call m_streq
+    test eax, eax
+    jz .chk_max_tok
+    test rbx, rbx
+    jz .arg_inc1
+    mov [rsp + 0x88], rbx
+    add r14, 2
+    jmp .arg_lp
+
+.chk_max_tok:
+    mov rdi, r15
+    lea rsi, [s_opt_max_tokens]
+    call m_streq
+    test eax, eax
+    jz .chk_max_seq
+    test rbx, rbx
+    jz .arg_inc1
+    mov rdi, rbx
+    call m_parse_u32
+    test eax, eax
+    jz .mt_skip
+    mov [rsp + 0x10], eax
+.mt_skip:
+    add r14, 2
+    jmp .arg_lp
+
+.chk_max_seq:
+    mov rdi, r15
+    lea rsi, [s_opt_max_seq]
+    call m_streq
+    test eax, eax
+    jz .chk_pf_chunk
+    test rbx, rbx
+    jz .arg_inc1
+    mov rdi, rbx
+    call m_parse_u32
+    test eax, eax
+    jz .ms_skip
+    mov [rsp + 0x14], eax
+.ms_skip:
+    add r14, 2
+    jmp .arg_lp
+
+.chk_pf_chunk:
+    mov rdi, r15
+    lea rsi, [s_opt_pf_chunk]
+    call m_streq
+    test eax, eax
+    jz .chk_no_hscr
+    test rbx, rbx
+    jz .arg_inc1
+    mov rdi, rbx
+    call m_parse_u32
+    test eax, eax
+    jz .pfc_skip
+    mov [rsp + 0x24], eax
+.pfc_skip:
+    add r14, 2
+    jmp .arg_lp
+
+.chk_no_hscr:
+    mov rdi, r15
+    lea rsi, [s_opt_no_head_scr]
+    call m_streq
+    test eax, eax
+    jz .chk_smoke_l
+    mov dword [rsp + 0x64], 1
+    jmp .arg_inc1
+
+.chk_smoke_l:
+    mov rdi, r15
+    lea rsi, [s_opt_smoke_layers]
+    call m_streq
+    test eax, eax
+    jz .chk_no_eng
+    test rbx, rbx
+    jz .arg_inc1
+    mov rdi, rbx
+    call m_parse_u32
+    mov [rsp + 0x80], eax
+    add r14, 2
+    jmp .arg_lp
+
+.chk_no_eng:
+    mov rdi, r15
+    lea rsi, [s_opt_no_engram]
+    call m_streq
+    test eax, eax
+    jz .chk_chat
+    mov dword [rsp + 0x18], 1
+    jmp .arg_inc1
+
+.chk_chat:
+    mov rdi, r15
+    lea rsi, [s_opt_chat]
+    call m_streq
+    test eax, eax
+    jz .chk_dbg
+    mov dword [rsp + 0x1C], 1
+    jmp .arg_inc1
+
+.chk_dbg:
+    mov rdi, r15
+    lea rsi, [s_opt_debug]
+    call m_streq
+    test eax, eax
+    jz .chk_help
+    mov dword [rsp + 0x20], 1
+    jmp .arg_inc1
+
+.chk_help:
+    mov rdi, r15
+    lea rsi, [s_opt_help]
+    call m_streq
+    test eax, eax
+    jnz .show_help
+    mov rdi, r15
+    lea rsi, [s_opt_h]
+    call m_streq
+    test eax, eax
+    jnz .show_help
+
+    ; Positional arguments: [prompt] [max_tokens]
+    cmp byte [r15], '-'
+    je .arg_inc1
+    cmp qword [rsp + 0x08], 0
+    jne .pos_tok
+    mov [rsp + 0x08], r15
+    jmp .arg_inc1
+.pos_tok:
+    mov rdi, r15
+    call m_parse_u32
+    test edx, edx
+    jz .arg_inc1
+    test eax, eax
+    jz .arg_inc1
+    mov [rsp + 0x10], eax
+
+.arg_inc1:
+    inc r14
+    jmp .arg_lp
+
+.show_help:
+    lea rdi, [s_usage]
+    call m_eprint
+    xor edi, edi
+    mov eax, SYS_exit
+    syscall
+
+.args_done:
+    ; If --prompt-file was supplied, read it into g_prompt_file_buf
+    mov rsi, [rsp + 0x88]
+    test rsi, rsi
+    jz .chk_def_prompt
+    mov eax, SYS_openat
+    mov edi, AT_FDCWD
+    mov edx, O_RDONLY
+    xor r10d, r10d
+    syscall
+    test rax, rax
+    js .fail_pfile
+    mov ebx, eax
+    xor r14d, r14d                  ; total bytes read
+.pf_rd_lp:
+    mov edx, 65535
+    sub edx, r14d
+    jle .pf_rd_done
+    mov eax, SYS_read
+    mov edi, ebx
+    lea rsi, [g_prompt_file_buf + r14]
+    syscall
+    cmp rax, -4
+    je .pf_rd_lp
+    test rax, rax
+    jle .pf_rd_done
+    add r14, rax
+    jmp .pf_rd_lp
+.pf_rd_done:
+    mov eax, SYS_close
+    mov edi, ebx
+    syscall
+    mov byte [g_prompt_file_buf + r14], 0
+    lea rax, [g_prompt_file_buf]
+    mov [rsp + 0x08], rax
+
+.chk_def_prompt:
+    cmp qword [rsp + 0x08], 0
+    jne .prompt_ok
+    lea rax, [s_default_prompt]
+    mov [rsp + 0x08], rax
+.prompt_ok:
+
+    ; Apply engine default streaming mode if none specified
+    cmp dword [g_ws_opts + WsCliOpts.mode], 0
+    jne .ws_res
+%ifdef GFX1151
+    mov dword [g_ws_opts + WsCliOpts.mode], WS_MODE_SSD_TO_UNIFIED
+%else
+    mov dword [g_ws_opts + WsCliOpts.mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+%endif
+.ws_res:
+    lea rdi, [g_ws_opts]
+    call ws_resolve_opts
+    ; Default to O_DIRECT unless env explicitly set it to 0
+    cmp dword [g_ws_opts + WsCliOpts.use_odirect], 0
+    jne .od_ok
+    mov dword [g_ws_opts + WsCliOpts.use_odirect], 1
+.od_ok:
+
+    ; 1. Initialize KFD runtime
+    call kfd_init
+    test rax, rax
+    js .fail_kfd
+    mov dword [rsp + 0x58], 1
+
+    ; 2. Load tokenizer from pack directory
+    mov rdi, [rsp + 0x00]
+    call dsv41_tok_init
+    test eax, eax
+    js .fail_tok
+    mov dword [rsp + 0x5C], 1
+
+    ; 3. Initialize DeepSeek-V4.1 streaming engine context
+    lea rdi, [g_init_cfg]
+    xor eax, eax
+    mov ecx, Dsv41InitCfg_size / 8
+    rep stosq
+
+    mov rax, [rsp + 0x00]
+    mov [g_init_cfg + Dsv41InitCfg.pack_dir], rax
+    mov eax, [g_ws_opts + WsCliOpts.mode]
+    mov [g_init_cfg + Dsv41InitCfg.ws_mode], eax
+    mov eax, [g_ws_opts + WsCliOpts.is_unified]
+    mov [g_init_cfg + Dsv41InitCfg.is_unified], eax
+    mov rax, [g_ws_opts + WsCliOpts.vram_bytes]
+    mov [g_init_cfg + Dsv41InitCfg.pool_a_bytes], rax
+    mov rax, [g_ws_opts + WsCliOpts.ram_bytes]
+    mov [g_init_cfg + Dsv41InitCfg.pool_b_bytes], rax
+    mov eax, [g_ws_opts + WsCliOpts.promote_thresh]
+    mov [g_init_cfg + Dsv41InitCfg.promote_thresh], eax
+    mov eax, [g_ws_opts + WsCliOpts.use_odirect]
+    mov [g_init_cfg + Dsv41InitCfg.use_odirect], eax
+    mov eax, [rsp + 0x14]
+    mov [g_init_cfg + Dsv41InitCfg.max_seq], eax
+    mov eax, [rsp + 0x18]
+    mov [g_init_cfg + Dsv41InitCfg.no_engram], eax
+    mov eax, [rsp + 0x20]
+    mov [g_init_cfg + Dsv41InitCfg.debug_stats], eax
+    mov eax, [rsp + 0x64]
+    mov [g_init_cfg + Dsv41InitCfg.no_head_screen], eax
+    mov eax, [rsp + 0x24]
+    mov [g_init_cfg + Dsv41InitCfg.pf_chunk], eax
+    mov eax, [rsp + 0x80]
+    mov [g_init_cfg + Dsv41InitCfg.smoke_layers], eax
+
+    lea rdi, [g_ctx]
+    lea rsi, [g_init_cfg]
+    call dsv41_ctx_init
+    test eax, eax
+    js .fail_ctx
+    mov dword [rsp + 0x60], 1
+
+    lea rdi, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.ws]
+    call ws_print_banner
+
+    ; 4. Tokenize prompt (prepend BOS; wrap in DeepSeek chat template if --chat)
+    xor r14d, r14d                  ; n_prompt
+    mov eax, [g_dsv41_tok_bos]
+    mov [g_prompt_ids + r14*4], eax
+    inc r14d
+
+    cmp dword [rsp + 0x1C], 0
+    je .enc_raw
+    mov eax, [g_dsv41_tok_user]
+    cmp eax, 0xFFFFFFFF
+    je .enc_raw
+    mov [g_prompt_ids + r14*4], eax
+    inc r14d
+
+.enc_raw:
+    mov rdi, [rsp + 0x08]
+    call m_strlen
+    mov rsi, rax
+    mov rdi, [rsp + 0x08]
+    lea rdx, [g_prompt_ids + r14*4]
+    mov ecx, MAIN_MAX_PROMPT_TOKS - 16
+    sub ecx, r14d
+    call dsv41_tok_encode
+    test rax, rax
+    js .fail_enc
+    add r14, rax
+
+    ; Avoid duplicate BOS if prompt text itself started with BOS
+    cmp r14, 2
+    jb .chk_chat_end
+    mov eax, [g_dsv41_tok_bos]
+    cmp [g_prompt_ids + 4], eax
+    jne .chk_chat_end
+    ; Shift left by 1
+    mov rcx, 1
+.sh_bos:
+    cmp rcx, r14
+    jae .sh_bos_done
+    mov edx, [g_prompt_ids + rcx*4]
+    mov [g_prompt_ids + rcx*4 - 4], edx
+    inc rcx
+    jmp .sh_bos
+.sh_bos_done:
+    dec r14
+
+.chk_chat_end:
+    cmp dword [rsp + 0x1C], 0
+    je .tok_ready
+    mov eax, [g_dsv41_tok_assistant]
+    cmp eax, 0xFFFFFFFF
+    je .tok_ready
+    mov [g_prompt_ids + r14*4], eax
+    inc r14
+    mov eax, [g_dsv41_tok_think]
+    cmp eax, 0xFFFFFFFF
+    je .tok_ready
+    mov [g_prompt_ids + r14*4], eax
+    inc r14
+    ; Append newline token after <think>
+    lea rdi, [s_nl_str]
+    mov esi, 1
+    lea rdx, [g_prompt_ids + r14*4]
+    mov ecx, 4
+    call dsv41_tok_encode
+    test rax, rax
+    jle .tok_ready
+    add r14, rax
+
+.tok_ready:
+    mov [rsp + 0x28], r14           ; n_prompt
+
+    ; Print run header
+    lea rdi, [s_hdr_prompt]
+    call m_eprint
+    mov rdi, r14
+    call m_eprint_u64
+    lea rdi, [s_hdr_maxtok]
+    call m_eprint
+    mov edi, [rsp + 0x10]
+    call m_eprint_u64
+    lea rdi, [s_hdr_maxseq]
+    call m_eprint
+    mov edi, [g_ctx + Dsv41Ctx.max_seq]
+    call m_eprint_u64
+    lea rdi, [s_hdr_eng]
+    call m_eprint
+    mov edi, [g_ctx + Dsv41Ctx.engram_active_mask]
+    call m_eprint_u64
+    lea rdi, [s_hdr_pfc]
+    call m_eprint
+    mov edi, [g_ctx + Dsv41Ctx.pf_chunk]
+    call m_eprint_u64
+    lea rdi, [s_hdr_hscr]
+    call m_eprint
+    mov edi, [g_ctx + Dsv41Ctx.head_screen_active]
+    call m_eprint_u64
+    lea rdi, [s_hdr_layers]
+    call m_eprint
+    mov edi, [g_ctx + Dsv41Ctx.n_layers]
+    call m_eprint_u64
+    lea rdi, [s_nl]
+    call m_eprint
+    lea rdi, [s_hdr_out]
+    call m_eprint
+
+    ; 5. Prefill prompt tokens 0 .. n_prompt - 1 (batched WMMA chunks or B=1 serial)
+    call m_now_ns
+    mov [rsp + 0x30], rax           ; t_start
+
+    xor r15d, r15d                  ; pos = 0
+.pf_lp:
+    mov r14, [rsp + 0x28]           ; n_prompt
+    cmp r15, r14
+    jae .pf_done
+    mov rax, r14
+    sub rax, r15                    ; rem = n_prompt - pos
+    mov ecx, [g_ctx + Dsv41Ctx.pf_chunk]
+    cmp rax, rcx
+    cmova rax, rcx                  ; chunk = min(rem, pf_chunk)
+    mov rbx, rax                    ; save chunk in rbx
+
+    xor r8d, r8d                    ; want_logits = 0
+    lea rdx, [r15 + rbx]
+    cmp rdx, r14
+    jne .pf_go
+    mov r8d, 1                      ; last chunk computes first output token
+.pf_go:
+    cmp ebx, 1
+    ja .pf_batch
+    lea rdi, [g_ctx]
+    mov esi, [g_prompt_ids + r15*4]
+    mov edx, r15d
+    mov ecx, r8d
+    call dsv41_step_token
+    jmp .pf_chk
+.pf_batch:
+    lea rdi, [g_ctx]
+    lea rsi, [g_prompt_ids + r15*4]
+    mov edx, ebx
+    mov ecx, r15d
+    call dsv41_prefill_chunk
+.pf_chk:
+    test eax, eax
+    js .fail_step
+    mov [rsp + 0x50], eax           ; cur_tok
+    add r15, rbx
+    jmp .pf_lp
+
+.pf_done:
+    call m_now_ns
+    mov [rsp + 0x38], rax           ; t_first
+    mov [rsp + 0x54], r15d          ; cur_pos = n_prompt
+    mov qword [rsp + 0x48], 0       ; gen_count = 0
+
+    ; 6. Autoregressive greedy decode loop
+.dec_lp:
+    mov eax, [rsp + 0x50]           ; cur_tok
+    cmp eax, [g_dsv41_tok_eos]
+    je .dec_done
+    mov ecx, [g_dsv41_tok_eot]
+    cmp ecx, 0xFFFFFFFF
+    je .dec_emit
+    cmp eax, ecx
+    je .dec_done
+
+.dec_emit:
+    mov edi, eax
+    lea rsi, [g_dec_buf]
+    mov edx, 1024
+    call dsv41_tok_decode
+    test rax, rax
+    jle .dec_cnt
+    mov edi, 1                      ; stdout
+    lea rsi, [g_dec_buf]
+    mov rdx, rax
+    call m_write_fd
+
+.dec_cnt:
+    inc qword [rsp + 0x48]          ; gen_count++
+    mov rax, [rsp + 0x48]
+    mov ecx, [rsp + 0x10]           ; max_tokens
+    cmp rax, rcx
+    jae .dec_done
+    mov edx, [rsp + 0x54]           ; cur_pos
+    cmp edx, [g_ctx + Dsv41Ctx.max_seq]
+    jae .dec_done
+
+    lea rdi, [g_ctx]
+    mov esi, [rsp + 0x50]           ; cur_tok
+    mov edx, [rsp + 0x54]           ; cur_pos
+    mov ecx, 1                      ; want_logits = 1
+    call dsv41_step_token
+    test eax, eax
+    js .fail_step
+    mov [rsp + 0x50], eax
+    inc dword [rsp + 0x54]
+    jmp .dec_lp
+
+.dec_done:
+    call m_now_ns
+    mov [rsp + 0x40], rax           ; t_end
+
+    ; 7. Print 6-column benchmark summary + streaming & Engram stats
+    lea rdi, [s_hdr_end]
+    call m_eprint
+
+    ; Tokens summary
+    lea rdi, [s_m_toks]
+    call m_eprint
+    mov rdi, [rsp + 0x28]
+    call m_eprint_u64
+    lea rdi, [s_m_gen]
+    call m_eprint
+    mov rdi, [rsp + 0x48]
+    call m_eprint_u64
+    lea rdi, [s_nl]
+    call m_eprint
+
+    ; ttft_s = (t_first - t_start) / 1e9
+    mov rax, [rsp + 0x38]
+    sub rax, [rsp + 0x30]
+    cmp rax, 1
+    jae .tt_ok
+    mov rax, 1
+.tt_ok:
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e9]
+    movsd [rsp + 0x68], xmm0        ; ttft_s
+
+    ; Prefill tok/s = n_prompt / ttft_s
+    lea rdi, [s_m_prefill]
+    call m_eprint
+    mov rax, [rsp + 0x28]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [rsp + 0x68]
+    call m_eprint_f64_2
+    lea rdi, [s_nl]
+    call m_eprint
+
+    ; Decode tok/s = (gen_count - 1) / decode_s
+    lea rdi, [s_m_decode]
+    call m_eprint
+    mov rax, [rsp + 0x48]
+    cmp rax, 2
+    jb .dec_zero
+    dec rax
+    cvtsi2sd xmm0, rax
+    mov rdx, [rsp + 0x40]
+    sub rdx, [rsp + 0x38]
+    cmp rdx, 1
+    jae .ds_ok
+    mov rdx, 1
+.ds_ok:
+    cvtsi2sd xmm1, rdx
+    divsd xmm1, [f64_1e9]
+    divsd xmm0, xmm1
+    call m_eprint_f64_2
+    jmp .dec_pr_nl
+.dec_zero:
+    xorpd xmm0, xmm0
+    call m_eprint_f64_2
+.dec_pr_nl:
+    lea rdi, [s_nl]
+    call m_eprint
+
+    ; TTFT (s)
+    lea rdi, [s_m_ttft]
+    call m_eprint
+    movsd xmm0, [rsp + 0x68]
+    call m_eprint_f64_3
+    lea rdi, [s_nl]
+    call m_eprint
+
+    ; Wall time (s)
+    lea rdi, [s_m_wall]
+    call m_eprint
+    mov rax, [rsp + 0x40]
+    sub rax, [rsp + 0x30]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e9]
+    call m_eprint_f64_3
+    lea rdi, [s_nl]
+    call m_eprint
+
+    ; Spec-decode hit rate (%)
+    lea rdi, [s_m_spec]
+    call m_eprint
+
+    ; Peak memory (GiB)
+    call m_read_vmhwm_kib
+    cvtsi2sd xmm1, rax
+    divsd xmm1, [f64_kib_to_gib]    ; host VmHWM GiB
+    movsd [rsp + 0x70], xmm1
+    mov rax, [g_ctx + Dsv41Ctx.ctx_gpu_bytes]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_gib]           ; GPU GiB
+    movsd [rsp + 0x78], xmm0
+
+    ; On unified APU (gfx1151), GTT allocations are counted in GPU bytes; report max(GPU, Host)
+    ; On discrete GPU, total peak is GPU VRAM + Host RSS (show GPU + details)
+    lea rdi, [s_m_mem]
+    call m_eprint
+    movsd xmm0, [rsp + 0x78]
+    cmp dword [g_ctx + Dsv41Ctx.is_unified], 0
+    jne .uni_mem
+    addsd xmm0, [rsp + 0x70]
+    jmp .pr_mem
+.uni_mem:
+    maxsd xmm0, [rsp + 0x70]
+.pr_mem:
+    call m_eprint_f64_2
+    lea rdi, [s_m_mem_gpu]
+    call m_eprint
+    movsd xmm0, [rsp + 0x78]
+    call m_eprint_f64_2
+    lea rdi, [s_m_mem_host]
+    call m_eprint
+    movsd xmm0, [rsp + 0x70]
+    call m_eprint_f64_2
+    lea rdi, [s_m_mem_end]
+    call m_eprint
+
+    ; Streaming Pool A / Pool B / SSD stats (aggregated across all 3 buckets)
+    lea rdi, [g_ctx + Dsv41Ctx.weights]
+    lea rsi, [g_ws_stats]
+    call dsv41_weights_get_stats
+
+    lea rdi, [s_st_pool_a]
+    call m_eprint
+    mov rdi, [g_ws_stats + WsStats.vram_hits]
+    call m_eprint_u64
+    lea rdi, [s_st_miss]
+    call m_eprint
+    mov rdi, [g_ws_stats + WsStats.vram_misses]
+    call m_eprint_u64
+    lea rdi, [s_st_evict]
+    call m_eprint
+    mov rdi, [g_ws_stats + WsStats.vram_evictions]
+    call m_eprint_u64
+    lea rdi, [s_nl]
+    call m_eprint
+
+    lea rdi, [s_st_pool_b]
+    call m_eprint
+    mov rdi, [g_ws_stats + WsStats.host_hits]
+    call m_eprint_u64
+    lea rdi, [s_st_miss]
+    call m_eprint
+    mov rdi, [g_ws_stats + WsStats.host_misses]
+    call m_eprint_u64
+    lea rdi, [s_st_evict]
+    call m_eprint
+    mov rdi, [g_ws_stats + WsStats.host_evictions]
+    call m_eprint_u64
+    lea rdi, [s_st_hitpct]
+    call m_eprint
+    mov rax, [g_ws_stats + WsStats.host_hits]
+    mov rcx, rax
+    add rcx, [g_ws_stats + WsStats.host_misses]
+    test rcx, rcx
+    jz .pb_z
+    cvtsi2sd xmm0, rax
+    mulsd xmm0, [f64_100]
+    cvtsi2sd xmm1, rcx
+    divsd xmm0, xmm1
+    call m_eprint_f64_2
+    jmp .pb_end
+.pb_z:
+    xorpd xmm0, xmm0
+    call m_eprint_f64_2
+.pb_end:
+    lea rdi, [s_st_pct]
+    call m_eprint
+
+    lea rdi, [s_st_ssd]
+    call m_eprint
+    mov rdi, [g_ws_stats + WsStats.ssd_reads]
+    call m_eprint_u64
+    lea rdi, [s_st_gib]
+    call m_eprint
+    mov rax, [g_ws_stats + WsStats.ssd_bytes]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_gib]
+    call m_eprint_f64_3
+    lea rdi, [s_st_gib_u]
+    call m_eprint
+    mov rdi, [g_ws_stats + WsStats.uring_active]
+    call m_eprint_u64
+    lea rdi, [s_st_rp]
+    call m_eprint
+
+    ; Warm cache summary (if pre-warmed from expert_usage.json)
+    mov eax, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.warm_slots_loaded]
+    test eax, eax
+    jz .eng_st_chk
+    lea rdi, [s_st_warm]
+    call m_eprint
+    mov edi, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.warm_slots_loaded]
+    call m_eprint_u64
+    lea rdi, [s_st_warm_t]
+    call m_eprint
+    mov rax, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.warm_time_ns]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e9]
+    call m_eprint_f64_2
+    lea rdi, [s_st_warm_s]
+    call m_eprint
+
+    ; Engram stats
+.eng_st_chk:
+    mov eax, [g_ctx + Dsv41Ctx.engram_active_mask]
+    test eax, eax
+    jnz .eng_st
+    lea rdi, [s_st_eng_off]
+    call m_eprint
+    jmp .exit_ok
+
+.eng_st:
+    test dword [g_ctx + Dsv41Ctx.engram_active_mask], 1
+    jz .eng_st1
+    lea rdi, [s_st_eng0]
+    call m_eprint
+    mov rdi, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.engram_cache0 + EngramRowCache.hits]
+    call m_eprint_u64
+    lea rdi, [s_st_miss]
+    call m_eprint
+    mov rdi, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.engram_cache0 + EngramRowCache.misses]
+    call m_eprint_u64
+    lea rdi, [s_st_ssd_r]
+    call m_eprint
+    mov rdi, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.engram_tab0 + EngramTable.ssd_reads]
+    call m_eprint_u64
+    lea rdi, [s_nl]
+    call m_eprint
+.eng_st1:
+    test dword [g_ctx + Dsv41Ctx.engram_active_mask], 2
+    jz .exit_ok
+    lea rdi, [s_st_eng1]
+    call m_eprint
+    mov rdi, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.engram_cache1 + EngramRowCache.hits]
+    call m_eprint_u64
+    lea rdi, [s_st_miss]
+    call m_eprint
+    mov rdi, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.engram_cache1 + EngramRowCache.misses]
+    call m_eprint_u64
+    lea rdi, [s_st_ssd_r]
+    call m_eprint
+    mov rdi, [g_ctx + Dsv41Ctx.weights + Dsv41Weights.engram_tab1 + EngramTable.ssd_reads]
+    call m_eprint_u64
+    lea rdi, [s_nl]
+    call m_eprint
+
+.exit_ok:
+    xor ebx, ebx
+    jmp .cleanup
+
+.fail_kfd:
+    mov rbx, rax
+    lea rdi, [s_err_kfd]
+    call m_eprint
+    mov rdi, rbx
+    call m_eprint_i64
+    lea rdi, [s_nl]
+    call m_eprint
+    mov ebx, 1
+    jmp .cleanup
+
+.fail_tok:
+    movsxd rbx, eax
+    lea rdi, [s_err_tok]
+    call m_eprint
+    mov rdi, rbx
+    call m_eprint_i64
+    lea rdi, [s_nl]
+    call m_eprint
+    mov ebx, 2
+    jmp .cleanup
+
+.fail_ctx:
+    movsxd rbx, eax
+    lea rdi, [s_err_ctx]
+    call m_eprint
+    mov rdi, rbx
+    call m_eprint_i64
+    lea rdi, [s_nl]
+    call m_eprint
+    mov ebx, 3
+    jmp .cleanup
+
+.fail_enc:
+    lea rdi, [s_err_enc]
+    call m_eprint
+    mov ebx, 4
+    jmp .cleanup
+
+.fail_pfile:
+    lea rdi, [s_err_pfile]
+    call m_eprint
+    mov ebx, 6
+    jmp .cleanup
+
+.fail_step:
+    movsxd rbx, eax
+    lea rdi, [s_err_step]
+    call m_eprint
+    mov rdi, rbx
+    call m_eprint_i64
+    lea rdi, [s_nl]
+    call m_eprint
+    mov ebx, 5
+
+.cleanup:
+    cmp dword [rsp + 0x60], 0
+    je .cl_tok
+    lea rdi, [g_ctx]
+    call dsv41_ctx_fini
+.cl_tok:
+    cmp dword [rsp + 0x5C], 0
+    je .cl_kfd
+    call dsv41_tok_fini
+.cl_kfd:
+    cmp dword [rsp + 0x58], 0
+    je .cl_exit
+    call kfd_fini
+.cl_exit:
+    mov edi, ebx
+    mov eax, SYS_exit
+    syscall
+
+section .note.GNU-stack noalloc noexec nowrite progbits

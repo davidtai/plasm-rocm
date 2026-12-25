@@ -12,6 +12,10 @@
 
 %include "weight_stream_consts.inc"
 
+%ifndef O_DIRECT
+%define O_DIRECT                    WS_O_DIRECT ; 0x4000 on Linux x86-64
+%endif
+
 ; WsCliOpts (64 bytes) - parsed from CLI + /proc/self/environ
 struc WsCliOpts
     .mode:              resd 1      ; +0x00 WS_MODE_OFF / 1 / 2 / 3
@@ -23,7 +27,9 @@ struc WsCliOpts
     .bank_path:         resq 1      ; +0x18 optional .experts.bin path (0 = use GGUF directly)
     .vram_bytes:        resq 1      ; +0x20 resolved Pool A bytes
     .ram_bytes:         resq 1      ; +0x28 resolved Pool B bytes
-    ._pad:              resq 2      ; +0x30 -> 64 bytes
+    .use_odirect:       resd 1      ; +0x30 1 if --stream-odirect / PLASM_STREAM_ODIRECT=1
+    ._pad0:             resd 1      ; +0x34
+    ._pad1:             resq 1      ; +0x38 -> 64 bytes
 endstruc
 
 %endif

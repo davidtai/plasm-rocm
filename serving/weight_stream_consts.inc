@@ -32,9 +32,14 @@
 %define WS_FLAG_FORCE_VRAM          2   ; Always promote into Pool A (prefill / batch / dense)
 %define WS_FLAG_NO_PROMOTE          4   ; Only ensure Pool B residency (do not promote to Pool A)
 
-; --- Record flags ---
+; --- Config flags (WsConfig.cfg_flags) ---
+%define WS_CFG_ODIRECT              1   ; Enable O_DIRECT alignment handling (zero-copy aligned, bounce unaligned)
+
+; --- Record flags (WsRecState.flags) ---
 %define WS_REC_HOST_PERMANENT       1   ; Preloaded in Pool B; never evict from Pool B
 %define WS_REC_ODIRECT_ALIGNED      2   ; File offset and length are 4096-byte aligned
+%define WS_REC_FILE_IDX_SHIFT       16  ; Upper 16 bits of WsRecState.flags hold u16 file_idx
+%define WS_REC_FILE_IDX_MASK        0xFFFF0000
 
 ; --- Sentinels ---
 %define WS_NONE                     0xFFFFFFFF
@@ -44,10 +49,11 @@
 %define WS_SYS_mmap                 9
 %define WS_SYS_munmap               11
 %define WS_SYS_close                3
+%define WS_SYS_fcntl                72
 %define WS_SYS_io_uring_setup       425
 %define WS_SYS_io_uring_enter       426
 
-; --- io_uring constants (Linux ABI) ---
+; --- io_uring / fcntl / mmap constants (Linux ABI) ---
 %define IORING_OFF_SQ_RING          0
 %define IORING_OFF_CQ_RING          0x8000000
 %define IORING_OFF_SQES             0x10000000
@@ -56,7 +62,14 @@
 %define WS_PROT_READ                1
 %define WS_PROT_WRITE               2
 %define WS_MAP_SHARED               1
+%define WS_MAP_PRIVATE              2
+%define WS_MAP_ANONYMOUS            0x20
 %define WS_MAP_POPULATE             0x8000
+%define WS_F_GETFL                  3
+%define WS_O_DIRECT                 0x4000
+%define WS_PAGE_SIZE                4096
+%define WS_PAGE_MASK                4095
+%define WS_BOUNCE_PAD               8192
 %define WS_URING_ENTRIES            256
 %define WS_URING_SQE_SIZE           64
 %define WS_URING_CQE_SIZE           16
@@ -134,7 +147,7 @@ struc WsStats
 endstruc
 
 ; ============================================================================
-; WsConfig (128 bytes) - passed to ws_init
+; WsConfig (144 bytes) - passed to ws_init
 ; Copy backend callbacks (System V ABI, optional when mode == SSD_TO_UNIFIED):
 ;   u64 copy_submit(void *ctx, u64 src_gpu_va, u64 dst_gpu_va, u64 bytes)
 ;       Returns monotonic ticket > 0, or 0 on backpressure.
@@ -162,12 +175,15 @@ struc WsConfig
     .copy_done:         resq 1      ; +0x60 fn(ctx) -> completed_ticket
     .copy_flush:        resq 1      ; +0x68 optional fn(ctx) to ring copy queue doorbell
     .use_uring:         resd 1      ; +0x70 1 = try io_uring, 0 = force pread64
-    ._pad:              resd 1      ; +0x74
-    ._reserved:         resq 1      ; +0x78
+    .num_files:         resd 1      ; +0x74 optional shard fd count (0 = single ssd_fd)
+    .file_fds:          resq 1      ; +0x78 optional const i32* [num_files] (0 = single ssd_fd)
+    .cfg_flags:         resd 1      ; +0x80 WS_CFG_* flags (e.g. WS_CFG_ODIRECT)
+    ._pad_end:          resd 1      ; +0x84
+    ._reserved:         resq 1      ; +0x88 -> total 0x90 = 144 bytes
 endstruc
 
 ; ============================================================================
-; WsEngine (384 bytes) - single owner of all 2-pool streaming state
+; WsEngine (464 bytes) - single owner of all 2-pool streaming state
 ; ============================================================================
 struc WsEngine
     .mode:              resd 1      ; +0x00
@@ -185,7 +201,7 @@ struc WsEngine
     .pool_host:         resb WsPool_size ; +0x50 (64 B -> 0x90)
     .pool_vram:         resb WsPool_size ; +0x90 (64 B -> 0xD0)
     .stats:             resb WsStats_size ; +0xD0 (96 B -> 0x130)
-    ; io_uring state (+0x130 .. +0x17F)
+    ; io_uring state (+0x130 .. +0x1AB)
     .uring_fd:          resd 1      ; +0x130 io_uring fd (-1 if disabled)
     .uring_sq_entries:  resd 1      ; +0x134
     .uring_cq_entries:  resd 1      ; +0x138
@@ -205,7 +221,12 @@ struc WsEngine
     .uring_cq_ring:     resq 1      ; +0x198 separate CQ ring mmap (if not single_mmap)
     .uring_cq_ring_sz:  resq 1      ; +0x1A0
     .uring_pending_sq:  resd 1      ; +0x1A8 SQEs queued locally awaiting enter()
-    ._pad_end:          resd 1      ; +0x1AC -> total 0x1B0 = 432 bytes
-endstruc
+    .num_files:         resd 1      ; +0x1AC optional shard fd count
+    .file_fds:          resq 1      ; +0x1B0 optional const i32* [num_files]
+    .cfg_flags:         resd 1      ; +0x1B8 WS_CFG_* flags
+    .odirect:           resd 1      ; +0x1BC 1 if O_DIRECT active (flag or F_GETFL)
+    .bounce_buf:        resq 1      ; +0x1C0 4 KiB-aligned mmap bounce buffer (lazy)
+    .bounce_sz:         resq 1      ; +0x1C8 size of bounce_buf (slot_bytes + 8192)
+endstruc                            ; total 0x1D0 = 464 bytes
 
 %endif

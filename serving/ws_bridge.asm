@@ -30,6 +30,7 @@ s_env_mode:         db 'PLASM_STREAM_MODE=',0
 s_env_vram:         db 'PLASM_STREAM_VRAM_GB=',0
 s_env_ram:          db 'PLASM_STREAM_RAM_GB=',0
 s_env_ssd:          db 'PLASM_STREAM_SSD=',0
+s_env_odirect:      db 'PLASM_STREAM_ODIRECT=',0
 s_env_bank:         db 'PLASM_STREAM_BANK=',0
 s_env_prom:         db 'PLASM_STREAM_PROMOTE=',0
 
@@ -37,6 +38,7 @@ s_opt_mode:         db '--stream-mode',0
 s_opt_vram:         db '--stream-vram-gb',0
 s_opt_ram:          db '--stream-ram-gb',0
 s_opt_ssd:          db '--stream-ssd',0
+s_opt_odirect:      db '--stream-odirect',0
 s_opt_bank:         db '--stream-bank',0
 s_opt_prom:         db '--stream-promote',0
 
@@ -259,10 +261,21 @@ ws_parse_env:
     mov rdx, r13
     call ws_find_env
     test rax, rax
-    jz .e_prom
+    jz .e_odirect
     mov rdi, rax
     call ws_parse_u32
     mov [rbx + WsCliOpts.use_ssd], eax
+
+.e_odirect:
+    lea rdi, [s_env_odirect]
+    lea rsi, [ws_env_buf]
+    mov rdx, r13
+    call ws_find_env
+    test rax, rax
+    jz .e_prom
+    mov rdi, rax
+    call ws_parse_u32
+    mov [rbx + WsCliOpts.use_odirect], eax
 
 .e_prom:
     lea rdi, [s_env_prom]
@@ -323,8 +336,18 @@ ws_parse_arg:
     lea rsi, [s_opt_ssd]
     call ws_str_eq
     test eax, eax
-    jz .chk_mode
+    jz .chk_odirect
     mov dword [rbx + WsCliOpts.use_ssd], 1
+    mov eax, 1
+    jmp .ret
+
+.chk_odirect:
+    mov rdi, r12
+    lea rsi, [s_opt_odirect]
+    call ws_str_eq
+    test eax, eax
+    jz .chk_mode
+    mov dword [rbx + WsCliOpts.use_odirect], 1
     mov eax, 1
     jmp .ret
 

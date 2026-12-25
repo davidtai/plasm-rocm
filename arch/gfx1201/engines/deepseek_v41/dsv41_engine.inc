@@ -1,0 +1,280 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; ============================================================================
+; arch/gfx1201/engines/deepseek_v41/dsv41_engine.inc
+; Shared Engine Config & Runtime Context Layout for dsv41_forward.asm and
+; dsv41_main.asm (gfx1201 + gfx1151, zero libc).
+; ============================================================================
+
+%ifndef DSV41_ENGINE_INC
+%define DSV41_ENGINE_INC
+
+%include "dsv41_consts.inc"
+
+%define DSV41_DEFAULT_MAX_SEQ       4096
+%define DSV41_KARG_SLOTS            2048
+%define DSV41_KARG_STRIDE           256
+%define DSV41_WIN_RING_CAP          512
+%define DSV41_DEFAULT_PF_CHUNK      64
+%define DSV41_MAX_PF_CHUNK          64
+%define DSV41_HEAD_SCREEN_H         64
+%define DSV41_HEAD_CHUNKS           (DSV41_VOCAB / 128)
+%define DSV41_HEAD_W2BIT_BYTES      (((DSV41_HEAD_CHUNKS * (DSV41_HIDDEN / 128) * 4352) + 4095) & ~4095)
+%define DSV41_ATTN_SCALE_F32        0x3D3504F3  ; 1.0 / sqrt(512.0)
+%define DSV41_IDX_WSCALE_F32        0x3C800000  ; 1.0 / (sqrt(128)*sqrt(32)) = 0.015625f
+
+; --- Engine error codes ---
+%define DSV41_ENG_ERR_PARAM         -201
+%define DSV41_ENG_ERR_KFD           -202
+%define DSV41_ENG_ERR_COPY          -203
+%define DSV41_ENG_ERR_WEIGHTS       -204
+%define DSV41_ENG_ERR_MMAP          -205
+%define DSV41_ENG_ERR_ENGRAM        -206
+%define DSV41_ENG_ERR_DISPATCH      -207
+%define DSV41_ENG_ERR_SEQ           -208
+
+; ============================================================================
+; Dsv41InitCfg (80 bytes = 0x50)
+; ============================================================================
+struc Dsv41InitCfg
+    .pack_dir:          resq 1      ; +0x00 NUL-terminated pack directory path
+    .ws_mode:           resd 1      ; +0x08 WS_MODE_* (0 = auto)
+    .is_unified:        resd 1      ; +0x0C 1 = gfx1151 APU, 0 = gfx1201 discrete
+    .pool_a_bytes:      resq 1      ; +0x10 Pool A VRAM budget (0 = default)
+    .pool_b_bytes:      resq 1      ; +0x18 Pool B RAM/Unified budget (0 = default)
+    .promote_thresh:    resd 1      ; +0x20 LFU threshold (0 = default 2)
+    .use_odirect:       resd 1      ; +0x24 1 = O_DIRECT, 0 = buffered
+    .max_seq:           resd 1      ; +0x28 max context length (0 = default 4096)
+    .no_engram:         resd 1      ; +0x2C 1 = disable Engram even if shards present
+    .debug_stats:       resd 1      ; +0x30 1 = print layer norms + top-5 logits
+    .engram_cache_rows: resd 1      ; +0x34 RowCache rows/table (0 = default 16384)
+    .no_head_screen:    resd 1      ; +0x38 1 = disable 2-bit lm_head screen
+    .pf_chunk:          resd 1      ; +0x3C batched prefill chunk (0=64, 1=serial)
+    .smoke_layers:      resd 1      ; +0x40 0 = all 40 layers, >0 = partial smoke N
+    ._pad0:             resd 1      ; +0x44
+    ._pad1:             resq 1      ; +0x48
+endstruc                            ; 80 bytes
+
+; ============================================================================
+; Dsv41Ctx - Complete zero-libc runtime state for DeepSeek-V4.1-Flash
+; ============================================================================
+struc Dsv41Ctx
+    ; Embedded weights + streaming engine
+    .weights:               resb Dsv41Weights_size
+    ; Dedicated async copy queue for Mode 1/2 (128 B)
+    .kfd_copy:              resb 128
+    ; Engram 4-gram hash tables (1280 B)
+    .engram_hash:           resb EngramHash_size
+
+    ; Host scalar state
+    .kfd_copy_active:       resd 1
+    .is_unified:            resd 1
+    .max_seq:               resd 1
+    .max_comp2:             resd 1
+    .engram_active_mask:    resd 1
+    .debug_stats:           resd 1
+    .cand_active:           resd 1
+    .karg_cursor:           resd 1
+    .has_prev_pins:         resd 1
+    .last_err:              resd 1
+    .n_layers:              resd 1
+    .head_screen_active:    resd 1
+    .pf_chunk:              resd 1
+    .pf_prev_pin_cnt:       resd 1
+    .head_build_ns:         resq 1
+    .prev_rec_ids:          resd 6
+    .engram_row_ids:        resd 48                 ; 2 modules x 24 cols
+    .pf_prev_rec_ids:       resd DSV41_N_EXPERTS    ; deferred unpin for prefill wave
+    .pf_cand_active:        resb DSV41_MAX_PF_CHUNK ; per-token L20 cand flag
+
+    ; Host mmap pointers
+    .token_map:             resq 1                  ; u32[129280]
+    .token_map_sz:          resq 1
+    .hist_buf:              resq 1                  ; u32[max_seq]
+    .hist_buf_sz:           resq 1
+    .expert_grp_tbl:        resq 1                  ; u8[40 * 384]
+    .expert_grp_sz:         resq 1
+    .pf_engram_rows:        resq 1                  ; u32[pf_chunk * 48] + [pf_chunk * 24]
+    .pf_engram_rows_sz:     resq 1
+
+    ; Total GPU bytes allocated by engine (weights + KV + scratch + kernels)
+    .ctx_gpu_bytes:         resq 1
+    .code_va:               resq 1
+    .kv_arena_va:           resq 1
+    .act_arena_va:          resq 1
+    .gtt_hs_va:             resq 1
+    .norms_f32_va:          resq 1
+    .head_w2bit_va:         resq 1                  ; 167.7 MiB 2-bit lm_head shadow
+    .pf_act_arena_va:       resq 1                  ; Batched prefill scratch arena
+    .pf_gtt_hs_va:          resq 1                  ; Batched prefill GTT handshake
+
+    ; GPU kernel descriptor VAs (29 kernels)
+    .k_embed:               resq 1
+    .k_hc_pre:              resq 1
+    .k_hc_post:             resq 1
+    .k_gate_logits:         resq 1
+    .k_router_top6:         resq 1
+    .k_engram_deq:          resq 1
+    .k_engram_apply:        resq 1
+    .k_swiglu_add:          resq 1
+    .k_rms_argmax:          resq 1
+    .k_qk_rope:             resq 1
+    .k_idx_score:           resq 1
+    .k_csa_attn:            resq 1
+    .k_spec1:               resq 1
+    .k_spec1_n64_fast:      resq 1
+    .k_spec1_fast:          resq 1
+    .k_split_reduce:        resq 1
+    .k_moe_gu:              resq 1
+    .k_moe_dn:              resq 1
+    .k_stream_copy:         resq 1
+    .k_build_head_2bit:     resq 1
+    .k_head_screen_2bit:    resq 1
+    .k_head_pick_toph:      resq 1
+    .k_head_verify_n96:     resq 1
+    .k_pf_had128:           resq 1
+    .k_pf_spec1_n64_wmma:   resq 1
+    .k_pf_spec1_wmma:       resq 1
+    .k_pf_moe_gu:           resq 1
+    .k_pf_moe_dn:           resq 1
+    .k_pf_glue:             resq 1
+
+    ; Constant table GPU VAs
+    .pair1_table_va:        resq 1
+    .freqs_plain_va:        resq 1
+    .freqs_yarn_va:         resq 1
+
+    ; Widened F32 attention/compressor/indexer norm VAs
+    .q_norm_f32_va:         resq 1                  ; [40, 1280] f32
+    .kv_norm_f32_va:        resq 1                  ; [40, 512] f32
+    .comp_norm_f32_va:      resq 1                  ; [4, 512] f32
+    .idx_k_norm_f32_va:     resq 1                  ; [4, 128] f32
+
+    ; KV & Indexer cache GPU VAs
+    .win_ring_va:           resq 1                  ; [40, 512, 512] bf16
+    .comp_kv_va:            resq 4                  ; [2, 8, 14, 20]
+    .idx_k_va:              resq 4                  ; [2, 8, 14, 20]
+    .pend_kv_va:            resq 3                  ; [2, 8, 14]
+    .pend_gate_va:          resq 3                  ; [2, 8, 14]
+    .scores_va:             resq 1
+    .bmax_va:               resq 1
+    .cand_blocks_va:        resq 1
+    .topk_idx_va:           resq 1
+
+    ; Activation scratch GPU VAs (decode)
+    .x_hc_va:               resq 1                  ; f32[4, 5120]
+    .cpre_a_va:             resq 1                  ; f32[4]
+    .cpre_b_va:             resq 1                  ; f32[4]
+    .hc_post_va:            resq 1                  ; f32[4]
+    .hc_comb_va:            resq 1                  ; f32[4, 4]
+    .h_norm_va:             resq 1                  ; f32[5120]
+    .qr_buf_va:             resq 1                  ; f32[1280]
+    .q_buf_va:              resq 1                  ; f32[64, 512]
+    .kv_in_va:              resq 1                  ; f32[512]
+    .comp_kv_in_va:         resq 1                  ; f32[512]
+    .comp_gate_in_va:       resq 1                  ; f32[512]
+    .latent_out_va:         resq 1                  ; f32[512]
+    .idx_q_buf_va:          resq 1                  ; f32[32, 128]
+    .idx_k_in_va:           resq 1                  ; f32[128]
+    .idx_w_buf_va:          resq 1                  ; f32[32]
+    .attn_out_va:           resq 1                  ; f32[64, 512]
+    .wo_mid_va:             resq 1                  ; f32[8192]
+    .sublayer_out_va:       resq 1                  ; f32[5120]
+    .router_logits_va:      resq 1                  ; f32[384]
+    .moe_mid_va:            resq 1                  ; f32[6, 2304]
+    .shexp_gate_va:         resq 1                  ; f32[2304]
+    .shexp_up_va:           resq 1                  ; f32[2304]
+    .shexp_out_va:          resq 1                  ; f32[5120]
+    .engram_f32_va:         resq 1                  ; f32[6144]
+    .engram_kv_va:          resq 1                  ; f32[25600]
+    .logits_buf_va:         resq 1                  ; f32[129280]
+    .argmax_pval_va:        resq 1                  ; f32[256]
+    .argmax_pidx_va:        resq 1                  ; u32[256]
+    .split_buf_va:          resq 1                  ; f32[8, 5120] = 160 KiB
+    .head_part_val_va:      resq 1                  ; f32[1010]
+    .head_part_idx_va:      resq 1                  ; u32[1010]
+    .head_hot_chunks_va:    resq 1                  ; u32[64]
+    .head_vfy_val_va:       resq 1                  ; f32[64]
+    .head_vfy_idx_va:       resq 1                  ; u32[64]
+
+    ; Coherent GTT handshake GPU VAs (decode + karg ring)
+    .karg_ring_va:          resq 1                  ; 2048 x 256 B
+    .gate_ptrs_va:          resq 1                  ; u64[64]
+    .up_ptrs_va:            resq 1                  ; u64[64]
+    .dn_ptrs_va:            resq 1                  ; u64[64]
+    .gate_suh_ptrs_va:      resq 1                  ; u64[64]
+    .gate_svh_ptrs_va:      resq 1                  ; u64[64]
+    .up_suh_ptrs_va:        resq 1                  ; u64[64]
+    .up_svh_ptrs_va:        resq 1                  ; u64[64]
+    .dn_suh_ptrs_va:        resq 1                  ; u64[64]
+    .dn_svh_ptrs_va:        resq 1                  ; u64[64]
+    .gate_n_va:             resq 1                  ; u32[64]
+    .up_n_va:               resq 1                  ; u32[64]
+    .dn_n_va:               resq 1                  ; u32[64]
+    .topk_ids_va:           resq 1                  ; u32[6]
+    .topk_w_va:             resq 1                  ; f32[6]
+    .uniq_ids_va:           resq 1                  ; u32[64]
+    .uniq_mask_va:          resq 1                  ; u32[64]
+    .uniq_slots_va:         resq 1                  ; u32[64]
+    .argmax_id_va:          resq 1                  ; u32[1]
+    .argmax_val_va:         resq 1                  ; f32[1]
+    .engram_raw_w_va:       resq 1                  ; u8[6144]
+    .engram_raw_s_va:       resq 1                  ; u8[192]
+
+    ; Batched prefill GPU activation scratch VAs (allocated when pf_chunk > 1)
+    .pf_x_hc_va:            resq 1                  ; f32[B, 4, 5120]
+    .pf_cpre_a_va:          resq 1                  ; f32[B, 4]
+    .pf_cpre_b_va:          resq 1                  ; f32[B, 4]
+    .pf_hc_post_va:         resq 1                  ; f32[B, 4]
+    .pf_hc_comb_va:         resq 1                  ; f32[B, 16]
+    .pf_h_norm_va:          resq 1                  ; f32[B, 5120]
+    .pf_xh_fp16_va:         resq 1                  ; fp16[8, B, 4096]
+    .pf_qr_buf_va:          resq 1                  ; f32[B, 1280]
+    .pf_q_buf_va:           resq 1                  ; f32[B, 64, 512]
+    .pf_kv_in_va:           resq 1                  ; f32[B, 512]
+    .pf_comp_kv_in_va:      resq 1                  ; f32[B, 512]
+    .pf_comp_gate_in_va:    resq 1                  ; f32[B, 512]
+    .pf_latent_out_va:      resq 1                  ; f32[B, 512]
+    .pf_idx_q_buf_va:       resq 1                  ; f32[B, 32, 128]
+    .pf_idx_k_in_va:        resq 1                  ; f32[B, 128]
+    .pf_idx_w_buf_va:       resq 1                  ; f32[B, 32]
+    .pf_attn_out_va:        resq 1                  ; f32[8, B, 4096]
+    .pf_wo_mid_va:          resq 1                  ; f32[B, 8192]
+    .pf_sublayer_out_va:    resq 1                  ; f32[B, 5120]
+    .pf_router_logits_va:   resq 1                  ; f32[B, 384]
+    .pf_moe_mid_va:         resq 1                  ; f32[B, 6, 2304]
+    .pf_dn_slot_va:         resq 1                  ; f32[B, 6, 5120]
+    .pf_shexp_gate_va:      resq 1                  ; f32[B, 2304]
+    .pf_shexp_up_va:        resq 1                  ; f32[B, 2304]
+    .pf_shexp_out_va:       resq 1                  ; f32[B, 5120]
+    .pf_engram_f32_va:      resq 1                  ; f32[B, 6144]
+    .pf_engram_kv_va:       resq 1                  ; f32[B, 25600]
+    .pf_split_buf_va:       resq 1                  ; f32[4, B, 5120]
+    .pf_topk_idx_va:        resq 1                  ; i32[B, 512]
+    .pf_cand_blocks_va:     resq 1                  ; i32[B, 2048]
+
+    ; Batched prefill coherent GTT handshake VAs
+    .pf_tok_ids_va:         resq 1                  ; u32[B]
+    .pf_topk_ids_va:        resq 1                  ; u32[B, 6]
+    .pf_topk_w_va:          resq 1                  ; f32[B, 6]
+    .pf_engram_raw_w_va:    resq 1                  ; u8[B * 6144]
+    .pf_engram_raw_s_va:    resq 1                  ; u8[B * 192]
+    .pf_gate_ptrs_va:       resq 1                  ; u64[384]
+    .pf_up_ptrs_va:         resq 1                  ; u64[384]
+    .pf_dn_ptrs_va:         resq 1                  ; u64[384]
+    .pf_gate_suh_ptrs_va:   resq 1                  ; u64[384]
+    .pf_gate_svh_ptrs_va:   resq 1                  ; u64[384]
+    .pf_up_suh_ptrs_va:     resq 1                  ; u64[384]
+    .pf_up_svh_ptrs_va:     resq 1                  ; u64[384]
+    .pf_dn_suh_ptrs_va:     resq 1                  ; u64[384]
+    .pf_dn_svh_ptrs_va:     resq 1                  ; u64[384]
+    .pf_gate_n_va:          resq 1                  ; u32[384]
+    .pf_up_n_va:            resq 1                  ; u32[384]
+    .pf_dn_n_va:            resq 1                  ; u32[384]
+    .pf_uniq_cnt_va:        resq 1                  ; u32[384]
+    .pf_uniq_off_va:        resq 1                  ; u32[384]
+    .pf_tok_list_va:        resq 1                  ; u32[B * 6]
+    .pf_slot_list_va:       resq 1                  ; u32[B * 6]
+endstruc
+
+%endif
