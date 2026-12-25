@@ -140,17 +140,23 @@ def build_records(model: str, data_start: int, tensors: dict[str, dict]) -> list
                 })
     elif model == "muse":
         for layer in range(52):
-            names = [
-                f"blk.{layer}.attn_qkv.weight",
-                f"blk.{layer}.attn_output.weight",
-                f"blk.{layer}.ffn_gate_up.weight",
-                f"blk.{layer}.ffn_down.weight",
+            # Muse GGUF stores attn_q/k/v/gate contiguously as qkvg, and ffn_gate/up as gu
+            tq = tensors[f"blk.{layer}.attn_q.weight"]
+            tk = tensors[f"blk.{layer}.attn_k.weight"]
+            tv = tensors[f"blk.{layer}.attn_v.weight"]
+            tg = tensors[f"blk.{layer}.attn_gate.weight"]
+            to = tensors[f"blk.{layer}.attn_output.weight"]
+            tfg = tensors[f"blk.{layer}.ffn_gate.weight"]
+            tfu = tensors[f"blk.{layer}.ffn_up.weight"]
+            tfd = tensors[f"blk.{layer}.ffn_down.weight"]
+            qkvg_len = tq["nbytes"] + tk["nbytes"] + tv["nbytes"] + tg["nbytes"]
+            gu_len = tfg["nbytes"] + tfu["nbytes"]
+            segs = [
+                (data_start + tq["offset"], qkvg_len),
+                (data_start + to["offset"], to["nbytes"]),
+                (data_start + tfg["offset"], gu_len),
+                (data_start + tfd["offset"], tfd["nbytes"]),
             ]
-            segs = []
-            for nm in names:
-                if nm in tensors:
-                    t = tensors[nm]
-                    segs.append((data_start + t["offset"], t["nbytes"]))
             records.append({"layer": layer, "expert": 0, "segs": segs})
     else:
         raise ValueError(f"Unknown model family: {model}")

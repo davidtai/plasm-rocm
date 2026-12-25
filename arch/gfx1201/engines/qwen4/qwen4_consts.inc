@@ -389,7 +389,8 @@ endstruc
 %define KSLOT_QSA_ATTN_KV8      0xCA000     ; 8 KiB (QSA split-K decode attention on KV8)
 %define KSLOT_QSA_ATTN_PF_KV8   0xCC000     ; 8 KiB (QSA prefill + short-decode F32 attention on KV8)
 %define KSLOT_QSA_ATTN_PF_I8_KV8 0xCE000    ; 16 KiB (QSA prefill attention direct INT8 WMMA on KV8)
-%define KSLOT_CODE_SIZE         0xD2000     ; 840 KiB code arena
+%define KSLOT_STREAM_COPY       0xD2000     ; 4 KiB (2-pool weight streaming B128 multi-job copy)
+%define KSLOT_CODE_SIZE         0xD3000     ; 844 KiB code arena
 ; DFlash2 host exchange & state BO layout (optional, allocated only when --dflash2 enabled)
 %define HOST_DF_TOPK_VAL        0x20100     ; float[15 * 16] (960 B <= 1 KiB: 0x20100..0x204FF)
 %define HOST_DF_TOPK_IDX        0x20900     ; u32[15 * 16]   (960 B <= 1 KiB: 0x20900..0x20CFF, clear of 0x20800 & 0x21000)

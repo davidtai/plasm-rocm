@@ -16,6 +16,10 @@ default rel
 
 %include "kfd_consts.inc"
 %include "qwen4_consts.inc"
+%include "ws_bridge.inc"
+%ifndef WS_UNIFIED
+%define WS_UNIFIED 0
+%endif
 %ifdef QSA_CTX
 %include "qwen4_ctx.inc"
 %endif
@@ -103,6 +107,16 @@ extern tok_encode_chat_prompt
 extern tok_encode_raw
 extern tok_print
 extern g_tok_im_end
+
+extern ws_parse_env
+extern ws_parse_arg
+extern ws_resolve_opts
+extern g_ws_opts
+extern q4_stream_prepare_decode_b1
+extern q4_stream_prepare_decode_uniq
+extern q4_stream_unpin_pending
+extern q4_stream_fini
+global g_code_vram
 
 %ifdef PF_CHUNK
 %include "prefill_qwen4.inc"
@@ -284,6 +298,7 @@ INCBIN_K bk_df_topk2,      "k_df_topk16_s2.bin"
 INCBIN_K bk_df_q8_wmma_i8, "k_df_q8_wmma_i8.bin"
 INCBIN_K bk_q4_0_wmma_b16_i8,"k_q4_0_wmma_b16_i8.bin"
 INCBIN_K bk_head_screen_2bit_i8,"k_head_screen_2bit_b8_i8.bin"
+INCBIN_K bk_stream_copy,   "k_stream_copy.bin"
 %ifdef QSA_CTX
 ; QSA long-context kernels (gfx1151 LLVM asm, arch/gfx1151/engines/qwen4ctx/build_qsa.sh)
 INCBIN_K bk_qsa_qk_rope, "k_qsa_qk_rope.bin"
@@ -1854,6 +1869,14 @@ qwen4_forward_token:
     mov [r9+0x20],rdx
     ENQ KSLOT_SWIGLU, Q4_N_FF_SHEXP, 256, 0, 0
 
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    je .b1_ws_skip
+    mov edi,r14d
+    mov rsi,r15
+    mov rdx,rbx
+    call q4_stream_prepare_decode_b1
+.b1_ws_skip:
+
     ; --- Batched 8-Expert DP4A MoE Gate/Up + Shared Expert Down (ALL 3 IN PARALLEL!) ---
     ; 1. Batched Gate experts: ACT_EXP_GATE[8, 512] = W_gate[topk] @ ACT_CUR_Q8
     ALLOC_KA r9
@@ -2031,12 +2054,16 @@ qwen4_forward_token:
 
     mov rax,[g_arena]
     mov eax,[rax+KSLOT_HOST_ARGMAX]
+    push rax
+    call q4_stream_unpin_pending
+    pop rax
     jmp .fwd_ret
 
 .skip_lm_head:
     call kfd_sync
     test rax,rax
     js .disp_err
+    call q4_stream_unpin_pending
     xor eax,eax
 
 .fwd_ret:
@@ -3326,6 +3353,14 @@ qwen4_forward_batch4:
     mov [r9+0x20],rdx
     ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 0
 
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    je .b4_ws_skip
+    mov edi,r14d
+    mov rsi,r15
+    mov rdx,rbx
+    call q4_stream_prepare_decode_uniq
+.b4_ws_skip:
+
     ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU + Shexp Down IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
@@ -3562,6 +3597,7 @@ qwen4_forward_batch4:
     call kfd_sync
     test rax,rax
     js .b4_err
+    call q4_stream_unpin_pending
 
     pop r15
     pop r14
@@ -4989,6 +5025,14 @@ qwen4_forward_cb:
     xor r9d,r9d
     call kfd_enqueue
 
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    je .cb_b4_ws_skip
+    mov edi,r14d
+    mov rsi,r15
+    mov rdx,rbx
+    call q4_stream_prepare_decode_uniq
+.cb_b4_ws_skip:
+
     ; Deduplicated Fused MoE Gate+Up+SwiGLU (B=4) + Shexp Down IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
@@ -5178,6 +5222,13 @@ qwen4_forward_cb:
     call kfd_enqueue
 
 .cb_ffn_b8_shexp_done:
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    je .cb_b8_ws_skip
+    mov edi,r14d
+    mov rsi,r15
+    mov rdx,rbx
+    call q4_stream_prepare_decode_uniq
+.cb_b8_ws_skip:
 
     ; True Single-Read MoE GU+SwiGLU + Inline Q8_1 Quant (kills 40 k_quant_q8_1 dispatches!) + Shexp Down K512 IN PARALLEL!
     ALLOC_KA r9
@@ -5546,6 +5597,7 @@ qwen4_forward_cb:
     call kfd_sync
     test rax,rax
     js .cb_sync_err
+    call q4_stream_unpin_pending
 
     pop r15
     pop r14
@@ -6895,6 +6947,7 @@ run_cb_server:
     jmp .cb_post_lp
 
 .cb_exit:
+    call q4_stream_fini
     call kfd_fini
     xor edi,edi
     mov eax,SYS_exit
@@ -7087,7 +7140,10 @@ _start:
     mov dword [g_kv8],0
     mov dword [g_tf_n],0
     mov qword [g_kld_dump_path],0
-    mov r14,rax
+    lea rdi,[g_ws_opts]
+    mov esi,WS_UNIFIED
+    call ws_parse_env
+    mov r14,[g_df_envp]
     xor r15d,r15d               ; 1 once explicit PLASM_WMMA_I8=0/1/2 is seen
 .env_i8_lp:
     mov rdi,[r14]
@@ -7202,7 +7258,23 @@ _start:
     lea rsi,[s_opt_nodf]
     call mp_str_eq
     test eax,eax
+    jnz .arg_nodf
+    lea rdi,[g_ws_opts]
+    mov rsi,r15
+    xor edx,edx
+    lea rax,[r14+1]
+    cmp rax,r13
+    jae .arg_ws_call
+    mov rdx,[rsp + 8 + rax*8]
+.arg_ws_call:
+    call ws_parse_arg
+    test eax,eax
     jz .arg_pos
+    cmp eax,2
+    jne .arg_next
+    inc r14
+    jmp .arg_next
+.arg_nodf:
     mov dword [g_df_disabled],1
     jmp .arg_next
 .arg_wmma_i8:
@@ -7275,6 +7347,8 @@ _start:
     inc r14
     jmp .arg_lp
 .args_done:
+    lea rdi,[g_ws_opts]
+    call ws_resolve_opts
     cmp byte [r12],'@'
     jne .no_file
     lea rdi,[r12+1]
@@ -7508,6 +7582,7 @@ _start:
     LOAD_K KSLOT_DF_Q8_WMMA_I8,    bk_df_q8_wmma_i8,    4096
     LOAD_K KSLOT_Q4_0_WMMA_B16_I8, bk_q4_0_wmma_b16_i8, 4096
     LOAD_K KSLOT_HEAD_SCREEN_2BIT_I8, bk_head_screen_2bit_i8, 8192
+    LOAD_K KSLOT_STREAM_COPY,      bk_stream_copy,      4096
 
 %ifdef QSA_CTX
 ; QSA blobs: each must fit its 8 KiB slot (checked at load: fatal 0xE043; KSLOT_CHECK also checks the map
@@ -8638,6 +8713,7 @@ _start:
     jmp .srv_next
 .srv_eof:
 %endif
+    call q4_stream_fini
     call kfd_fini
     xor edi,edi
     mov eax,SYS_exit

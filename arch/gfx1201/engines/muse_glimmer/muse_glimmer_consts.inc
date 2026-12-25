@@ -11,6 +11,23 @@
 %define SYS_poll            7
 %define MAP_PRIVATE         0x02
 %define POLLIN              1
+%define MG_O_DIRECT         0x4000
+
+; Dense-layer weight streaming layout (52 layers, 4 Q4_K weight matrices per layer)
+%define MG_WS_SEG0_LEN      (MG_QKVG_DIM * 26 * 144)    ; 32,587,776 B (attn_qkvg)
+%define MG_WS_SEG1_LEN      (MG_D_MODEL * 16 * 144)     ; 15,335,424 B (attn_o)
+%define MG_WS_SEG2_LEN      (MG_GU_DIM * 26 * 144)      ; 149,520,384 B (ffn_gu)
+%define MG_WS_SEG3_LEN      (MG_D_MODEL * 78 * 144)     ; 74,760,192 B (ffn_down)
+%define MG_WS_SEG0_OFF      0
+%define MG_WS_SEG1_OFF      (MG_WS_SEG0_OFF + MG_WS_SEG0_LEN)
+%define MG_WS_SEG2_OFF      (MG_WS_SEG1_OFF + MG_WS_SEG1_LEN)
+%define MG_WS_SEG3_OFF      (MG_WS_SEG2_OFF + MG_WS_SEG2_LEN)
+%define MG_WS_SLOT_BYTES    (MG_WS_SEG3_OFF + MG_WS_SEG3_LEN)
+%define MG_TOK_EMBD_BYTES   (MG_VOCAB * 26 * 144)
+%define MG_OUTPUT_W_BYTES   (MG_VOCAB * 26 * 144)
+%define MG_NORM_D_BYTES     (MG_D_MODEL * 4)
+%define MG_NORM_HD_BYTES    (MG_HEAD_DIM * 4)
+%define MG_RES_BYTES        (MG_TOK_EMBD_BYTES + MG_OUTPUT_W_BYTES + MG_NORM_D_BYTES + MG_N_LAYER * (4 * MG_NORM_D_BYTES + 2 * MG_NORM_HD_BYTES))
 
 ; GGML quant types used by Muse Glimmer 1.5
 %define GGML_TYPE_F32       0

@@ -109,6 +109,15 @@ for nk in k_df_q8_wmma_i8 k_q4_0_wmma_b16_i8 k_head_screen_2bit_b8_i8; do
     python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$NATIVE_I8_DIR/$nk.o" "$nk" "$NATIVE_I8_DIR/$nk.bin"
   fi
 done
+if [ "$PLACEHOLDER" != 1 ]; then
+  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -mattr=+wavefrontsize32 -filetype=obj \
+    "$PORT/arch/gfx1151/engines/qwen4/k_stream_copy.s" -o "$NATIVE_I8_DIR/k_stream_copy.o"
+  "$LLVM/llvm-objdump" -d --mcpu=gfx1151 "$NATIVE_I8_DIR/k_stream_copy.o" > "$NATIVE_I8_DIR/k_stream_copy.dis"
+  if grep -qiE 'invalid|<unknown>' "$NATIVE_I8_DIR/k_stream_copy.dis"; then echo "BAD DECODE in k_stream_copy" >&2; exit 1; fi
+  python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$NATIVE_I8_DIR/k_stream_copy.o" "k_stream_copy" "build/k_stream_copy.bin"
+else
+  head -c 512 /dev/zero > "build/k_stream_copy.bin"
+fi
 for k in $KERNELS $QSA_KERNELS $LMH_KERNELS; do
   src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; k_lmh_*) src="$KBIN_LMH/$k.bin" ;; k_df_q8_wmma_i8|k_q4_0_wmma_b16_i8|k_head_screen_2bit_b8_i8) src="$NATIVE_I8_DIR/$k.bin" ;; esac
   case " $GEMV_KERNELS " in *" $k "*) src="$KBIN_GEMV/$k.bin" ;; esac   # main.asm's KSLOT_CHECK checks it fits
@@ -159,7 +168,7 @@ if [ "$PF" = 1 ]; then
     cp "$PF_GEMM_KBIN/pf_gemm_moe_combine.bin" build/
   fi
 fi
-W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DQSA_CTX -DKFD_START_RC -DPLE_RESIDENT -DPLE_B4 -DHC_UP_MIX -DQ4_MAX_SEQ=$MAX_SEQ"
+W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DQSA_CTX -DKFD_START_RC -DPLE_RESIDENT -DPLE_B4 -DHC_UP_MIX -DWS_UNIFIED=1 -DQ4_MAX_SEQ=$MAX_SEQ -I$PORT/serving"
 [ "${QSA_KV_F16:-0}" = 1 ] && W="$W -DQSA_KV_F16"
 [ "$DEC" = 1 ] && W="$W -DGFX1151_DEC"
 [ "$LMH" = 1 ] && W="$W -DLMH_SCREEN"
@@ -177,6 +186,10 @@ fi
 RDEFS=()
 [ "$KPROF" = 1 ] && RDEFS+=(-DKFD_KPROF)
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs "${RDEFS[@]}" -I.. -f elf64 ../kfd.asm -o build/kfd.o
+"$NASM" -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I"$PORT/serving" -I.. -f elf64 "$PORT/serving/weight_stream.asm" -o build/weight_stream.o
+"$NASM" -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I"$PORT/serving" -I.. -f elf64 "$PORT/serving/ws_kfd_copy.asm" -o build/ws_kfd_copy.o
+"$NASM" -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I"$PORT/serving" -I.. -f elf64 "$PORT/serving/ws_bridge.asm" -o build/ws_bridge.o
+"$NASM" $W -I.. -I. -f elf64 stream_qwen4.asm -o build/stream_qwen4.o
 "$NASM" $W -I.. -I. -f elf64 gguf_qwen4.asm -o build/gguf_qwen4.o
 DEFS=()
 [ "$PRINT_IDS" = 1 ] && DEFS+=(-DPRINT_IDS)
@@ -205,7 +218,7 @@ fi
 OUT_BIN="build/qwen4_kfd"
 [ "$SERVE_CB" = 1 ] && OUT_BIN="build/qwen4_kfd_cb"
 "$NASM" $W -DMTP_K=$MTP_K "${DEFS[@]}" "${SDEFS[@]}" "${PDEFS[@]}" -I.. -I. -f elf64 main.asm -o build/main.o
-ld -static -nostdlib -z noexecstack -o "$OUT_BIN" build/main.o build/gguf_qwen4.o build/tokenizer_qwen4.o build/kfd.o "${PF_OBJ[@]}"
+ld -static -nostdlib -z noexecstack -o "$OUT_BIN" build/main.o build/gguf_qwen4.o build/tokenizer_qwen4.o build/kfd.o build/weight_stream.o build/ws_kfd_copy.o build/ws_bridge.o build/stream_qwen4.o "${PF_OBJ[@]}"
 # Plasm's own unit test (test_unit.asm + verify_unit.py oracle)
 "$NASM" $W -I.. -I. -f elf64 test_unit.asm -o build/test_unit.o
 ld -static -nostdlib -z noexecstack -o build/test_unit build/test_unit.o build/kfd.o

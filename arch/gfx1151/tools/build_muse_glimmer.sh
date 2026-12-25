@@ -43,15 +43,17 @@ done
 W_CB=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DGFX1151 "-DMG_MAX_SEQ=$MAX_SEQ" "-DMG_MAX_SLOTS=$MAX_SLOTS" "-DDF_B=$DF_B")
 W_CLI=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DGFX1151 "-DMG_MAX_SEQ=$MAX_SEQ" -DMG_MAX_SLOTS=1 "-DDF_B=$DF_B")
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
-"$NASM" "${W_CB[@]}" -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse.o
-"$NASM" "${W_CLI[@]}" -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse_cli.o
+"$NASM" -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I"$PORT/serving" -f elf64 "$PORT/serving/weight_stream.asm" -o build/weight_stream.o
+"$NASM" -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I"$PORT/serving" -f elf64 "$PORT/serving/ws_bridge.asm" -o build/ws_bridge.o
+"$NASM" "${W_CB[@]}" -I.. -I"$PORT/serving" -I. -f elf64 gguf_muse.asm -o build/gguf_muse.o
+"$NASM" "${W_CLI[@]}" -I.. -I"$PORT/serving" -I. -f elf64 gguf_muse.asm -o build/gguf_muse_cli.o
 "$NASM" "${W_CB[@]}" -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2.o
 "$NASM" "${W_CLI[@]}" -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2_cli.o
-"$NASM" "${W_CLI[@]}" -I.. -I. -f elf64 main.asm -o build/main.o
-"$NASM" "${W_CB[@]}" -DSERVE_CB -I.. -I. -f elf64 main.asm -o build/main_cb.o
+"$NASM" "${W_CLI[@]}" -I.. -I"$PORT/serving" -I. -f elf64 main.asm -o build/main.o
+"$NASM" "${W_CB[@]}" -DSERVE_CB -I.. -I"$PORT/serving" -I. -f elf64 main.asm -o build/main_cb.o
 
-ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd build/main.o build/gguf_muse_cli.o build/gguf_dflash2_cli.o build/kfd.o
-ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd_cb build/main_cb.o build/gguf_muse.o build/gguf_dflash2.o build/kfd.o
+ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd build/main.o build/gguf_muse_cli.o build/gguf_dflash2_cli.o build/kfd.o build/weight_stream.o build/ws_bridge.o
+ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd_cb build/main_cb.o build/gguf_muse.o build/gguf_dflash2.o build/kfd.o build/weight_stream.o build/ws_bridge.o
 
 for bin in build/muse_glimmer_kfd build/muse_glimmer_kfd_cb; do
   if readelf -lW "$bin" | grep -q INTERP; then echo "$bin not static" >&2; exit 1; fi

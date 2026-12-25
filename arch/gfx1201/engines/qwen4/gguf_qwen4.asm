@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT (see LICENSE)
+
 ; ============================================================================
 ; arch/gfx1201/engines/qwen4/gguf_qwen4.asm - Multi-Shard GGUF v3 Loader + Engram
 ;
@@ -15,6 +18,7 @@ default rel
 
 %include "kfd_consts.inc"
 %include "qwen4_consts.inc"
+%include "ws_bridge.inc"
 %ifdef QSA_CTX
 %include "qwen4_ctx.inc"
 %endif
@@ -22,6 +26,9 @@ default rel
 extern kfd_alloc
 extern kfd_print_str
 extern kfd_print_hex64
+extern ws_alloc_contig
+extern g_ws_opts
+extern q4_stream_setup
 
 %define MAX_TENSORS     1024
 %define MAX_META        128
@@ -107,6 +114,7 @@ s_idx_kn:       db '.indexer.k_norm.weight',0
 %endif
 
 m_uploading:    db 'QWEN4-KFD: uploading 21.7 GiB weights to Navi 48 VRAM...',10,0
+m_uploading_ws: db 'QWEN4-KFD: uploading compact trunk weights to VRAM (routed experts streamed)...',10,0
 m_uploaded:     db 'QWEN4-KFD: VRAM upload complete! Shard 2 Engram (11.5 GiB) mmap-ed in host RAM.',10,0
 %ifdef PLE_RESIDENT
 m_tok_notlast:  db 'QWEN4-KFD WARNING: PLE_RESIDENT: token_embd.weight is not the last tensor of shard 1; not copied (pre-faulted, not pinned)',10,0
@@ -176,8 +184,12 @@ g_mtp_hc_up:        resq 1
 s1_base:            resq 1
 s1_end:             resq 1
 s1_data:            resq 1
+s1_path_saved:      resq 1
 s2_base:            resq 1
 s2_size:            resq 1
+ws_layer_g_offs:    resq Q4_N_LAYER
+ws_layer_u_offs:    resq Q4_N_LAYER
+ws_layer_d_offs:    resq Q4_N_LAYER
 
 tensor_count:       resq 1
 meta_count:         resq 1
@@ -557,6 +569,10 @@ calc_row_bytes:
     je .f16
     cmp eax,GGML_TYPE_BF16
     je .f16
+    cmp eax,2                   ; GGML_TYPE_Q4_0
+    je .q4_0
+    cmp eax,GGML_TYPE_IQ4_NL
+    je .q4_0
     cmp eax,GGML_TYPE_Q8_0
     je .q8
     cmp eax,GGML_TYPE_Q4_K
@@ -576,6 +592,11 @@ calc_row_bytes:
 .f16:
     mov eax,ecx
     shl rax,1
+    ret
+.q4_0:
+    mov eax,ecx
+    shr eax,5
+    imul rax,rax,18
     ret
 .q8:
     mov eax,ecx
@@ -603,6 +624,113 @@ calc_row_bytes:
     imul rax,rax,136
     ret
 
+; Internal: gg_bytes_match_cstr(rdi = bytes, rsi = len, rdx = cstr) -> eax (1 eq, 0 ne)
+gg_bytes_match_cstr:
+    xor ecx,ecx
+.lp:
+    cmp rcx,rsi
+    je .end
+    mov al,[rdx+rcx]
+    test al,al
+    jz .ne
+    cmp al,[rdi+rcx]
+    jne .ne
+    inc rcx
+    jmp .lp
+.end:
+    cmp byte [rdx+rcx],0
+    jne .ne
+    mov eax,1
+    ret
+.ne:
+    xor eax,eax
+    ret
+
+; Internal: gg_is_streamed_tensor(rdi = GGTensor *) -> eax (1 skip trunk, 0 keep in trunk)
+; Skips token_embd.weight and blk.<0..39>.ffn_{gate,up,down}_exps.weight.
+gg_is_streamed_tensor:
+    push rbx
+    push r12
+    mov rbx,[rdi+GGTensor.name]     ; gg_str {u64 len, bytes}
+    lea rdi,[t_tok_embd]
+    mov rsi,rbx
+    call gg_equal
+    je .skip
+
+    mov r12,[rbx]                   ; total len
+    lea r8,[rbx+8]                  ; bytes
+    cmp r12,6
+    jb .keep
+    cmp dword [r8],'blk.'
+    jne .keep
+
+    ; Parse layer number (1 or 2 ASCII digits followed by '.')
+    movzx eax,byte [r8+4]
+    sub eax,'0'
+    cmp eax,9
+    ja .keep
+    mov ecx,5
+    cmp r12,rcx
+    jbe .keep
+    movzx edx,byte [r8+5]
+    cmp dl,'.'
+    je .have_num
+    sub edx,'0'
+    cmp edx,9
+    ja .keep
+    imul eax,eax,10
+    add eax,edx
+    mov ecx,6
+    cmp r12,rcx
+    jbe .keep
+    cmp byte [r8+6],'.'
+    jne .keep
+.have_num:
+    cmp eax,Q4_N_LAYER              ; layers 0..39 streamed; blk.40 stays in trunk
+    jae .keep
+    lea rbx,[r8+rcx]                ; suffix starting at '.'
+    sub r12,rcx                     ; suffix len
+
+    mov rdi,rbx
+    mov rsi,r12
+    lea rdx,[s_ffn_gexp]
+    call gg_bytes_match_cstr
+    test eax,eax
+    jnz .skip
+    mov rdi,rbx
+    mov rsi,r12
+    lea rdx,[s_ffn_uexp]
+    call gg_bytes_match_cstr
+    test eax,eax
+    jnz .skip
+    mov rdi,rbx
+    mov rsi,r12
+    lea rdx,[s_ffn_dexp]
+    call gg_bytes_match_cstr
+    test eax,eax
+    jnz .skip
+.keep:
+    xor eax,eax
+    pop r12
+    pop rbx
+    ret
+.skip:
+    mov eax,1
+    pop r12
+    pop rbx
+    ret
+
+; Internal: gg_tensor_va(rax = GGTensor *) -> rdx = GPU VA (linear or compact trunk)
+gg_tensor_va:
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    jne .ws
+    mov rdx,[rax+GGTensor.offset]
+    add rdx,[g_vram_weights]
+    ret
+.ws:
+    mov rdx,[rax+GGTensor.bytes]
+    ret
+
 ; ============================================================================
 ; qwen4_load_models(rdi = shard1_path, rsi = shard2_path) -> rax = 0
 ; ============================================================================
@@ -613,6 +741,7 @@ qwen4_load_models:
     push r14
     push r15
     mov r12,rdi                 ; shard1_path
+    mov [s1_path_saved],rdi
     mov r13,rsi                 ; shard2_path
 
     ; 1. mmap Shard 1
@@ -746,6 +875,9 @@ qwen4_load_models:
     add rdx,rbx
     mov [g_tok_embd_host],rdx
 
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    jne .ws_trunk_upload
+
     ; Allocate contiguous KFD_ALLOC_VRAM_PUBLIC chunks covering rbx bytes
     ; (1 GiB chunks plus an exact 64 KiB-aligned final chunk to avoid ~304 MiB tail waste)
     lea rdi,[m_uploading]
@@ -785,6 +917,84 @@ qwen4_load_models:
     mov rcx,r14
     shr rcx,3
     rep movsq
+    jmp .s1_uploaded
+
+.ws_trunk_upload:
+    ; Streaming mode: upload trunk tensors into a compact VRAM arena (skipping blk.0..39 routed experts)
+    lea rdi,[m_uploading_ws]
+    call kfd_print_str
+
+    xor r14d,r14d               ; compact trunk byte cursor
+    mov r15,[tensor_count]
+    lea rbx,[tensors]
+.ws_sz_lp:
+    test r15,r15
+    jz .ws_sz_done
+    mov rdi,rbx
+    call gg_is_streamed_tensor
+    test eax,eax
+    jnz .ws_sz_skip
+    mov [rbx+GGTensor.bytes],r14
+    mov eax,[rbx+GGTensor.type]
+    mov ecx,[rbx+GGTensor.k]
+    call calc_row_bytes
+    mov ecx,[rbx+GGTensor.n]
+    imul rax,rcx
+    mov ecx,[rbx+GGTensor.experts]
+    imul rax,rcx
+    add r14,rax
+    add r14,63
+    and r14,-64
+    jmp .ws_sz_next
+.ws_sz_skip:
+    mov qword [rbx+GGTensor.bytes],-1
+.ws_sz_next:
+    add rbx,GGTensor_size
+    dec r15
+    jmp .ws_sz_lp
+
+.ws_sz_done:
+    mov rdi,r14
+    mov esi,KFD_ALLOC_VRAM_PUBLIC
+    call ws_alloc_contig
+    test rax,rax
+    jz .bad_vram
+    mov [g_vram_weights],rax
+    mov r14,rax                 ; compact trunk base VA
+
+    ; Copy each kept trunk tensor from s1_data into compact VRAM and record final VA in GGTensor.bytes
+    mov r15,[tensor_count]
+    lea rbx,[tensors]
+.ws_cp_lp:
+    test r15,r15
+    jz .s1_uploaded
+    mov rdx,[rbx+GGTensor.bytes]
+    cmp rdx,-1
+    je .ws_cp_next
+    add rdx,r14                 ; final GPU VA
+    mov [rbx+GGTensor.bytes],rdx
+    mov eax,[rbx+GGTensor.type]
+    mov ecx,[rbx+GGTensor.k]
+    call calc_row_bytes
+    mov ecx,[rbx+GGTensor.n]
+    imul rax,rcx
+    mov ecx,[rbx+GGTensor.experts]
+    imul rax,rcx                ; byte count
+    mov rdi,[rbx+GGTensor.bytes]
+    mov rsi,[rbx+GGTensor.offset]
+    add rsi,[s1_data]
+    mov rcx,rax
+    shr rcx,3
+    rep movsq
+    mov rcx,rax
+    and ecx,7
+    rep movsb
+.ws_cp_next:
+    add rbx,GGTensor_size
+    dec r15
+    jmp .ws_cp_lp
+
+.s1_uploaded:
 
     ; 3. mmap Shard 2 (per_layer_token_embd.weight at data_start=0xc0)
     mov rdi,r13
@@ -869,9 +1079,8 @@ qwen4_load_models:
 %macro RESOLVE_GLOBAL 2
     lea rdi,[%1]
     call gg_find_tensor_req
-    mov rax,[rax+GGTensor.offset]
-    add rax,r12
-    mov [%2],rax
+    call gg_tensor_va
+    mov [%2],rdx
 %endmacro
 
     RESOLVE_GLOBAL t_output,      g_output_w
@@ -903,8 +1112,7 @@ qwen4_load_models:
     lea rsi,[%1]
     call build_blk_name
     call gg_find_tensor_req
-    mov rdx,[rax+GGTensor.offset]
-    add rdx,r12
+    call gg_tensor_va
     mov [rbx+%2],rdx
 %endmacro
 
@@ -963,8 +1171,13 @@ qwen4_load_models:
     lea rsi,[s_ffn_gexp]
     call build_blk_name
     call gg_find_tensor_req
+    cmp r13d,Q4_N_LAYER
+    jae .gexp_no_rec
     mov rdx,[rax+GGTensor.offset]
-    add rdx,r12
+    lea r8,[ws_layer_g_offs]
+    mov [r8+r13*8],rdx
+.gexp_no_rec:
+    call gg_tensor_va
     mov [rbx+Q4Layer.ffn_gate_exps],rdx
     mov ecx,[rax+GGTensor.k]
     mov edx,[rax+GGTensor.n]
@@ -980,8 +1193,13 @@ qwen4_load_models:
     lea rsi,[s_ffn_uexp]
     call build_blk_name
     call gg_find_tensor_req
+    cmp r13d,Q4_N_LAYER
+    jae .uexp_no_rec
     mov rdx,[rax+GGTensor.offset]
-    add rdx,r12
+    lea r8,[ws_layer_u_offs]
+    mov [r8+r13*8],rdx
+.uexp_no_rec:
+    call gg_tensor_va
     mov [rbx+Q4Layer.ffn_up_exps],rdx
     mov ecx,[rax+GGTensor.k]
     mov edx,[rax+GGTensor.n]
@@ -997,8 +1215,13 @@ qwen4_load_models:
     lea rsi,[s_ffn_dexp]
     call build_blk_name
     call gg_find_tensor_req
+    cmp r13d,Q4_N_LAYER
+    jae .dexp_no_rec
     mov rdx,[rax+GGTensor.offset]
-    add rdx,r12
+    lea r8,[ws_layer_d_offs]
+    mov [r8+r13*8],rdx
+.dexp_no_rec:
+    call gg_tensor_va
     mov [rbx+Q4Layer.ffn_down_exps],rdx
     mov ecx,[rax+GGTensor.k]
     mov edx,[rax+GGTensor.n]
@@ -1023,11 +1246,23 @@ qwen4_load_models:
     xor r13d,r13d               ; il = 0..39
     lea rbx,[g_layers]
 .rp_lp:
-%macro REPACK_FIELD 2           ; Q4Layer.field, n_blocks
+%macro REPACK_FIELD 3           ; Q4Layer.field, n_blocks, suffix_cstr
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    jne %%ws_src
     mov rdi,[rbx+%1]            ; dst VA inside [g_vram_weights] (in-place)
     mov rsi,rdi
     sub rsi,[g_vram_weights]
     add rsi,[s1_data]           ; src Q8_0 in host mmap
+    jmp %%do_rp
+%%ws_src:
+    mov edi,r13d
+    lea rsi,[%3]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov rsi,[rax+GGTensor.offset]
+    add rsi,[s1_data]
+    mov rdi,[rbx+%1]
+%%do_rp:
     mov rcx,(%2)
     call repack_q8_to_q4
 %endmacro
@@ -1036,21 +1271,21 @@ qwen4_load_models:
     jne .rp_full
 
     ; GDN layer: attn_q (12288x2048), attn_out (2048x4096)
-    REPACK_FIELD Q4Layer.attn_q,   (12288 * 64)
-    REPACK_FIELD Q4Layer.attn_out, (2048 * 128)
+    REPACK_FIELD Q4Layer.attn_q,   (12288 * 64), s_qkv_gate
+    REPACK_FIELD Q4Layer.attn_out, (2048 * 128), s_ssm_out
     jmp .rp_shexp
 
 .rp_full:
     ; Full Attn layer: attn_q (8192x2048), attn_k (512x2048), attn_v (512x2048), attn_out (2048x4096)
-    REPACK_FIELD Q4Layer.attn_q,   (8192 * 64)
-    REPACK_FIELD Q4Layer.attn_k,   (512 * 64)
-    REPACK_FIELD Q4Layer.attn_v,   (512 * 64)
-    REPACK_FIELD Q4Layer.attn_out, (2048 * 128)
+    REPACK_FIELD Q4Layer.attn_q,   (8192 * 64), s_attn_q
+    REPACK_FIELD Q4Layer.attn_k,   (512 * 64),  s_attn_k
+    REPACK_FIELD Q4Layer.attn_v,   (512 * 64),  s_attn_v
+    REPACK_FIELD Q4Layer.attn_out, (2048 * 128), s_attn_o
 
 .rp_shexp:
-    REPACK_FIELD Q4Layer.ffn_gate_shexp, (512 * 64)
-    REPACK_FIELD Q4Layer.ffn_up_shexp,   (512 * 64)
-    REPACK_FIELD Q4Layer.ffn_down_shexp, (2048 * 16)
+    REPACK_FIELD Q4Layer.ffn_gate_shexp, (512 * 64), s_ffn_shg
+    REPACK_FIELD Q4Layer.ffn_up_shexp,   (512 * 64), s_ffn_shu
+    REPACK_FIELD Q4Layer.ffn_down_shexp, (2048 * 16), s_ffn_shd
 
     add rbx,Q4Layer_size
     inc r13d
@@ -1059,10 +1294,20 @@ qwen4_load_models:
 
     ; Repack full 248K output.weight -> Q4_0 in-place inside [g_vram_weights], and alias the
     ; 64K draft head g_draft_output_q4 to its first 65,536 rows (identical bytes, saves 72 MiB!)
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    jne .rp_out_ws
     mov rdi,[g_output_w]
     mov rsi,rdi
     sub rsi,[g_vram_weights]
     add rsi,[s1_data]
+    jmp .rp_out_go
+.rp_out_ws:
+    lea rdi,[t_output]
+    call gg_find_tensor_req
+    mov rsi,[rax+GGTensor.offset]
+    add rsi,[s1_data]
+    mov rdi,[g_output_w]
+.rp_out_go:
     mov rcx,(Q4_N_VOCAB * 64)
     call repack_q8_to_q4
     mov rax,[g_output_w]
@@ -1087,10 +1332,22 @@ qwen4_load_models:
     xor r13d,r13d               ; il = 0..40
     lea rbx,[g_layers]
 .rtr_lp:
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    jne .rtr_ws_src
     mov rdi,[rbx+Q4Layer.ffn_gate_inp]  ; dst VA inside [g_vram_weights] (in-place)
     mov rsi,rdi
     sub rsi,[g_vram_weights]
     add rsi,[s1_data]                   ; src F32 in host RAM!
+    jmp .rtr_go
+.rtr_ws_src:
+    mov edi,r13d
+    lea rsi,[s_ffn_ginp]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov rsi,[rax+GGTensor.offset]
+    add rsi,[s1_data]
+    mov rdi,[rbx+Q4Layer.ffn_gate_inp]
+.rtr_go:
     mov ecx,(256 * 2048)
 .rtr_cvt:
     mov eax,[rsi]
@@ -1136,6 +1393,17 @@ qwen4_load_models:
     jb .idx_lp
 %endif
 
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    je .load_done
+    mov rdi,[s1_path_saved]
+    mov rsi,[s1_base]
+    mov rdx,[s1_data]
+    lea rcx,[ws_layer_g_offs]
+    lea r8,[ws_layer_u_offs]
+    lea r9,[ws_layer_d_offs]
+    call q4_stream_setup
+
+.load_done:
     xor eax,eax
     pop r15
     pop r14

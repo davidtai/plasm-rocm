@@ -58,12 +58,16 @@ default rel
 %endif
 %endif
 
+%include "ws_bridge.inc"
 extern kfd_alloc
 extern kfd_enqueue
 extern kfd_kick
 extern kfd_sync
 extern kfd_print_str
 extern kfd_print_hex64
+extern g_ws_opts
+extern q4_stream_prepare_prefill_layer
+extern q4_stream_unpin_pending
 extern qwen4_embed_token
 extern qwen4_ple_lookup
 extern g_layers
@@ -1651,6 +1655,7 @@ qwen4_prefill_chunk:
     call pf_lm_tail
 .sync:
     call pf_sync
+    call q4_stream_unpin_pending
     xor r15d,r15d
     cmp dword [pf_final],0
     je .no_argmax
@@ -1925,6 +1930,13 @@ pf_ffn_block:
     GRID_ROWS Q4_N_FF_SHEXP
     ENQM KSLOT_SWIGLU, 256, 0, 0
     ; routed experts (seam)
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    je .ws_fb_skip
+    call pf_sync
+    mov edi,r14d
+    mov rsi,r15
+    call q4_stream_prepare_prefill_layer
+.ws_fb_skip:
     mov ecx,r12d
     call pf_moe_experts
     DENSE PFA_SHEXP_OUT, [r15+Q4Layer.ffn_down_shexp], PFA_SHEXP_G_Q8, Q4_N_EMBD, Q4_N_FF_SHEXP, PFS_SHEXP_OUT, PFS_SHEXP_G_Q8, PF_WT_Q4_0, 1
@@ -1976,6 +1988,13 @@ pf_ffn_block:
     mov [r9+PGF(MOE_GROUP,TOK_SLOT)],rdx
     mov edx,(PGGRID(MOE_GROUP) * PGF(MOE_GROUP,BLOCK))
     ENQP PFK_G_MOE_GROUP, PGF(MOE_GROUP,BLOCK), 0, 1
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    je .ws_pg_skip
+    call pf_sync
+    mov edi,r14d
+    mov rsi,r15
+    call q4_stream_prepare_prefill_layer
+.ws_pg_skip:
     ; routed experts gate/up + SwiGLU -> H (Q8_1 per slot)
     mov eax,[r15+Q4Layer.t_gate_exps]
     cmp eax,[r15+Q4Layer.t_up_exps]

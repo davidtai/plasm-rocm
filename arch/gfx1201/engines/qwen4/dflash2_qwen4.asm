@@ -2337,6 +2337,13 @@ qwen4_verify_b8:
     call kfd_enqueue
 
 .df_ffn_b8_shexp_done:
+    cmp dword [g_ws_opts+WsCliOpts.mode],0
+    je .df_ws_skip_stage
+    mov edi,r14d
+    mov rsi,r15
+    mov rdx,rbx
+    call q4_stream_prepare_decode_uniq
+.df_ws_skip_stage:
 
     ; Single-read B=8 MoE Gate+Up+SwiGLU + Inline Q8_1 Quant (kills 40 k_quant_q8_1 dispatches!) + Shexp Down in parallel!
     ALLOC_KA r9
@@ -2531,6 +2538,7 @@ qwen4_verify_b8:
     call kfd_sync
     test rax,rax
     js .b8_err
+    call q4_stream_unpin_pending
 
     pop r15
     pop r14

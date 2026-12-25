@@ -23,6 +23,7 @@ default rel
 
 %include "kfd_consts.inc"
 %include "muse_glimmer_consts.inc"
+%include "ws_bridge.inc"
 
 %define MG_MAX_TOTAL    (MG_MAX_SEQ - DF_MAX_B)
 
@@ -66,7 +67,8 @@ default rel
 %define KSLOT_GQA_SPLITKV_S1_I8_KV8 0x90000
 %define KSLOT_GQA_DEC_S1_KV8      0x94000
 %define KSLOT_GQA_DEC_S1_I8_KV8   0x98000
-%define KSLOT_CODE_SIZE           0x9C000       ; 624 KiB (39 slots x 16 KiB)
+%define KSLOT_STREAM_COPY         0x9C000
+%define KSLOT_CODE_SIZE           0xA0000       ; 640 KiB (40 slots x 16 KiB)
 ; -DGFX1151 (arch/gfx1151/tools/build_muse_glimmer.sh): gfx1151 has no k_q4k_wmma_sk,
 ; k_gqa_dec_sk_s1/_s2, k_gather_rows or k_row_nll (their slots stay empty). It keeps the forward
 ; of its own kernels: b16 GEMM + k_swiglu_q8 up to MG_MAX_B rows and pf above, k_gqa_gate_q8
@@ -145,6 +147,19 @@ extern g_df_fc
 extern g_df_enc_norm
 extern g_df_out_norm
 extern g_df_sel_hidden
+
+extern ws_parse_env
+extern ws_parse_arg
+extern ws_resolve_opts
+extern ws_print_banner
+extern ws_print_stats
+extern ws_destroy
+extern ws_prefetch_batch
+extern ws_wait_batch
+extern ws_unpin_batch
+%ifndef GFX1151
+extern ws_kfd_copy_fini
+%endif
 
 section .rodata
 rel_gguf:       db 'muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',0
@@ -248,6 +263,7 @@ INCBIN_K bk_gqa_dec_s1_i8_kv8, "build/k_gqa_dec_sk_s1_i8_kv8.bin"
 INCBIN_K bk_gqa_dec_s2,       "build/k_gqa_dec_sk_s2.bin"
 INCBIN_K bk_gather_rows,      "build/k_gather_rows.bin"
 INCBIN_K bk_row_nll,          "build/k_row_nll.bin"
+INCBIN_K bk_stream_copy,      "build/k_stream_copy.bin"
 %endif
 
 align 8
@@ -301,6 +317,22 @@ global g_wmma_i8
 global g_kv8
 g_wmma_i8:      resd 1          ; 1 if --wmma-i8 or PLASM_WMMA_I8=1
 g_kv8:          resd 1          ; 1 if --kv8 or PLASM_KV8=1 (orthogonal 8.5-bit KV cache)
+global g_ws_opts
+global g_ws
+global g_ws_copy
+global g_ws_copy_active
+global g_ws_ssd_fd
+global g_ws_copy_desc_va
+alignb 16
+g_ws_opts:      resb WsCliOpts_size
+g_ws:           resb WsEngine_size
+g_ws_copy:      resb 128
+g_ws_copy_active: resd 1
+g_ws_ssd_fd:    resd 1
+g_ws_copy_desc_va: resq 1
+ws_rec_tmp:     resd 1
+alignb 8
+ws_va_tmp:      resq 1
 df_inp_ids:     resd DF_BLOCK_SIZE
 df_draft_ids:   resd DF_N_DRAFT
 df_tot_acc:     resq 1
@@ -824,6 +856,17 @@ muse_forward_cb:
     add rax,ARENA_KA_BASE
     mov [g_ka_ptr],rax
 
+    cmp dword [g_ws_opts + WsCliOpts.mode],0
+    je .ws_pre0_skip
+    xor edi,edi
+    call muse_ws_prefetch_layer
+    xor edi,edi
+    lea rsi,[g_layers]
+    call muse_ws_wait_and_patch
+    mov edi,1
+    call muse_ws_prefetch_layer
+.ws_pre0_skip:
+
     ; 1. GPU Q4_K embed + weightless RMSNorm (eps=1e-5) -> ACT_X
     mov rdi,[g_arena]
     add rdi,ARENA_TOK_IDS
@@ -866,6 +909,19 @@ muse_forward_cb:
 .layer_lp:
     cmp ebx,MG_N_LAYER
     jae .layers_done
+
+    cmp dword [g_ws_opts + WsCliOpts.mode],0
+    je .ws_top_skip
+    test ebx,ebx
+    jz .ws_top_skip
+    mov edi,ebx
+    mov rsi,rbp
+    call muse_ws_wait_and_patch
+    lea edi,[ebx + 1]
+    cmp edi,MG_N_LAYER
+    jae .ws_top_skip
+    call muse_ws_prefetch_layer
+.ws_top_skip:
 
     ; 3a. Q+K+V+Gate (8704 x 6656)
     lea rdi,[r15 + ACT_QKVG]
@@ -1256,6 +1312,16 @@ muse_forward_cb:
     mov eax,r12d
     shl eax,8
     ENQ_REG KSLOT_POSTNORM_RES, eax, 256, 32, 1
+
+    cmp dword [g_ws_opts + WsCliOpts.mode],0
+    je .ws_bot_skip
+    call kfd_kick
+    call kfd_sync
+    test rax,rax
+    js fatal_sync
+    mov edi,ebx
+    call muse_ws_unpin_layer
+.ws_bot_skip:
 
     add rbp,MGLayer_size
     inc ebx
@@ -1659,6 +1725,79 @@ muse_forward_cb:
 fatal_sync:
     mov rdi,0xE001
     jmp fail_exit
+
+muse_ws_prefetch_layer:
+    mov [ws_rec_tmp],edi
+    lea rdi,[g_ws]
+    lea rsi,[ws_rec_tmp]
+    mov edx,1
+    mov ecx,WS_FLAG_FORCE_VRAM
+    call ws_prefetch_batch
+    test eax,eax
+    js .pf_err
+    ret
+.pf_err:
+    mov rdi,0xE020
+    jmp fail_exit
+
+muse_ws_wait_and_patch:
+    push rbx
+    mov rbx,rsi
+    mov [ws_rec_tmp],edi
+    lea rdi,[g_ws]
+    lea rsi,[ws_rec_tmp]
+    mov edx,1
+    mov ecx,WS_FLAG_FORCE_VRAM
+    lea r8,[ws_va_tmp]
+    call ws_wait_batch
+    test eax,eax
+    js .wt_err
+    mov rax,[ws_va_tmp]
+    lea rcx,[rax + MG_WS_SEG0_OFF]
+    mov [rbx + MGLayer.attn_qkvg],rcx
+    lea rcx,[rax + MG_WS_SEG1_OFF]
+    mov [rbx + MGLayer.attn_o],rcx
+    lea rcx,[rax + MG_WS_SEG2_OFF]
+    mov [rbx + MGLayer.ffn_gu],rcx
+    lea rcx,[rax + MG_WS_SEG3_OFF]
+    mov [rbx + MGLayer.ffn_down],rcx
+    pop rbx
+    ret
+.wt_err:
+    mov rdi,0xE021
+    jmp fail_exit
+
+muse_ws_unpin_layer:
+    mov [ws_rec_tmp],edi
+    lea rdi,[g_ws]
+    lea rsi,[ws_rec_tmp]
+    mov edx,1
+    call ws_unpin_batch
+    ret
+
+muse_ws_shutdown:
+    cmp dword [g_ws_opts + WsCliOpts.mode],0
+    je .sd_ret
+    lea rdi,[g_ws]
+    call ws_print_stats
+%ifndef GFX1151
+    cmp dword [g_ws_copy_active],0
+    je .sd_nocopy
+    lea rdi,[g_ws_copy]
+    call ws_kfd_copy_fini
+    mov dword [g_ws_copy_active],0
+.sd_nocopy:
+%endif
+    lea rdi,[g_ws]
+    call ws_destroy
+    mov edi,[g_ws_ssd_fd]
+    test edi,edi
+    js .sd_ret
+    mov eax,SYS_close
+    syscall
+    mov dword [g_ws_ssd_fd],-1
+.sd_ret:
+    ret
 
 ; ============================================================================
 ; DFlash-2 GPU Driver:
@@ -3391,6 +3530,7 @@ run_cb_server:
     jmp .commit_lp
 
 .exit_server:
+    call muse_ws_shutdown
     call kfd_fini
     xor edi,edi
     mov eax,SYS_exit
@@ -3999,6 +4139,16 @@ _start:
     mov dword [g_save_taps],0
     mov qword [g_kld_dump_path],0
     mov dword [g_kld_dump_fd],-1
+    mov dword [g_ws_ssd_fd],-1
+    mov dword [g_ws_copy_active],0
+
+    lea rdi,[g_ws_opts]
+%ifdef GFX1151
+    mov esi,1
+%else
+    xor esi,esi
+%endif
+    call ws_parse_env
 
     ; Check PLASM_WMMA_I8=0/1/2 (explicit), PLASM_WMMA_I8_DECODE=1 (fallback),
     ; PLASM_KV8, and PLASM_KLD_DUMP in envp
@@ -4138,13 +4288,28 @@ _start:
     lea rsi,[opt_ids_file]
     call mp_str_eq
     test eax,eax
-    jz .chk_num
+    jz .chk_ws
     inc rbx
     cmp rbx,r12
     jae .e_args
     mov rax,[r13 + rbx*8]
     mov [cli_ids_path],rax
     inc rbx
+    jmp .arg_lp
+.chk_ws:
+    lea rdi,[g_ws_opts]
+    mov rsi,[r13 + rbx*8]
+    xor edx,edx
+    lea rax,[rbx + 1]
+    cmp rax,r12
+    jae .ws_no_next
+    mov rdx,[r13 + rax*8]
+.ws_no_next:
+    call ws_parse_arg
+    test eax,eax
+    jz .chk_num
+    movsxd rax,eax
+    add rbx,rax
     jmp .arg_lp
 .chk_num:
 %ifndef GFX1151                 ; --tf needs k_row_nll
@@ -4172,6 +4337,16 @@ _start:
     inc rbx
     jmp .arg_lp
 .args_done:
+    lea rdi,[g_ws_opts]
+    call ws_resolve_opts
+%ifdef GFX1151
+    cmp dword [g_ws_opts + WsCliOpts.mode],0
+    je .ws_res_ok
+    mov dword [g_ws_opts + WsCliOpts.mode],WS_MODE_SSD_TO_UNIFIED
+    lea rdi,[g_ws_opts]
+    call ws_resolve_opts
+.ws_res_ok:
+%endif
 
 %ifndef SERVE_CB
     lea rdi,[m_banner]
@@ -4260,6 +4435,10 @@ _start:
     COPY_K KSLOT_Q4K_WMMA_SK,       bk_q4k_wmma_sk
     COPY_K KSLOT_GATHER_ROWS,       bk_gather_rows
     COPY_K KSLOT_ROW_NLL,           bk_row_nll
+    COPY_K KSLOT_STREAM_COPY,       bk_stream_copy
+    mov rax,[g_code_vram]
+    add rax,KSLOT_STREAM_COPY
+    mov [g_ws_copy_desc_va],rax
 %endif
 
     mov rdi,ACT_TOTAL_BYTES
@@ -4280,6 +4459,11 @@ _start:
     call mp_resolve_path
     lea rdi,[gguf_path_buf]
     call muse_load_model
+    cmp dword [g_ws_opts + WsCliOpts.mode],0
+    je .no_ws_banner
+    lea rdi,[g_ws]
+    call ws_print_banner
+.no_ws_banner:
 
     ; Optionally load DFlash-2 drafter (auto-enabled unless --no-dflash)
     cmp dword [cli_no_dflash],0
@@ -4338,6 +4522,7 @@ _start:
     jbe .e_ids
     mov esi,[cli_max_new]
     call run_cli_request
+    call muse_ws_shutdown
     call kfd_fini
     xor edi,edi
     mov eax,SYS_exit

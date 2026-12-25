@@ -45,7 +45,7 @@ tp: $(TP_ENGINES)
 
 serve: $(BUILD)/muse_glimmer_kfd_cb
 
-kernels: $(KERNEL_BINS)
+kernels: $(KERNEL_BINS) $(BUILD)/k_stream_copy.bin
 
 $(BUILD):
 	mkdir -p $@
@@ -70,13 +70,25 @@ $(DEFS_STAMP): | $(BUILD)
 $(BUILD)/%.bin: kernels/%.asm $(wildcard kernels/*.inc) $(ROOT)/toolchain/isa/rdna4_gfx12.inc $(KDEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror $(KDEFS) -I kernels -f bin $< -o $@
 
+$(BUILD)/k_stream_copy.bin: $(ROOT)/serving/k_stream_copy.asm $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/weight_stream.o: $(ROOT)/serving/weight_stream.asm $(ROOT)/serving/weight_stream_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/ws_kfd_copy.o: $(ROOT)/serving/ws_kfd_copy.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
+
+$(BUILD)/ws_bridge.o: $(ROOT)/serving/ws_bridge.asm $(ROOT)/serving/ws_bridge.inc $(ROOT)/serving/weight_stream_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
+
 $(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
 
-$(BUILD)/gguf_muse.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(DEFS_STAMP) | $(BUILD)
+$(BUILD)/gguf_muse.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/serving/ws_bridge.inc $(ROOT)/serving/weight_stream_consts.inc $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/gguf_muse_cli.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(DEFS_STAMP) | $(BUILD)
+$(BUILD)/gguf_muse_cli.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/serving/ws_bridge.inc $(ROOT)/serving/weight_stream_consts.inc $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(DF_B) $(EXTRA_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/gguf_dflash2.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(DEFS_STAMP) | $(BUILD)
@@ -85,16 +97,16 @@ $(BUILD)/gguf_dflash2.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/g
 $(BUILD)/gguf_dflash2_cli.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(DF_B) $(EXTRA_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/main.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(DEFS_STAMP) | $(BUILD)
+$(BUILD)/main.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(ROOT)/serving/ws_bridge.inc $(ROOT)/serving/weight_stream_consts.inc $(KERNEL_BINS) $(BUILD)/k_stream_copy.bin $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(DF_B) $(EXTRA_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/main_cb.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(DEFS_STAMP) | $(BUILD)
+$(BUILD)/main_cb.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(ROOT)/serving/ws_bridge.inc $(ROOT)/serving/weight_stream_consts.inc $(KERNEL_BINS) $(BUILD)/k_stream_copy.bin $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(DEFS) -DSERVE_CB -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/muse_glimmer_kfd: $(BUILD)/main.o $(BUILD)/gguf_muse_cli.o $(BUILD)/gguf_dflash2_cli.o $(BUILD)/kfd.o
+$(BUILD)/muse_glimmer_kfd: $(BUILD)/main.o $(BUILD)/gguf_muse_cli.o $(BUILD)/gguf_dflash2_cli.o $(BUILD)/kfd.o $(BUILD)/weight_stream.o $(BUILD)/ws_kfd_copy.o $(BUILD)/ws_bridge.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-$(BUILD)/muse_glimmer_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_muse.o $(BUILD)/gguf_dflash2.o $(BUILD)/kfd.o
+$(BUILD)/muse_glimmer_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_muse.o $(BUILD)/gguf_dflash2.o $(BUILD)/kfd.o $(BUILD)/weight_stream.o $(BUILD)/ws_kfd_copy.o $(BUILD)/ws_bridge.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1201/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
@@ -143,8 +155,8 @@ $(BUILD)/muse_glimmer_tp$(1): $(BUILD)/main_tp$(1).o $(BUILD)/gguf_tp$(1).o $(BU
 endef
 $(foreach n,$(TP_SIZES),$(eval $(call TP_RULES,$(n))))
 
-verify-kernels: $(KERNEL_BINS)
-	@for k in $(KERNELS); do \
+verify-kernels: $(KERNEL_BINS) $(BUILD)/k_stream_copy.bin
+	@for k in $(KERNELS) k_stream_copy; do \
 		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
 		printf '%s\n' "$$out" | tail -n 1; \
 	done

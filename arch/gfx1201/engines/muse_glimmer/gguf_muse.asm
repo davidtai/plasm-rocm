@@ -17,11 +17,28 @@ default rel
 
 %include "kfd_consts.inc"
 %include "muse_glimmer_consts.inc"
+%include "ws_bridge.inc"
 
 extern kfd_alloc
 extern kfd_print_str
 extern kfd_print_hex64
 extern g_kv8
+extern g_ws_opts
+extern g_ws
+extern g_ws_copy
+extern g_ws_copy_active
+extern g_ws_ssd_fd
+extern g_ws_copy_desc_va
+extern ws_alloc_contig
+extern ws_init
+extern ws_set_rec
+extern ws_preload_host
+%ifndef GFX1151
+extern ws_kfd_copy_init
+extern ws_kfd_copy_submit
+extern ws_kfd_copy_done
+extern ws_kfd_copy_flush
+%endif
 
 %define MAX_TENSORS     1024
 
@@ -94,8 +111,12 @@ tensors:            resb MAX_TENSORS * GGTensor_size
 
 name_buf:           resb 128
 stat_buf:           resb 144
+gguf_path_saved:    resq 1
 alignb 16
 embd_tmp_f32:       resd MG_D_MODEL
+alignb 16
+ws_meta_buf:        resb 16384
+ws_rec_descs:       resb MG_N_LAYER * WsRecDesc_size
 
 section .text
 global muse_load_model
@@ -297,6 +318,7 @@ muse_load_model:
     push r14
     push r15
 
+    mov [gguf_path_saved],rdi
     call mmap_ro_file
     mov [file_base],rax
     lea rcx,[rax+rdx]
@@ -393,6 +415,9 @@ muse_load_model:
     add rax,[file_base]
     mov [data_base],rax
 
+    cmp dword [g_ws_opts + WsCliOpts.mode],0
+    jne muse_load_model_stream
+
     ; Find token_embd.weight -> keep host mmap AND include in contiguous GPU VRAM upload!
     lea rdi,[t_tok_embd]
     call gg_find_tensor_req
@@ -463,64 +488,7 @@ muse_load_model:
     add rax,r12
     mov [g_output_norm],rax
 
-    ; Allocate KV cache for MG_MAX_SLOTS concurrent slots:
-    ;   g_kv8 == 0 (FP16): 512 B/pos per K/V (1 KiB/pos/layer), 1 GiB chunks
-    ;   g_kv8 == 1 (KV8) : 272 B/pos per K/V (544 B/pos/layer, 17/32 of FP16),
-    ;                      1 GiB chunks + exact 64 KiB-aligned tail chunk
-    cmp dword [g_kv8],0
-    jne .kv_size_kv8
-    mov rax,MG_N_SWA_LAYERS * MG_MAX_SLOTS * MG_SWA_SLOT_BYTES * 2
-    mov rdx,MG_N_FULL_LAYERS * MG_MAX_SLOTS * MG_FULL_SLOT_BYTES * 2
-    add rax,rdx
-    mov r14,rax                 ; total FP16 KV bytes
-    mov r15,r14
-    add r15,0x3FFFFFFF
-    shr r15,30                  ; 1 GiB chunks
-    xor ebx,ebx
-.alloc_kv:
-    mov rdi,0x40000000
-    mov rsi,KFD_ALLOC_VRAM_PUBLIC
-    call kfd_alloc
-    test rax,rax
-    jz .bad_kv
-    test ebx,ebx
-    jnz .kv_not_first
-    mov [g_kv_base],rax
-.kv_not_first:
-    inc ebx
-    cmp rbx,r15
-    jb .alloc_kv
-    jmp .alloc_kv_done
-
-.kv_size_kv8:
-    mov rax,MG_N_SWA_LAYERS * MG_MAX_SLOTS * MG_SWA_SLOT_BYTES_KV8 * 2
-    mov rdx,MG_N_FULL_LAYERS * MG_MAX_SLOTS * MG_FULL_SLOT_BYTES_KV8 * 2
-    add rax,rdx
-    mov r14,rax                 ; remaining KV8 bytes
-    xor ebx,ebx                 ; chunk index
-.alloc_kv8:
-    test r14,r14
-    jz .alloc_kv_done
-    mov rdi,0x40000000
-    cmp r14,rdi
-    jae .kv8_chunk_ok
-    mov rdi,r14
-    add rdi,0xFFFF
-    and rdi,-0x10000            ; 64 KiB aligned tail chunk (contiguous in kfd_alloc VA)
-.kv8_chunk_ok:
-    mov r15,rdi
-    mov rsi,KFD_ALLOC_VRAM_PUBLIC
-    call kfd_alloc
-    test rax,rax
-    jz .bad_kv
-    test ebx,ebx
-    jnz .kv8_not_first
-    mov [g_kv_base],rax
-.kv8_not_first:
-    inc ebx
-    sub r14,r15
-    ja .alloc_kv8
-.alloc_kv_done:
+    call muse_alloc_kv_cache
 
     ; Resolve all 52 layers + assign KV cache slices + verify contiguity
     xor ebx,ebx                 ; layer idx = 0..51
@@ -666,6 +634,517 @@ muse_load_model:
 .bad_contig:
     mov rdi,0xDEAD0005
     jmp gg_fatal
+.bad_ws_host:
+    mov rdi,0xDEAD0010
+    jmp gg_fatal
+.bad_ws_open:
+    mov rdi,0xDEAD0011
+    jmp gg_fatal
+.bad_ws_copy:
+    mov rdi,0xDEAD0012
+    jmp gg_fatal
+.bad_ws_init:
+    mov rdi,0xDEAD0013
+    jmp gg_fatal
+
+; Allocate KV cache for MG_MAX_SLOTS concurrent slots into g_kv_base.
+muse_alloc_kv_cache:
+    push rbx
+    push r14
+    push r15
+    cmp dword [g_kv8],0
+    jne .kv_size_kv8
+    mov rax,MG_N_SWA_LAYERS * MG_MAX_SLOTS * MG_SWA_SLOT_BYTES * 2
+    mov rdx,MG_N_FULL_LAYERS * MG_MAX_SLOTS * MG_FULL_SLOT_BYTES * 2
+    add rax,rdx
+    mov r14,rax
+    mov r15,r14
+    add r15,0x3FFFFFFF
+    shr r15,30
+    xor ebx,ebx
+.alloc_kv:
+    mov rdi,0x40000000
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz .kv_fail
+    test ebx,ebx
+    jnz .kv_not_first
+    mov [g_kv_base],rax
+.kv_not_first:
+    inc ebx
+    cmp rbx,r15
+    jb .alloc_kv
+    jmp .kv_done
+
+.kv_size_kv8:
+    mov rax,MG_N_SWA_LAYERS * MG_MAX_SLOTS * MG_SWA_SLOT_BYTES_KV8 * 2
+    mov rdx,MG_N_FULL_LAYERS * MG_MAX_SLOTS * MG_FULL_SLOT_BYTES_KV8 * 2
+    add rax,rdx
+    mov r14,rax
+    xor ebx,ebx
+.alloc_kv8:
+    test r14,r14
+    jz .kv_done
+    mov rdi,0x40000000
+    cmp r14,rdi
+    jae .kv8_chunk_ok
+    mov rdi,r14
+    add rdi,0xFFFF
+    and rdi,-0x10000
+.kv8_chunk_ok:
+    mov r15,rdi
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz .kv_fail
+    test ebx,ebx
+    jnz .kv8_not_first
+    mov [g_kv_base],rax
+.kv8_not_first:
+    inc ebx
+    sub r14,r15
+    ja .alloc_kv8
+.kv_done:
+    pop r15
+    pop r14
+    pop rbx
+    ret
+.kv_fail:
+    mov rdi,0xDEAD0004
+    jmp gg_fatal
+
+; Copy a resident tensor from GGUF mmap into dst_va; return dst_va + nbytes.
+ws_copy_res_tensor:
+    push rbx
+    push r12
+    mov rbx,rsi
+    mov r12,rdx
+    call gg_find_tensor_req
+    mov rsi,[rax+GGTensor.offset]
+    add rsi,[data_base]
+    mov rdi,rbx
+    mov rcx,r12
+    shr rcx,3
+    rep movsq
+    mov rcx,r12
+    and rcx,7
+    rep movsb
+    lea rax,[rbx+r12]
+    pop r12
+    pop rbx
+    ret
+
+; Streaming load path: keep embeddings, output head and norms in VRAM,
+; register all 52 dense layers in WsEngine (Modes 1, 2 and 3).
+muse_load_model_stream:
+    mov rdi,MG_RES_BYTES
+    mov esi,KFD_ALLOC_VRAM_PUBLIC
+    call ws_alloc_contig
+    test rax,rax
+    jz muse_load_model.bad_vram
+    mov [g_vram_weights],rax
+    mov r12,rax
+
+    mov [g_tok_embd_gpu],r12
+    mov [g_tok_embd_host],r12
+    lea rdi,[t_tok_embd]
+    mov rsi,r12
+    mov rdx,MG_TOK_EMBD_BYTES
+    call ws_copy_res_tensor
+    mov r12,rax
+
+    mov [g_output_w],r12
+    lea rdi,[t_output]
+    mov rsi,r12
+    mov rdx,MG_OUTPUT_W_BYTES
+    call ws_copy_res_tensor
+    mov r12,rax
+
+    mov [g_output_norm],r12
+    lea rdi,[t_output_norm]
+    mov rsi,r12
+    mov rdx,MG_NORM_D_BYTES
+    call ws_copy_res_tensor
+    mov r12,rax
+
+    call muse_alloc_kv_cache
+
+    mov r13,[data_base]
+    sub r13,[file_base]
+    xor ebx,ebx
+    lea rbp,[g_layers]
+    mov r14,[g_kv_base]
+.ws_layer_lp:
+    cmp ebx,MG_N_LAYER
+    jae .ws_layers_done
+
+    mov edi,ebx
+    lea rsi,[s_attn_q]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov r15,[rax+GGTensor.offset]
+    mov eax,ebx
+    shl rax,6
+    lea rcx,[ws_rec_descs + rax]
+    lea rdx,[r13 + r15]
+    mov [rcx + WsRecDesc.seg_off + 0],rdx
+
+    mov edi,ebx
+    lea rsi,[s_attn_k]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    lea rcx,[r15 + 4096 * 26 * 144]
+    cmp rdx,rcx
+    jne muse_load_model.bad_contig
+
+    mov edi,ebx
+    lea rsi,[s_attn_v]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    lea rcx,[r15 + (4096 + 256) * 26 * 144]
+    cmp rdx,rcx
+    jne muse_load_model.bad_contig
+
+    mov edi,ebx
+    lea rsi,[s_attn_gate]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    lea rcx,[r15 + (4096 + 512) * 26 * 144]
+    cmp rdx,rcx
+    jne muse_load_model.bad_contig
+
+    mov edi,ebx
+    lea rsi,[s_attn_o]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    add rdx,r13
+    mov eax,ebx
+    shl rax,6
+    lea rcx,[ws_rec_descs + rax]
+    mov [rcx + WsRecDesc.seg_off + 8],rdx
+
+    mov edi,ebx
+    lea rsi,[s_ffn_gate]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov r15,[rax+GGTensor.offset]
+    mov eax,ebx
+    shl rax,6
+    lea rcx,[ws_rec_descs + rax]
+    lea rdx,[r13 + r15]
+    mov [rcx + WsRecDesc.seg_off + 16],rdx
+
+    mov edi,ebx
+    lea rsi,[s_ffn_up]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    lea rcx,[r15 + 19968 * 26 * 144]
+    cmp rdx,rcx
+    jne muse_load_model.bad_contig
+
+    mov edi,ebx
+    lea rsi,[s_ffn_down]
+    call build_blk_name
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    add rdx,r13
+    mov eax,ebx
+    shl rax,6
+    lea rcx,[ws_rec_descs + rax]
+    mov [rcx + WsRecDesc.seg_off + 24],rdx
+    mov dword [rcx + WsRecDesc.seg_len + 0],MG_WS_SEG0_LEN
+    mov dword [rcx + WsRecDesc.seg_len + 4],MG_WS_SEG1_LEN
+    mov dword [rcx + WsRecDesc.seg_len + 8],MG_WS_SEG2_LEN
+    mov dword [rcx + WsRecDesc.seg_len + 12],MG_WS_SEG3_LEN
+    mov dword [rcx + WsRecDesc.seg_dst_off + 0],MG_WS_SEG0_OFF
+    mov dword [rcx + WsRecDesc.seg_dst_off + 4],MG_WS_SEG1_OFF
+    mov dword [rcx + WsRecDesc.seg_dst_off + 8],MG_WS_SEG2_OFF
+    mov dword [rcx + WsRecDesc.seg_dst_off + 12],MG_WS_SEG3_OFF
+
+    xor eax,eax
+    mov [rbp + MGLayer.attn_qkvg],rax
+    mov [rbp + MGLayer.attn_o],rax
+    mov [rbp + MGLayer.ffn_gu],rax
+    mov [rbp + MGLayer.ffn_down],rax
+
+%macro COPY_RES_BLK 3
+    mov [rbp + %2],r12
+    mov edi,ebx
+    lea rsi,[%1]
+    call build_blk_name
+    mov rsi,r12
+    mov rdx,%3
+    call ws_copy_res_tensor
+    mov r12,rax
+%endmacro
+
+    COPY_RES_BLK s_attn_norm,   MGLayer.attn_norm,      MG_NORM_D_BYTES
+    COPY_RES_BLK s_post_attn,   MGLayer.post_attn_norm, MG_NORM_D_BYTES
+    COPY_RES_BLK s_attn_q_norm, MGLayer.attn_q_norm,    MG_NORM_HD_BYTES
+    COPY_RES_BLK s_attn_k_norm, MGLayer.attn_k_norm,    MG_NORM_HD_BYTES
+    COPY_RES_BLK s_ffn_norm,    MGLayer.ffn_norm,       MG_NORM_D_BYTES
+    COPY_RES_BLK s_post_ffn,    MGLayer.post_ffn_norm,  MG_NORM_D_BYTES
+
+    mov eax,ebx
+    and eax,3
+    cmp eax,3
+    je .ws_is_global
+    mov dword [rbp + MGLayer.is_swa],1
+    mov dword [rbp + MGLayer.kv_cap],MG_SWA_RING
+    mov rax,MG_MAX_SLOTS * MG_SWA_SLOT_BYTES
+    cmp dword [g_kv8],0
+    je .ws_swa_ok
+    mov rax,MG_MAX_SLOTS * MG_SWA_SLOT_BYTES_KV8
+.ws_swa_ok:
+    mov [rbp + MGLayer.k_cache],r14
+    add r14,rax
+    mov [rbp + MGLayer.v_cache],r14
+    add r14,rax
+    jmp .ws_next_l
+.ws_is_global:
+    mov dword [rbp + MGLayer.is_swa],0
+    mov dword [rbp + MGLayer.kv_cap],MG_MAX_SEQ
+    mov rax,MG_MAX_SLOTS * MG_FULL_SLOT_BYTES
+    cmp dword [g_kv8],0
+    je .ws_full_ok
+    mov rax,MG_MAX_SLOTS * MG_FULL_SLOT_BYTES_KV8
+.ws_full_ok:
+    mov [rbp + MGLayer.k_cache],r14
+    add r14,rax
+    mov [rbp + MGLayer.v_cache],r14
+    add r14,rax
+.ws_next_l:
+    add rbp,MGLayer_size
+    inc ebx
+    jmp .ws_layer_lp
+
+.ws_layers_done:
+    sub rsp,WsConfig_size
+    mov r15,rsp
+    mov rdi,r15
+    xor eax,eax
+    mov ecx,WsConfig_size / 8
+    rep stosq
+
+    mov r12d,[g_ws_opts + WsCliOpts.mode]
+    mov [r15 + WsConfig.mode],r12d
+    mov dword [r15 + WsConfig.n_records],MG_N_LAYER
+    mov dword [r15 + WsConfig.promote_thresh],1
+    mov dword [r15 + WsConfig.ssd_fd],-1
+    mov qword [r15 + WsConfig.slot_bytes],MG_WS_SLOT_BYTES
+    lea rax,[ws_meta_buf]
+    mov [r15 + WsConfig.meta_mem],rax
+    mov qword [r15 + WsConfig.meta_bytes],16384
+    mov dword [r15 + WsConfig.use_uring],1
+
+    ; Pool B (Host / Unified RAM) slot count and GTT allocation
+    mov ebx,MG_N_LAYER
+    cmp r12d,WS_MODE_RAM_TO_VRAM
+    je .ws_host_cnt_ok
+    mov rax,[g_ws_opts + WsCliOpts.ram_bytes]
+    xor edx,edx
+    mov rcx,MG_WS_SLOT_BYTES
+    div rcx
+    cmp rax,2
+    jae .ws_hmin_ok
+    mov eax,2
+.ws_hmin_ok:
+    cmp rax,MG_N_LAYER
+    jbe .ws_hmax_ok
+    mov eax,MG_N_LAYER
+.ws_hmax_ok:
+    mov ebx,eax
+.ws_host_cnt_ok:
+    mov [r15 + WsConfig.n_host_slots],ebx
+    mov eax,ebx
+    imul rdi,rax,MG_WS_SLOT_BYTES
+    mov esi,KFD_ALLOC_GTT_CACHED
+    call ws_alloc_contig
+    test rax,rax
+    jz muse_load_model.bad_ws_host
+    mov [r15 + WsConfig.host_arena_cpu],rax
+    mov [r15 + WsConfig.host_arena_gpu],rax
+    mov r13,rax
+
+    ; Pool A (GPU VRAM) and Queue #2 copy engine (Modes 1 and 2 on gfx1201)
+    mov dword [g_ws_copy_active],0
+    cmp r12d,WS_MODE_SSD_TO_UNIFIED
+    je .ws_skip_vram
+%ifndef GFX1151
+    mov rax,[g_ws_opts + WsCliOpts.vram_bytes]
+    xor edx,edx
+    mov rcx,MG_WS_SLOT_BYTES
+    div rcx
+    cmp rax,2
+    jae .ws_vmin_ok
+    mov eax,2
+.ws_vmin_ok:
+    cmp rax,MG_N_LAYER
+    jbe .ws_vmax_ok
+    mov eax,MG_N_LAYER
+.ws_vmax_ok:
+    mov ebx,eax
+    mov [r15 + WsConfig.n_vram_slots],ebx
+    mov eax,ebx
+    imul rdi,rax,MG_WS_SLOT_BYTES
+    mov esi,KFD_ALLOC_VRAM
+    call ws_alloc_contig
+    test rax,rax
+    jz muse_load_model.bad_vram
+    mov [r15 + WsConfig.vram_arena_gpu],rax
+
+    lea rdi,[g_ws_copy]
+    mov rsi,[g_ws_copy_desc_va]
+    mov edx,6
+    call ws_kfd_copy_init
+    test eax,eax
+    js muse_load_model.bad_ws_copy
+    mov dword [g_ws_copy_active],1
+    lea rax,[g_ws_copy]
+    mov [r15 + WsConfig.copy_ctx],rax
+    lea rax,[ws_kfd_copy_submit]
+    mov [r15 + WsConfig.copy_submit],rax
+    lea rax,[ws_kfd_copy_done]
+    mov [r15 + WsConfig.copy_done],rax
+    lea rax,[ws_kfd_copy_flush]
+    mov [r15 + WsConfig.copy_flush],rax
+%endif
+
+.ws_skip_vram:
+    mov dword [g_ws_ssd_fd],-1
+    cmp r12d,WS_MODE_RAM_TO_VRAM
+    je .ws_do_init
+    mov rbx,[g_ws_opts + WsCliOpts.bank_path]
+    test rbx,rbx
+    jz .ws_open_gguf
+    mov edi,AT_FDCWD
+    mov rsi,rbx
+    mov edx,(O_RDONLY | MG_O_DIRECT)
+    xor r10d,r10d
+    mov eax,SYS_openat
+    syscall
+    test rax,rax
+    jns .ws_fd_ok
+    mov edi,AT_FDCWD
+    mov rsi,rbx
+    mov edx,O_RDONLY
+    xor r10d,r10d
+    mov eax,SYS_openat
+    syscall
+    jmp .ws_fd_chk
+.ws_open_gguf:
+    mov edi,AT_FDCWD
+    mov rsi,[gguf_path_saved]
+    mov edx,O_RDONLY
+    xor r10d,r10d
+    mov eax,SYS_openat
+    syscall
+.ws_fd_chk:
+    test rax,rax
+    js muse_load_model.bad_ws_open
+.ws_fd_ok:
+    mov [g_ws_ssd_fd],eax
+    mov [r15 + WsConfig.ssd_fd],eax
+
+.ws_do_init:
+    lea rdi,[g_ws]
+    mov rsi,r15
+    call ws_init
+    test eax,eax
+    js muse_load_model.bad_ws_init
+
+    ; Register all 52 layers and preload Pool B in Mode 1
+    xor ebx,ebx
+.ws_reg_lp:
+    cmp ebx,MG_N_LAYER
+    jae .ws_reg_done
+    mov eax,ebx
+    shl rax,6
+    lea r14,[ws_rec_descs + rax]
+    cmp r12d,WS_MODE_RAM_TO_VRAM
+    je .ws_reg_m1
+    cmp qword [g_ws_opts + WsCliOpts.bank_path],0
+    je .ws_reg_set
+    mov eax,ebx
+    imul rax,rax,MG_WS_SLOT_BYTES
+    mov [r14 + WsRecDesc.seg_off + 0],rax
+    xor ecx,ecx
+    mov [r14 + WsRecDesc.seg_off + 8],rcx
+    mov [r14 + WsRecDesc.seg_off + 16],rcx
+    mov [r14 + WsRecDesc.seg_off + 24],rcx
+    mov dword [r14 + WsRecDesc.seg_len + 0],MG_WS_SLOT_BYTES
+    mov [r14 + WsRecDesc.seg_len + 4],ecx
+    mov [r14 + WsRecDesc.seg_len + 8],ecx
+    mov [r14 + WsRecDesc.seg_len + 12],ecx
+    mov [r14 + WsRecDesc.seg_dst_off + 0],ecx
+    mov [r14 + WsRecDesc.seg_dst_off + 4],ecx
+    mov [r14 + WsRecDesc.seg_dst_off + 8],ecx
+    mov [r14 + WsRecDesc.seg_dst_off + 12],ecx
+.ws_reg_set:
+    lea rdi,[g_ws]
+    mov esi,ebx
+    mov rdx,r14
+    call ws_set_rec
+    test eax,eax
+    js muse_load_model.bad_ws_init
+    jmp .ws_reg_next
+
+.ws_reg_m1:
+    mov eax,ebx
+    imul rbp,rax,MG_WS_SLOT_BYTES
+    add rbp,r13
+    xor edx,edx
+.ws_m1_seg:
+    cmp edx,4
+    jae .ws_m1_set
+    mov ecx,[r14 + WsRecDesc.seg_len + rdx*4]
+    test ecx,ecx
+    jz .ws_m1_snext
+    mov rsi,[r14 + WsRecDesc.seg_off + rdx*8]
+    add rsi,[file_base]
+    mov eax,[r14 + WsRecDesc.seg_dst_off + rdx*4]
+    lea rdi,[rbp + rax]
+    mov eax,ecx
+    shr rcx,3
+    rep movsq
+    mov ecx,eax
+    and ecx,7
+    rep movsb
+.ws_m1_snext:
+    inc edx
+    jmp .ws_m1_seg
+.ws_m1_set:
+    lea rdi,[g_ws]
+    mov esi,ebx
+    mov rdx,r14
+    call ws_set_rec
+    test eax,eax
+    js muse_load_model.bad_ws_init
+    lea rdi,[g_ws]
+    mov esi,ebx
+    mov edx,ebx
+    call ws_preload_host
+    test eax,eax
+    js muse_load_model.bad_ws_init
+
+.ws_reg_next:
+    inc ebx
+    jmp .ws_reg_lp
+
+.ws_reg_done:
+    add rsp,WsConfig_size
+    mov rdi,[file_base]
+    mov rsi,[file_end]
+    sub rsi,rdi
+    mov eax,SYS_munmap
+    syscall
+    jmp muse_load_model.layers_done
 
 ; ============================================================================
 ; muse_embed_tokens(rdi = u32* tok_ids, esi = B, rdx = float* dst_gpu)

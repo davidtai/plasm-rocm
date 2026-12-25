@@ -69,7 +69,7 @@ COMMON_DEFS := -DQSA_CTX -DQ4_MAX_SEQ=$(MAX_SEQ) $(QSA_KV_DEF)
 PF_DEFS := -DPF_CHUNK -DPF_C=$(PF_C) -DPF_QSA
 PF_OBJS := $(BUILD)/prefill_qwen4.o
 CB_VRAM_FIXED := 23303749632 + 11 * 640 * 2048 * 2 \
-                 + 0xD2000 + 0x28000000 + 0x080E0000 + $(PF_C) * 588160 + 0x100000 + 0x90000
+                 + 0xD3000 + 0x28000000 + 0x080E0000 + $(PF_C) * 588160 + 0x100000 + 0x90000
 CB_VRAM_SLOT := 0x8000 + 0x4000000 \
                 + (11 * $(MAX_SEQ) * $(QSA_KV_BPP) + 64 * ($(MAX_SEQ) / 4 + 64) * 4 + 0xFFFF) / 0x10000 * 0x10000
 else
@@ -80,7 +80,7 @@ CB_BINS := $(BUILD)/k_qsa_samp_topk.bin
 COMMON_DEFS :=
 PF_DEFS :=
 PF_OBJS :=
-CB_VRAM_FIXED := 23303749632 + 0xD2000 + 0x28000000
+CB_VRAM_FIXED := 23303749632 + 0xD3000 + 0x28000000
 CB_VRAM_SLOT := 0x8000 + 0x4000000 + 0x5800000
 endif
 
@@ -149,6 +149,11 @@ FORCE:
 $(BUILD)/%.bin: kernels/%.asm kernels/q8_1_inline.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -I kernels -f bin $< -o $@
 
+$(BUILD)/k_stream_copy.bin: $(ROOT)/serving/k_stream_copy.asm $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
+
+WS_OBJS := $(BUILD)/weight_stream.o $(BUILD)/ws_kfd_copy.o $(BUILD)/ws_bridge.o $(BUILD)/stream_qwen4.o
+
 ifeq ($(PF),1)
 $(BUILD)/.qsa_stamp: $(wildcard $(Q4CTX)/qsa_*.s $(Q4CTX)/qsa_*.inc) $(Q4CTX)/qsa_pf_common.py $(Q4CTX)/gen_qsa_attn_pf_i8.py $(Q4CTX)/gen_qsa_attn_pf_f16_kv8.py $(Q4CTX)/gen_qsa_attn_pf_i8_kv8.py $(Q4CTX)/gfx12_asm.py $(Q4CTX)/build_qsa.sh $(BUILD)/.cfg_QSA_KV_F16 | $(BUILD)
 	@test -n "$(LLVM)" || { echo "PF=1 requires LLVM (llvm-mc/ld.lld/llvm-objdump); pass LLVM=<dir> or PF=0" >&2; exit 1; }
@@ -187,28 +192,40 @@ endif
 $(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
 
-$(BUILD)/gguf_qwen4.o: gguf_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(CFG_COMMON) | $(BUILD)
+$(BUILD)/weight_stream.o: $(ROOT)/serving/weight_stream.asm $(ROOT)/serving/weight_stream_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/ws_kfd_copy.o: $(ROOT)/serving/ws_kfd_copy.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
+
+$(BUILD)/ws_bridge.o: $(ROOT)/serving/ws_bridge.asm $(ROOT)/serving/ws_bridge.inc $(ROOT)/serving/weight_stream_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
+
+$(BUILD)/stream_qwen4.o: stream_qwen4.asm qwen4_consts.inc $(ROOT)/serving/ws_bridge.inc $(ROOT)/serving/weight_stream_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(CFG_COMMON) | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
+
+$(BUILD)/gguf_qwen4.o: gguf_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/serving/ws_bridge.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(CFG_COMMON) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/tokenizer_qwen4.o: tokenizer_qwen4.asm qwen4_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(CFG_COMMON) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/main.o: main.asm dflash2_qwen4.asm sampling_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) $(CFG_ENGINE) | $(BUILD)
+$(BUILD)/main.o: main.asm dflash2_qwen4.asm sampling_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/serving/ws_bridge.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(BUILD)/k_stream_copy.bin $(EXTRA_BINS) $(CFG_ENGINE) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS)
+$(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(WS_OBJS) $(PF_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-$(BUILD)/main_cb.o: main.asm dflash2_qwen4.asm sampling_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) $(CB_BINS) $(CFG_CB) | $(BUILD)
+$(BUILD)/main_cb.o: main.asm dflash2_qwen4.asm sampling_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/serving/ws_bridge.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(BUILD)/k_stream_copy.bin $(EXTRA_BINS) $(CB_BINS) $(CFG_CB) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -DSERVE_CB -DQ4_MAX_SLOTS=$(Q4_MAX_SLOTS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/qwen4_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS)) | cb-vram-check
+$(BUILD)/qwen4_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(WS_OBJS) $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS)) | cb-vram-check
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-$(BUILD)/main_serve.o: main.asm dflash2_qwen4.asm sampling_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) $(CFG_ENGINE) | $(BUILD)
+$(BUILD)/main_serve.o: main.asm dflash2_qwen4.asm sampling_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/serving/ws_bridge.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(BUILD)/k_stream_copy.bin $(EXTRA_BINS) $(CFG_ENGINE) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -DSERVE_STDIN -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/qwen4_kfd_serve: $(BUILD)/main_serve.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS)
+$(BUILD)/qwen4_kfd_serve: $(BUILD)/main_serve.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(WS_OBJS) $(PF_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 # The rope kernels of the QSA build end with their frequency table (qsa_rope_tab.inc) behind s_endpgm. The
@@ -217,8 +234,8 @@ QSA_ROPE_BINS := $(patsubst qsa_%.s,$(BUILD)/k_qsa_%.bin,$(notdir $(shell grep -
 QSA_ROPE_TAB_BYTES := $(shell expr 4 \* `grep -c '^ *\.long' $(Q4CTX)/qsa_rope_tab.inc`)
 
 # A kernel the verifier rejects stops the target: its exit status is taken before the listing is cut to one line.
-verify: cb-vram-check $(KERNEL_BINS) $(EXTRA_BINS) $(CB_BINS) $(BUILD)/qwen4_kfd $(BUILD)/qwen4_kfd_cb
-	@for k in $(KERNELS); do \
+verify: cb-vram-check $(KERNEL_BINS) $(BUILD)/k_stream_copy.bin $(EXTRA_BINS) $(CB_BINS) $(BUILD)/qwen4_kfd $(BUILD)/qwen4_kfd_cb
+	@for k in $(KERNELS) k_stream_copy; do \
 		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py $(OBJDUMP_FLAG) --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
 		echo "$$out" | tail -n 1; \
 	done
@@ -235,7 +252,7 @@ verify: cb-vram-check $(KERNEL_BINS) $(EXTRA_BINS) $(CB_BINS) $(BUILD)/qwen4_kfd
 # Host code of the three engines of this build (PF=1, or PF=0 with its dense attention): no register
 # is read after a call clobbered it. Rules: toolchain/verify/x86_call_clobber.py.
 HOST_OBJS := $(BUILD)/main.o $(BUILD)/main_cb.o $(BUILD)/main_serve.o $(BUILD)/gguf_qwen4.o \
-             $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS) \
+             $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(WS_OBJS) $(PF_OBJS) \
              $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS))
 .PHONY: verify-host
 verify-host: $(HOST_OBJS)
