@@ -25,7 +25,8 @@ BUILD       := build
 ENGINE_BIN  := $(BUILD)/plasm-dsv41
 TEST_BIN    := test_dsv41_loader
 
-MOE_K       := k_dsv41_embed_q4g64 k_dsv41_hc_pre k_dsv41_hc_post \
+MOE_K       := k_dsv41_embed_q4g64 k_dsv41_hc_pre k_dsv41_hc_pre_matvec \
+               k_dsv41_hc_pre_finalize k_dsv41_hc_post \
                k_dsv41_gate_logits k_dsv41_router_top6 \
                k_dsv41_engram_dequant_mxfp8 k_dsv41_engram_apply \
                k_dsv41_swiglu_clamp_add k_dsv41_rmsnorm_argmax
@@ -37,11 +38,12 @@ STQ_K       := k_stq_spec1_gemv k_stq_spec1_n64_fast k_stq_spec1_n96_fast \
 PF_K        := k_dsv41_had128_suh_batch k_stq_spec1_n64_wmma_pf \
                k_stq_spec1_n96_wmma_pf k_stq_pair1_wmma_moe_gu \
                k_stq_pair1_wmma_moe_dn k_dsv41_pf_glue
+DSPARK_K    := k_dsv41_dspark_attn k_dsv41_dspark_markov k_dsv41_dspark_glue
 
-KBINS       := $(addprefix $(BUILD)/,$(addsuffix .bin,$(MOE_K) $(ATTN_K) $(STQ_K) $(PF_K) k_stream_copy))
+KBINS       := $(addprefix $(BUILD)/,$(addsuffix .bin,$(MOE_K) $(ATTN_K) $(STQ_K) $(PF_K) $(DSPARK_K) k_stream_copy))
 
 ENG_OBJS    := $(BUILD)/dsv41_main.o $(BUILD)/dsv41_forward.o \
-               $(BUILD)/dsv41_prefill.o \
+               $(BUILD)/dsv41_prefill.o $(BUILD)/dsv41_dspark.o \
                $(BUILD)/dsv41_weights_load.o $(BUILD)/dsv41_warm.o \
                $(BUILD)/stq_safetensors.o \
                $(BUILD)/engram_io.o $(BUILD)/dsv41_tokenizer.o \
@@ -92,6 +94,9 @@ $(BUILD)/k_stq_pair1_wmma_moe_gu.bin: kernels_pf/k_stq_pair1_wmma_moe_gu.asm | $
 $(BUILD)/k_stq_pair1_wmma_moe_dn.bin: kernels_pf/k_stq_pair1_wmma_moe_dn.asm | $(BUILD)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -Ikernels_pf/ -I$(ROOT)/serving/stq/ $< -o $@
 
+$(BUILD)/k_dsv41_dspark_%.bin: kernels_dspark/k_dsv41_dspark_%.asm | $(BUILD)
+	$(NASM) $(KBINFLAGS) $(ISA_INC) -Ikernels_dspark/ -Ikernels_attn/ $< -o $@
+
 $(BUILD)/k_stq_%.bin: $(ROOT)/serving/stq/k_stq_%.asm | $(BUILD)
 	$(NASM) $(KBINFLAGS) $(ISA_INC) -I$(ROOT)/serving/stq/ $< -o $@
 
@@ -106,6 +111,9 @@ $(BUILD)/dsv41_forward.o: dsv41_forward.asm dsv41_engine.inc dsv41_consts.inc ds
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
 $(BUILD)/dsv41_prefill.o: dsv41_prefill.asm dsv41_engine.inc dsv41_consts.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
+
+$(BUILD)/dsv41_dspark.o: dsv41_dspark.asm dsv41_engine.inc dsv41_consts.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) $(ENG_INC) $< -o $@
 
 $(BUILD)/dsv41_weights_load.o: dsv41_weights_load.asm dsv41_consts.inc | $(BUILD)
@@ -151,7 +159,7 @@ verify-kernels: $(KBINS)
 	@for k in $(KBINS); do \
 		$(PYTHON) $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1201 --skip-desc 256 "$$k" | tail -n 1 || exit 1; \
 	done
-	@echo "AMDGPU_VERIFY_OK: 29 kernels"
+	@echo "AMDGPU_VERIFY_OK: 34 kernels"
 
 # --- Standalone Loader C Unit Harness ---
 stq_safetensors.o: stq_safetensors.asm dsv41_consts.inc $(ROOT)/serving/weight_stream_consts.inc

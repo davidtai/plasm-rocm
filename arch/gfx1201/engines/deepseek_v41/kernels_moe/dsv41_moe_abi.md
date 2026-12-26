@@ -9,7 +9,9 @@ begins with a 64-byte HSA `kernel_descriptor_t` padded to 256 bytes.
 | Kernel | `block_x` | `grid_x` (default) | `lds_bytes` | `kernarg_sz` | Notes |
 |---|---|---|---|---|---|
 | `k_dsv41_embed_q4g64` | 64 | `((H/8+63)/64)*64` = 640 | 0 | 64 | Affine-4 g64 embed -> `x_hc[4,H]` + `cpre[4]` |
-| `k_dsv41_hc_pre` | 256 | 256 | 256 | 96 | `mixes[24]` + Sinkhorn-20 + collapse + RMSNorm |
+| `k_dsv41_hc_pre` | 256 | 256 | 256 | 96 | 1-WG fallback: `mixes[24]` + Sinkhorn-20 + collapse + RMSNorm |
+| `k_dsv41_hc_pre_matvec` | 256 | `(24*split_k)*256` (24576 for `split_k=4`) | 64 | 48 | Parallel split-K `fn_w @ flat` + `sum_sq(flat)` partials |
+| `k_dsv41_hc_pre_finalize` | 256 | 256 | 256 | 112 | Fixed-order partial reduce + Sinkhorn-20 + register collapse + RMSNorm |
 | `k_dsv41_hc_post` | 256 | `((D/4+255)/256)*256` = 1280 | 0 | 48 | `out[k] = post[k]*y + sum_j comb[j,k]*x[j]` |
 | `k_dsv41_gate_logits` | 128 | `E * 128` = 49152 | 32 | 40 | BF16/F32 `gate_w[E,D] @ x[D] -> logits[E]` |
 | `k_dsv41_router_top6` | 32 | 32 | 0 | 80 | `sqrtsoftplus` + bias + top-6 + norm*1.5 + `uniq_*` |
@@ -53,6 +55,40 @@ begins with a 64-byte HSA `kernel_descriptor_t` padded to 256 bytes.
 | `+0x54` | `u32` | `flags` | Bit 0: `0` = `norm_w` bf16, `1` = `norm_w` f32 |
 | `+0x58` | `u32` | `rms_eps_bits` | f32 bits (`0` -> `1e-20f = 0x1E3CE508`) |
 | `+0x5C` | `u32` | `hc_eps_bits` | f32 bits (`0` -> `1e-6f = 0x358637BD`) |
+
+### 2b. `k_dsv41_hc_pre_matvec` (48 B)
+Parallel Stage 1 of split HC-pre. Launches `24 * split_k` workgroups (`block_x = 256`, `grid_x = 24 * split_k * 256`, `lds = 64`), decomposed as `s = tgid / 24`, `r = tgid % 24`. Writes deterministic partial dot products `partials[r * split_k + s]` (`r in 0..23`) and partial sum-of-squares `partials[24 * split_k + s]` (from `r == 0`). Scratch buffer size: `25 * split_k * 4` bytes (`400 B` for `split_k = 4`, `512 B` aligned).
+
+| Offset | Type | Field | Description |
+|---|---|---|---|
+| `+0x00` | `u64` | `partials` | `f32[25 * split_k]`; `[0..24*split_k-1]` row dots, `[24*split_k..25*split_k-1]` `sum_sq` |
+| `+0x08` | `u64` | `x_hc` | `f32[4, D]` input streams |
+| `+0x10` | `u64` | `fn_w` | `f32[24, 4*D]` projection weights |
+| `+0x18` | `u32` | `D` | Hidden size (multiple of 32; 5120) |
+| `+0x1C` | `u32` | `split_k` | Power of 2 in `{1, 2, 4, 8, 16}` (`0` -> default `4`) |
+| `+0x20` | `u64[2]` | `reserved` | 0 |
+
+### 2c. `k_dsv41_hc_pre_finalize` (112 B)
+Stage 2 of split HC-pre. Launches 1 workgroup (`block_x = 256`, `grid_x = 256`, `lds = 256`). Sums `partials` in fixed order `s = 0..split_k-1`, computes `out_pre`, `out_post`, Sinkhorn-20 `out_comb`, collapses `x_hc[4, D]` into registers (for `D = 5120`, general fallback otherwise), applies RMSNorm (`eps = rms_eps`), and writes `out_h[D]`.
+
+| Offset | Type | Field | Description |
+|---|---|---|---|
+| `+0x00` | `u64` | `out_h` | `f32[D]`; collapsed & RMS-normed sublayer input |
+| `+0x08` | `u64` | `out_pre` | `f32[4]`; new `pre` coefficients (`sigmoid + hc_eps`) |
+| `+0x10` | `u64` | `out_post` | `f32[4]`; new `post` coefficients (`2 * sigmoid`) |
+| `+0x18` | `u64` | `out_comb` | `f32[4, 4]`; row-major Sinkhorn-20 doubly-stochastic matrix |
+| `+0x20` | `u64` | `x_hc` | `f32[4, D]` input streams |
+| `+0x28` | `u64` | `cpre` | `f32[4]` carried `pre` from prior stage (`0` = use new `out_pre`) |
+| `+0x30` | `u64` | `partials` | `f32[25 * split_k]` output buffer from `k_dsv41_hc_pre_matvec` |
+| `+0x38` | `u64` | `scale` | `f32[3]` |
+| `+0x40` | `u64` | `base` | `f32[24]` |
+| `+0x48` | `u64` | `norm_w` | `bf16[D]` (`flags=0`) or `f32[D]` (`flags=1`) |
+| `+0x50` | `u32` | `D` | Hidden size (multiple of 32; 5120) |
+| `+0x54` | `u32` | `flags` | Bit 0: `0` = `norm_w` bf16, `1` = `norm_w` f32 |
+| `+0x58` | `u32` | `rms_eps_bits` | f32 bits (`0` -> `1e-20f = 0x1E3CE508`) |
+| `+0x5C` | `u32` | `hc_eps_bits` | f32 bits (`0` -> `1e-6f = 0x358637BD`) |
+| `+0x60` | `u32` | `split_k` | Matching `split_k` from stage 1 (`0` -> default `4`) |
+| `+0x64` | `u32[3]` | `reserved` | 0 |
 
 ### 3. `k_dsv41_hc_post` (48 B)
 | Offset | Type | Field | Description |

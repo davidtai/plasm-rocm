@@ -200,4 +200,50 @@
     R4_S_WAIT_DSCNT      0
 %endmacro
 
+; --- Shared-KV CSA helpers (Mode 6 of k_dsv41_pf_glue.asm) ---
+%define PF_LOG2_E               0x3FB8AA3B
+%define PF_NEG_INF              0xFF800000
+%define PF_TWOPI_P0_NEG         0xC0C90000
+%define PF_TWOPI_P1_NEG         0xBAFDA000
+%define PF_TWOPI_P2_NEG         0xB4A22169
+
+%macro PF_S_MIN_U32 3
+    dd (0x89800000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro PF_S_MAX_U32 3
+    dd (0x8A800000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro PF_S_CMP_LT_I32 2
+    dd (0xBF040000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro PF_V_ADD_NC_U32_LIT 3
+    dd ((0x25 << 25) | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | 0xFF)
+    dd (%2)
+%endmacro
+
+%macro PF_V_FMA_F32_LIT1 4
+    dd (0xD6130000 | ((%1) & 0xFF))
+    dd ((((%4) & 0x1FF) << 18) | (0xFF << 9) | ((%2) & 0x1FF))
+    dd (%3)
+%endmacro
+
+%macro PF_UNPACK_BF16X2 3
+    R4_V_LSHLREV_B32_E32 %1, R_IMM(16), %3
+    R4_V_AND_B32_LIT     %2, 0xFFFF0000, %3
+%endmacro
+
+%macro PF_SINCOS_F32 5
+    R4_V_MUL_F32_E32     %4, R_INV2PI, %3
+    R4_V_RNDNE_F32_E32   %4, R_VSRC(%4)
+    PF_V_FMA_F32_LIT1    %5, R_VSRC(%4), PF_TWOPI_P0_NEG, R_VSRC(%3)
+    PF_V_FMA_F32_LIT1    %5, R_VSRC(%4), PF_TWOPI_P1_NEG, R_VSRC(%5)
+    PF_V_FMA_F32_LIT1    %5, R_VSRC(%4), PF_TWOPI_P2_NEG, R_VSRC(%5)
+    R4_V_MUL_F32_E32     %5, R_INV2PI, %5
+    R4_V_COS_F32_E32     %1, R_VSRC(%5)
+    R4_V_SIN_F32_E32     %2, R_VSRC(%5)
+%endmacro
+
 %endif

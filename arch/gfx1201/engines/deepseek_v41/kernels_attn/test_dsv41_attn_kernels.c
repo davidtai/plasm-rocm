@@ -17,12 +17,32 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 extern int64_t kfd_init(void);
 extern void *kfd_alloc(uint64_t size, uint64_t flags);
 extern int64_t kfd_dispatch(void *kernel_desc_va, void *kernarg_va,
                             uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+extern int64_t kfd_enqueue(void *kernel_desc_va, void *kernarg_va,
+                           uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes,
+                           uint32_t barrier);
+extern int64_t kfd_sync(void);
 extern void kfd_fini(void);
+
+static double now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
+
+#ifdef DSV41_ARCH_GFX1201
+extern void kfd_hdp_flush(void);
+static inline void dsv41_hdp_flush(void) { kfd_hdp_flush(); }
+#define KFD_ALLOC_BENCH_DATA 0xB0000001ULL
+#else
+static inline void dsv41_hdp_flush(void) {}
+#define KFD_ALLOC_BENCH_DATA 0xB0000001ULL
+#endif
 
 #define KFD_ALLOC_GTT_COHERENT 0xA6000002ULL
 #define KFD_ALLOC_GTT_EXEC     0xE6000002ULL
@@ -61,7 +81,7 @@ static void *load_kernel_bin(const char *path) {
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
     if (sz < 260) { fprintf(stderr, "FAIL: %s too small (%ld)\n", path, sz); exit(2); }
-    size_t alloc_sz = ((size_t)sz + 4095u) & ~4095u;
+    size_t alloc_sz = ((size_t)sz + 4096u + 4095u) & ~4095u;
     void *va = kfd_alloc(alloc_sz, KFD_ALLOC_GTT_EXEC);
     if (!va) { fprintf(stderr, "FAIL: kfd_alloc exec for %s\n", path); exit(2); }
     memset(va, 0, alloc_sz);
@@ -285,10 +305,10 @@ static void run_t3_l2(GpuCtx *ctx, const char *dir, const char *tag, uint32_t po
     ka[18] = 0u;
     ka[19] = IDX_WSC_U32;
     uint32_t sc_wgs = (seen + 255u) / 256u;
-    check_dispatch(kfd_dispatch(ctx->k_idx, ka, sc_wgs * 256u, 256u, 16512u), "t3_idx_score");
+    check_dispatch(kfd_dispatch(ctx->k_idx, ka, sc_wgs * 256u, 256u, 16384u), "t3_idx_score");
 
     ka[17] = 2u; // mode = 2 (radix top-K)
-    check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16512u), "t3_idx_topk");
+    check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16384u), "t3_idx_topk");
 
     // 4. CSA attention
     memset(ka, 0, 96);
@@ -414,11 +434,11 @@ static void run_t4_t5_l20_l24(GpuCtx *ctx, const char *dir, const char *tag, uin
     ka[17] = 0u;
     ka[18] = 0u;
     ka[19] = IDX_WSC_U32;
-    check_dispatch(kfd_dispatch(ctx->k_idx, ka, ((seen + 255u) / 256u) * 256u, 256u, 16512u), "t4_l20_score");
+    check_dispatch(kfd_dispatch(ctx->k_idx, ka, ((seen + 255u) / 256u) * 256u, 256u, 16384u), "t4_l20_score");
 
     // 4. L20 top-512 keys
     ka[17] = 2u;
-    check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16512u), "t4_l20_topk");
+    check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16384u), "t4_l20_topk");
 
     // 5. L20 top-2048 candidate blocks (input = bmax, flags = 1 drop -INF)
     *(uint64_t *)(ka + 0)  = (uint64_t)(uintptr_t)bmax;
@@ -427,7 +447,7 @@ static void run_t4_t5_l20_l24(GpuCtx *ctx, const char *dir, const char *tag, uin
     ka[16] = CAND_BLOCKS;
     ka[17] = 2u;
     ka[18] = 1u; // drop -INF
-    check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16512u), "t4_l20_cand");
+    check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16384u), "t4_l20_cand");
 
     // 6. L20 CSA attention
     memset(ka, 0, 96);
@@ -509,11 +529,11 @@ static void run_t4_t5_l20_l24(GpuCtx *ctx, const char *dir, const char *tag, uin
         ka[17] = 1u; // mode = 1 (gather score)
         ka[18] = 3u; // flags = 3 (drop -INF + remap via cand_out)
         ka[19] = IDX_WSC_U32;
-        check_dispatch(kfd_dispatch(ctx->k_idx, ka, (n_gslots / 256u) * 256u, 256u, 16512u), "t5_l24_gather");
+        check_dispatch(kfd_dispatch(ctx->k_idx, ka, (n_gslots / 256u) * 256u, 256u, 16384u), "t5_l24_gather");
 
         // Radix top-512 with remap (mode=2, flags=3)
         ka[17] = 2u;
-        check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16512u), "t5_l24_topk");
+        check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16384u), "t5_l24_topk");
 
         // CSA attention
         memset(ka, 0, 96);
@@ -550,7 +570,7 @@ static void run_t6_ties(GpuCtx *ctx, const char *dir) {
     ka[16] = IDX_TOPK;
     ka[17] = 2u; // radix top-K
     ka[18] = 0u;
-    check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16512u), "t6_ties");
+    check_dispatch(kfd_dispatch(ctx->k_idx, ka, 256u, 256u, 16384u), "t6_ties");
     write_bin(dir, "t6_tie_gpu.bin", out, IDX_TOPK * 4u);
 }
 
@@ -659,12 +679,101 @@ static void run_t7_prefill_olora(GpuCtx *ctx, const char *dir, float *freqs_yarn
     write_bin(dir, "t7_olora_m2_gpu.bin", olora_m2, n_tok * O_GROUPS * O_LORA * 4u);
 }
 
+static void *bmem_alloc(uint8_t *base, size_t *off, size_t n) {
+    size_t a = (n + 255u) & ~255u;
+    void *p = base + *off;
+    *off += a;
+    return p;
+}
+
+static void run_bench_idx(GpuCtx *ctx, const char *dir, const char *orig_idx_path) {
+    void *k_orig = load_kernel_bin(orig_idx_path);
+    uint32_t seen = 20001u;
+    uint32_t n_blocks = (seen + CAND_BS - 1u) / CAND_BS;
+    uint32_t n_gslots = CAND_BLOCKS * CAND_BS;
+
+    size_t bcap = 32ULL << 20;
+    uint8_t *bmem = (uint8_t *)kfd_alloc(bcap, KFD_ALLOC_BENCH_DATA);
+    if (!bmem) { fprintf(stderr, "FAIL: kfd_alloc bench mem failed\n"); exit(4); }
+    size_t boff = 0;
+
+    float *iq      = (float *)bmem_alloc(bmem, &boff, IDX_HEADS * IDX_HEAD_DIM * 4u);
+    float *iw      = (float *)bmem_alloc(bmem, &boff, IDX_HEADS * 4u);
+    uint16_t *ik   = (uint16_t *)bmem_alloc(bmem, &boff, (size_t)seen * IDX_HEAD_DIM * 2u);
+    float *scores  = (float *)bmem_alloc(bmem, &boff, (size_t)seen * 4u);
+    float *bmax    = (float *)bmem_alloc(bmem, &boff, (size_t)n_blocks * 4u);
+    int32_t *cand  = (int32_t *)bmem_alloc(bmem, &boff, CAND_BLOCKS * 4u);
+    ctx->gtt_off = 0;
+    uint32_t *ka_m0 = (uint32_t *)arena_alloc(ctx, 128u);
+    uint32_t *ka_m1 = (uint32_t *)arena_alloc(ctx, 128u);
+
+    read_bin(dir, "t4b_l20_pos20000_idx_q_ref.bin", iq, IDX_HEADS * IDX_HEAD_DIM * 4u);
+    read_bin(dir, "t4b_l20_pos20000_idx_w.bin", iw, IDX_HEADS * 4u);
+    read_bin(dir, "t4b_l20_pos20000_idx_k_ref.bin", ik, (size_t)seen * IDX_HEAD_DIM * 2u);
+    read_bin(dir, "t4b_l20_pos20000_cand_ref.bin", cand, CAND_BLOCKS * 4u);
+    dsv41_hdp_flush();
+
+    memset(ka_m0, 0, 96);
+    *(uint64_t *)(ka_m0 + 0)  = (uint64_t)(uintptr_t)scores;
+    *(uint64_t *)(ka_m0 + 2)  = (uint64_t)(uintptr_t)iq;
+    *(uint64_t *)(ka_m0 + 4)  = (uint64_t)(uintptr_t)ik;
+    *(uint64_t *)(ka_m0 + 6)  = (uint64_t)(uintptr_t)iw;
+    *(uint64_t *)(ka_m0 + 10) = (uint64_t)(uintptr_t)bmax;
+    ka_m0[14] = seen; ka_m0[15] = seen; ka_m0[17] = 0u; ka_m0[19] = IDX_WSC_U32;
+
+    memset(ka_m1, 0, 96);
+    *(uint64_t *)(ka_m1 + 0) = (uint64_t)(uintptr_t)scores;
+    *(uint64_t *)(ka_m1 + 2) = (uint64_t)(uintptr_t)iq;
+    *(uint64_t *)(ka_m1 + 4) = (uint64_t)(uintptr_t)ik;
+    *(uint64_t *)(ka_m1 + 6) = (uint64_t)(uintptr_t)iw;
+    *(uint64_t *)(ka_m1 + 8) = (uint64_t)(uintptr_t)cand;
+    ka_m1[14] = seen; ka_m1[15] = n_gslots; ka_m1[17] = 1u; ka_m1[19] = IDX_WSC_U32;
+
+    const int ITERS = 64;
+    const int order[4] = {0, 1, 1, 0};
+    const uint32_t grids[2] = {((seen + 255u) / 256u) * 256u, (n_gslots / 256u) * 256u};
+    void *kas[2] = {ka_m0, ka_m1};
+    const char *names[2] = {"mode0(seen=20001,+bmax)", "mode1(gather=16384)"};
+
+    printf("\n--- Indexer Score Benchmark (ABBA, %d back-to-back calls) ---\n", ITERS);
+    for (int m = 0; m < 2; m++) {
+        for (int i = 0; i < 64; i++) kfd_enqueue(k_orig, kas[m], grids[m], 256u, 16512u, 1u);
+        check_dispatch(kfd_sync(), "idx_warm_orig");
+        for (int i = 0; i < 64; i++) kfd_enqueue(ctx->k_idx, kas[m], grids[m], 256u, 16384u, 1u);
+        check_dispatch(kfd_sync(), "idx_warm_opt");
+
+        double orig_sum = 0.0, opt_sum = 0.0;
+        for (int oi = 0; oi < 4; oi++) {
+            for (int r = 0; r < 3; r++) {
+                double t0 = now_us();
+                if (order[oi] == 0) {
+                    for (int i = 0; i < ITERS; i++)
+                        kfd_enqueue(k_orig, kas[m], grids[m], 256u, 16512u, 1u);
+                    check_dispatch(kfd_sync(), "idx_orig");
+                    orig_sum += (now_us() - t0) / ITERS;
+                } else {
+                    for (int i = 0; i < ITERS; i++)
+                        kfd_enqueue(ctx->k_idx, kas[m], grids[m], 256u, 16384u, 1u);
+                    check_dispatch(kfd_sync(), "idx_opt");
+                    opt_sum += (now_us() - t0) / ITERS;
+                }
+            }
+        }
+        double orig_us = orig_sum / 6.0;
+        double opt_us  = opt_sum / 6.0;
+        printf("  [BENCH %-24s] orig(16512B)=%.2f us | opt(16384B)=%.2f us | speedup=%.2fx\n",
+               names[m], orig_us, opt_us, orig_us / opt_us);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *kdir = "build/gfx1201";
     const char *dir = NULL;
+    const char *bench_idx_orig = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--kdir") == 0 && i + 1 < argc) kdir = argv[++i];
         else if (strcmp(argv[i], "--oracle-dir") == 0 && i + 1 < argc) dir = argv[++i];
+        else if (strcmp(argv[i], "--bench-idx") == 0 && i + 1 < argc) bench_idx_orig = argv[++i];
     }
     if (!dir) {
         fprintf(stderr, "Usage: %s --kdir <dir> --oracle-dir <dir>\n", argv[0]);
@@ -706,6 +815,7 @@ int main(int argc, char **argv) {
     run_t7_prefill_olora(&ctx, dir, freqs_yarn);
 
     printf("GPU_EXEC_ALL_OK: executed all 7 DeepSeek-V4.1 attention suites into %s\n", dir);
+    if (bench_idx_orig) run_bench_idx(&ctx, dir, bench_idx_orig);
     kfd_fini();
     return 0;
 }

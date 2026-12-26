@@ -2111,10 +2111,24 @@ dsv41_index_cb:
     call st_startswith
     test eax, eax
     jz .cb_chk_vision
+    cmp dword [rsp], DSV41_SHARD_MTP_TRUNK
+    je .cb_mtp_parse
+    cmp dword [rsp], DSV41_SHARD_MTP_EXPERT
+    je .cb_mtp_parse
+    cmp dword [rsp], DSV41_SHARD_AUTO
+    je .cb_mtp_parse
     inc dword [rbx + Dsv41PackIndex.globals + Dsv41Globals.mtp_skipped_count]
     mov rax, [r14 + StTensorRef.byte_len]
     add [rbx + Dsv41PackIndex.globals + Dsv41Globals.mtp_skipped_bytes], rax
     xor eax, eax
+    jmp .cb_ret
+.cb_mtp_parse:
+    mov rdi, rbx
+    mov rsi, r12
+    mov rdx, r13
+    mov rcx, r14
+    mov r8, r15
+    call dsv41_handle_mtp_key
     jmp .cb_ret
 
 .cb_chk_vision:
@@ -2793,9 +2807,57 @@ dsv41_scan_pack_dir:
     mov ecx, DSV41_SHARD_ENGRAM
     call dsv41_index_shard
     test eax, eax
-    jns .spd_fin
+    jns .spd_mtp_trunks
     cmp eax, DSV41_ERR_OPEN
     jne .spd_ret
+
+.spd_mtp_trunks:
+    ; 6. model-mtp-trunk-0..2.safetensors (file_idx = 83 + S)
+    xor r13d, r13d
+.spd_mt_lp:
+    cmp r13d, DSV41_N_MTP
+    jae .spd_mtp_experts
+    lea rdi, [rsp]
+    mov rsi, r12
+    lea rdx, [str_pfx_mtp_trunk]
+    mov ecx, r13d
+    call st_join_1digit_path
+    mov rdi, rbx
+    lea rsi, [rsp]
+    lea edx, [r13d + 83]
+    mov ecx, DSV41_SHARD_MTP_TRUNK
+    call dsv41_index_shard
+    test eax, eax
+    jns .spd_mt_nxt
+    cmp eax, DSV41_ERR_OPEN
+    jne .spd_ret
+.spd_mt_nxt:
+    inc r13d
+    jmp .spd_mt_lp
+
+.spd_mtp_experts:
+    ; 7. model-mtp-0..2.safetensors (file_idx = 86 + S)
+    xor r13d, r13d
+.spd_me_lp:
+    cmp r13d, DSV41_N_MTP
+    jae .spd_fin
+    lea rdi, [rsp]
+    mov rsi, r12
+    lea rdx, [str_pfx_mtp_exp]
+    mov ecx, r13d
+    call st_join_1digit_path
+    mov rdi, rbx
+    lea rsi, [rsp]
+    lea edx, [r13d + 86]
+    mov ecx, DSV41_SHARD_MTP_EXPERT
+    call dsv41_index_shard
+    test eax, eax
+    jns .spd_me_nxt
+    cmp eax, DSV41_ERR_OPEN
+    jne .spd_ret
+.spd_me_nxt:
+    inc r13d
+    jmp .spd_me_lp
 
 .spd_fin:
     mov rdi, rbx
@@ -2812,6 +2874,422 @@ dsv41_scan_pack_dir:
     pop r12
     pop rbx
     pop rbp
+    ret
+
+; ============================================================================
+; Internal: st_join_1digit_path(dst [rdi], dir [rsi], pfx [rdx], idx [ecx])
+; Builds "<dir>/<pfx><0..9>.safetensors"
+; ============================================================================
+st_join_1digit_path:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12d, ecx
+    call st_join_path
+    mov rdi, rbx
+    xor ecx, ecx
+.s1_end:
+    cmp byte [rdi + rcx], 0
+    je .s1_dig
+    inc ecx
+    jmp .s1_end
+.s1_dig:
+    mov al, r12b
+    add al, '0'
+    mov [rdi + rcx], al
+    inc ecx
+    lea rsi, [str_dot_st]
+    xor r8d, r8d
+.s1_ext:
+    mov al, [rsi + r8]
+    mov [rdi + rcx], al
+    test al, al
+    jz .s1_done
+    inc ecx
+    inc r8d
+    jmp .s1_ext
+.s1_done:
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: dsv41_handle_mtp_key(idx [rdi], key [rsi], key_len [rdx],
+;                                ref [rcx], info [r8]) -> i32
+; Parses mtp.<S>.<suffix> for DSpark trunk, head/markov/conf, and 128-expert
+; PAIR1 switch_mlp shards into idx->dspark.
+; ============================================================================
+dsv41_handle_mtp_key:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov rbx, rdi                    ; idx
+    mov r12, rsi                    ; key
+    mov r13, rdx                    ; key_len
+    mov r14, rcx                    ; ref
+    mov [rsp + 24], r8              ; info
+
+    ; Skip "mtp." (4)
+    add r12, 4
+    sub r13, 4
+    mov rdi, r12
+    mov rsi, r13
+    mov dl, '.'
+    lea rcx, [rsp + 0]
+    call st_parse_dec_until
+    test rax, rax
+    jz .mk_ok
+    add r12, rax
+    sub r13, rax
+    mov rax, [rsp + 0]
+    cmp rax, DSV41_N_MTP
+    jae .mk_err_geo
+    mov [rsp + 8], eax              ; S (0..2)
+
+    ; r15 = &idx->dspark.stages[S]
+    imul rax, rax, Dsv41Layer_size
+    lea r15, [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.stages + rax]
+
+    ; Check if routed expert key: "mlp.switch_mlp." (15)
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_mlp_switch]
+    mov ecx, 15
+    call st_startswith
+    test eax, eax
+    jnz .mk_expert
+
+    ; Trunk / head / markov / confidence key
+    mov ecx, [rsp + 8]
+    mov eax, 1
+    shl eax, cl
+    or [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.loaded_mtp_trunk_mask], eax
+    mov rax, [r14 + StTensorRef.byte_len]
+    add [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.total_mtp_trunk_bytes], rax
+
+    ; Special DSpark keys on stage 0 / stage 2
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_mtp_main_proj]
+    mov ecx, 10
+    call st_startswith
+    test eax, eax
+    jz .mk_chk_mnorm
+    lea rdi, [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.main_proj]
+    lea rsi, [r12 + 10]
+    lea rdx, [r13 - 10]
+    mov rcx, r14
+    call dsv41_fill_lin
+    jmp .mk_ret
+
+.mk_chk_mnorm:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_mtp_main_norm]
+    mov ecx, 16
+    call st_streq
+    test eax, eax
+    jz .mk_chk_fnorm
+    lea rdi, [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.main_norm]
+    mov rsi, r14
+    call dsv41_fill_dense
+    jmp .mk_ok
+
+.mk_chk_fnorm:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_norm_weight]
+    mov ecx, 11
+    call st_streq
+    test eax, eax
+    jz .mk_chk_m_emb
+    lea rdi, [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.final_norm]
+    mov rsi, r14
+    call dsv41_fill_dense
+    jmp .mk_ok
+
+.mk_chk_m_emb:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_mtp_mk_emb]
+    mov ecx, 24
+    call st_streq
+    test eax, eax
+    jz .mk_chk_m_head
+    lea rdi, [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.markov_embed]
+    mov rsi, r14
+    call dsv41_fill_dense
+    jmp .mk_ok
+
+.mk_chk_m_head:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_mtp_mk_head]
+    mov ecx, 23
+    call st_streq
+    test eax, eax
+    jz .mk_chk_conf
+    lea rdi, [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.markov_head]
+    mov rsi, r14
+    call dsv41_fill_dense
+    jmp .mk_ok
+
+.mk_chk_conf:
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_mtp_conf]
+    mov ecx, 27
+    call st_streq
+    test eax, eax
+    jz .mk_stage_dense
+    lea rdi, [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.conf_proj]
+    mov rsi, r14
+    call dsv41_fill_dense
+    jmp .mk_ok
+
+.mk_stage_dense:
+    ; Reuse tbl_dense_suffixes into r15 (Dsv41Layer)
+    lea r8, [tbl_dense_suffixes]
+    mov [rsp + 16], r8
+.mk_dlp:
+    mov r8, [rsp + 16]
+    movsxd rdx, dword [r8 + 0]
+    test rdx, rdx
+    jz .mk_stage_lin
+    lea rax, [tbl_dense_suffixes]
+    add rdx, rax
+    mov ecx, [r8 + 4]
+    mov rdi, r12
+    mov rsi, r13
+    call st_streq
+    test eax, eax
+    jnz .mk_match_d
+    add qword [rsp + 16], 16
+    jmp .mk_dlp
+.mk_match_d:
+    mov r8, [rsp + 16]
+    mov eax, [r8 + 8]
+    lea rdi, [r15 + rax]
+    mov rsi, r14
+    call dsv41_fill_dense
+    jmp .mk_ok
+
+.mk_stage_lin:
+    lea r8, [tbl_lin_prefixes]
+    mov [rsp + 16], r8
+.mk_llp:
+    mov r8, [rsp + 16]
+    movsxd rdx, dword [r8 + 0]
+    test rdx, rdx
+    jz .mk_ok
+    lea rax, [tbl_lin_prefixes]
+    add rdx, rax
+    mov ecx, [r8 + 4]
+    mov rdi, r12
+    mov rsi, r13
+    call st_startswith
+    test eax, eax
+    jnz .mk_match_l
+    add qword [rsp + 16], 16
+    jmp .mk_llp
+.mk_match_l:
+    mov r8, [rsp + 16]
+    mov ecx, [r8 + 4]
+    mov eax, [r8 + 8]
+    lea rdi, [r15 + rax]
+    lea rsi, [r12 + rcx]
+    mov rdx, r13
+    sub rdx, rcx
+    mov rcx, r14
+    call dsv41_fill_lin
+    jmp .mk_ret
+
+.mk_expert:
+    ; Parse mlp.switch_mlp.<gate|up|down>_proj.g0.<trellis_pm|suh|svh>
+    add r12, 15
+    sub r13, 15
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_gate_proj_dot]
+    mov ecx, 10
+    call st_startswith
+    test eax, eax
+    jnz .mke_p0
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_up_proj_dot]
+    mov ecx, 8
+    call st_startswith
+    test eax, eax
+    jnz .mke_p1
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_down_proj_dot]
+    mov ecx, 10
+    call st_startswith
+    test eax, eax
+    jz .mk_ok
+    mov dword [rsp + 40], 2
+    add r12, 10
+    sub r13, 10
+    jmp .mke_grp
+.mke_p0:
+    mov dword [rsp + 40], 0
+    add r12, 10
+    sub r13, 10
+    jmp .mke_grp
+.mke_p1:
+    mov dword [rsp + 40], 1
+    add r12, 8
+    sub r13, 8
+
+.mke_grp:
+    ; Expect "g<G>." (currently g0)
+    cmp r13, 3
+    jb .mk_err_geo
+    cmp byte [r12], 'g'
+    jne .mk_err_geo
+    inc r12
+    dec r13
+    mov rdi, r12
+    mov rsi, r13
+    mov dl, '.'
+    lea rcx, [rsp + 32]
+    call st_parse_dec_until
+    test rax, rax
+    jz .mk_err_geo
+    add r12, rax
+    sub r13, rax
+    cmp qword [rsp + 32], 0
+    jne .mk_err_geo
+
+    mov ecx, [rsp + 8]
+    mov eax, 1
+    shl eax, cl
+    or [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.loaded_mtp_expert_mask], eax
+    mov rax, [r14 + StTensorRef.byte_len]
+    add [rbx + Dsv41PackIndex.dspark + Dsv41DsparkIndex.total_mtp_expert_bytes], rax
+
+    mov dword [r15 + Dsv41Layer.n_rate_groups], 1
+    mov dword [r15 + Dsv41Layer.total_experts], DSV41_DSPARK_EXPERTS
+    lea rdx, [r15 + Dsv41Layer.rate_groups]
+    mov [rsp + 16], rdx             ; rg0*
+    mov word [rdx + Dsv41RateGroup.expert_start], 0
+    mov word [rdx + Dsv41RateGroup.expert_count], DSV41_DSPARK_EXPERTS
+
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_trellis_pm]
+    mov ecx, 10
+    call st_streq
+    test eax, eax
+    jnz .mke_tr
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_suh]
+    mov ecx, 3
+    call st_streq
+    test eax, eax
+    jnz .mke_suh
+    mov rdi, r12
+    mov rsi, r13
+    lea rdx, [str_svh]
+    mov ecx, 3
+    call st_streq
+    test eax, eax
+    jnz .mke_svh
+    jmp .mk_ok
+
+.mke_tr:
+    mov rdx, [rsp + 16]
+    mov rcx, [r14 + StTensorRef.shape + 32] ; rate_n (32)
+    mov rax, [r14 + StTensorRef.file_off]
+    mov r8,  [r14 + StTensorRef.byte_len]
+    mov r9d, [rsp + 40]
+    cmp r9d, 0
+    je .mke_tg
+    cmp r9d, 1
+    je .mke_tu
+    mov [rdx + Dsv41RateGroup.dn_tr_off], rax
+    mov [rdx + Dsv41RateGroup.dn_tr_len], r8
+    mov [rdx + Dsv41RateGroup.n_dn], cx
+    or word [rdx + Dsv41RateGroup.flags], RG_F_DN_TR
+    jmp .mk_ok
+.mke_tg:
+    mov [rdx + Dsv41RateGroup.gate_tr_off], rax
+    mov [rdx + Dsv41RateGroup.gate_tr_len], r8
+    mov [rdx + Dsv41RateGroup.n_gate], cx
+    or word [rdx + Dsv41RateGroup.flags], RG_F_GATE_TR
+    jmp .mk_ok
+.mke_tu:
+    mov [rdx + Dsv41RateGroup.up_tr_off], rax
+    mov [rdx + Dsv41RateGroup.up_tr_len], r8
+    mov [rdx + Dsv41RateGroup.n_up], cx
+    or word [rdx + Dsv41RateGroup.flags], RG_F_UP_TR
+    jmp .mk_ok
+
+.mke_suh:
+    mov rdx, [rsp + 16]
+    mov rax, [r14 + StTensorRef.file_off]
+    mov r8,  [r14 + StTensorRef.byte_len]
+    mov r9d, [rsp + 40]
+    cmp r9d, 0
+    je .mke_sg
+    cmp r9d, 1
+    je .mke_su
+    mov [rdx + Dsv41RateGroup.dn_suh_off], rax
+    mov [rdx + Dsv41RateGroup.dn_suh_len], r8d
+    or word [rdx + Dsv41RateGroup.flags], RG_F_DN_SUH
+    jmp .mk_ok
+.mke_sg:
+    mov [rdx + Dsv41RateGroup.gate_suh_off], rax
+    mov [rdx + Dsv41RateGroup.gate_suh_len], r8d
+    or word [rdx + Dsv41RateGroup.flags], RG_F_GATE_SUH
+    jmp .mk_ok
+.mke_su:
+    mov [rdx + Dsv41RateGroup.up_suh_off], rax
+    mov [rdx + Dsv41RateGroup.up_suh_len], r8d
+    or word [rdx + Dsv41RateGroup.flags], RG_F_UP_SUH
+    jmp .mk_ok
+
+.mke_svh:
+    mov rdx, [rsp + 16]
+    mov rax, [r14 + StTensorRef.file_off]
+    mov r8,  [r14 + StTensorRef.byte_len]
+    mov r9d, [rsp + 40]
+    cmp r9d, 0
+    je .mke_vg
+    cmp r9d, 1
+    je .mke_vu
+    mov [rdx + Dsv41RateGroup.dn_svh_off], rax
+    mov [rdx + Dsv41RateGroup.dn_svh_len], r8d
+    or word [rdx + Dsv41RateGroup.flags], RG_F_DN_SVH
+    jmp .mk_ok
+.mke_vg:
+    mov [rdx + Dsv41RateGroup.gate_svh_off], rax
+    mov [rdx + Dsv41RateGroup.gate_svh_len], r8d
+    or word [rdx + Dsv41RateGroup.flags], RG_F_GATE_SVH
+    jmp .mk_ok
+.mke_vu:
+    mov [rdx + Dsv41RateGroup.up_svh_off], rax
+    mov [rdx + Dsv41RateGroup.up_svh_len], r8d
+    or word [rdx + Dsv41RateGroup.flags], RG_F_UP_SVH
+
+.mk_ok:
+    xor eax, eax
+    jmp .mk_ret
+.mk_err_geo:
+    mov eax, DSV41_ERR_GEOMETRY
+.mk_ret:
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; ============================================================================
@@ -2864,6 +3342,13 @@ str_pfx_layer:      db "model-layer-", 0
 str_dot_st:         db ".safetensors", 0
 str_fn_engram0:     db "engram-model-00047-of-00048.safetensors", 0
 str_fn_engram1:     db "engram-model-00048-of-00048.safetensors", 0
+str_pfx_mtp_trunk:  db "model-mtp-trunk-", 0
+str_pfx_mtp_exp:    db "model-mtp-", 0
+str_mtp_main_proj:  db "main_proj."
+str_mtp_main_norm:  db "main_norm.weight"
+str_mtp_mk_emb:     db "markov_head.embed.weight"
+str_mtp_mk_head:    db "markov_head.head.weight"
+str_mtp_conf:       db "confidence_head.proj.weight"
 
 ; Dense suffix strings
 s_attn_norm:        db "attn_norm.weight"

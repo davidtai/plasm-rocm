@@ -71,14 +71,14 @@ Norm weights (`q_norm[1280]`, `kv_norm[512]`, `comp_norm[512]`, `idx_k_norm[128]
 
 ## Kernel 2: `k_dsv41_index_score_topk`
 
-- **VGPRs:** 64 | **LDS:** 16512 B | **Kernarg:** 96 B
+- **VGPRs:** 64 | **LDS:** 16384 B | **Kernarg:** 96 B
 - **Modes:**
-  - `mode = 0`: Direct scan over `[0, seen)` keys (`idx_q` cached in 16 KiB LDS). If `block_max_out != NULL` (L20), also computes 8-key block maxima via DPP and pins block `(seen - 1) >> 3` to `+INF`.
-    - Launch: `block_x = 256`, `grid_x = ceil(seen / 256) * 256`, `lds = 16512`.
+  - `mode = 0`: Direct scan over `[0, seen)` keys (wave-private 2 KiB swizzled LDS for coalesced 64B `idx_k` staging; `idx_q` and `idx_w` loaded via SMEM `s_load_b256`). If `block_max_out != NULL` (L20), also computes 8-key block maxima via DPP and pins block `(seen - 1) >> 3` to `+INF`.
+    - Launch: `block_x = 256`, `grid_x = ceil(seen / 256) * 256`, `lds = 16384`.
   - `mode = 1`: Candidate-block gather scan (L24/28/32/36) over `n_items = n_cand_blocks * 8` slots using `cand_blocks_in`.
-    - Launch: `block_x = 256`, `grid_x = ceil(n_items / 256) * 256`, `lds = 16512`.
+    - Launch: `block_x = 256`, `grid_x = ceil(n_items / 256) * 256`, `lds = 16384`.
   - `mode = 2`: Exact 8+8+8+8 radix top-K selector (`sushi_float_key_nan_high`, lower index wins ties, ascending output, `-1` pad when `n_items < topk_k`).
-    - Launch: `block_x = 256`, `grid_x = 256`, `lds = 16512`.
+    - Launch: `block_x = 256`, `grid_x = 256`, `lds = 16384` (uses 1280 B).
     - `flags`: bit 0 (`1`) maps `-INF` entries to `-1`; bit 1 (`2`) remaps local gather slot `s` to `cand_blocks_in[s >> 3] * 8 + (s & 7)` (`-1` if `< 0` or `>= seen`).
 
 | Offset | Type | Field | Description |

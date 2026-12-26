@@ -22,32 +22,42 @@
 ;   +0x50..0x5F: reserved
 ;
 ; Launch:
-;   mode 0/1: block_x=256, grid_x=ceil(n_items/256)*256, lds=16512
-;   mode 2:   block_x=256, grid_x=256, lds=16512 (uses 1280B)
+;   mode 0/1: block_x=256, grid_x=ceil(n_items/256)*256, lds=16384
+;   mode 2:   block_x=256, grid_x=256, lds=16384 (uses 1280B)
 ; VGPRs: 64 (v0..v63)
 ; ============================================================================
 bits 64
 %include "rdna4_gfx12.inc"
 %include "dsv41_attn_isa.inc"
 
-RDNA4_KERNEL_DESC 256, 96, 16512, 64, 0, 0x80
+RDNA4_KERNEL_DESC 256, 96, 16384, 64, 0, 0x80
 times (256 - 64) db 0
 
-; Accumulate 1 channel k_val (v_k) against all 32 heads in LDS qs[h*512 + v_joff]
-; into dots v32..v63. Uses v17..v20 as 4-wide LDS load staging.
-%macro IDX_DOT_1CH 2                                ; v_k, v_joff
-%assign _h 0
+; DS 128-bit vector load (vdst[0..3], vaddr, offset16)
+%macro IDX_DS_LOAD_B128 3
+    dd (0xDBFC0000 | ((%3) & 0xFFFF))
+    dd ((((%1) & 0xFF) << 24) | ((%2) & 0xFF))
+%endmacro
+
+; Accumulate 8 dims (v8..v15) against 8 heads loaded in SGPRs s[32:95]
+%macro IDX_DOT_8H_8D 1                              ; hbase (0, 8, 16, 24)
+%assign _g 0
 %rep 8
-    R4_DS_LOAD_B32       17, %2, ((_h*4 + 0) * 512)
-    R4_DS_LOAD_B32       18, %2, ((_h*4 + 1) * 512)
-    R4_DS_LOAD_B32       19, %2, ((_h*4 + 2) * 512)
-    R4_DS_LOAD_B32       20, %2, ((_h*4 + 3) * 512)
-    R4_S_WAIT_DSCNT      0
-    R4_V_FMAC_F32_E32    (32 + _h*4 + 0), R_VSRC(17), %1
-    R4_V_FMAC_F32_E32    (32 + _h*4 + 1), R_VSRC(18), %1
-    R4_V_FMAC_F32_E32    (32 + _h*4 + 2), R_VSRC(19), %1
-    R4_V_FMAC_F32_E32    (32 + _h*4 + 3), R_VSRC(20), %1
-%assign _h (_h + 1)
+    R4_S_LOAD_B256       (32 + _g*8), 6, ((%1 + _g) * 512)
+%assign _g (_g + 1)
+%endrep
+    R4_S_WAIT_KMCNT      0
+%assign _d 0
+%rep 8
+    R4_V_FMAC_F32_E32    (32 + %1 + 0), (32 + 0*8 + _d), (8 + _d)
+    R4_V_FMAC_F32_E32    (32 + %1 + 1), (32 + 1*8 + _d), (8 + _d)
+    R4_V_FMAC_F32_E32    (32 + %1 + 2), (32 + 2*8 + _d), (8 + _d)
+    R4_V_FMAC_F32_E32    (32 + %1 + 3), (32 + 3*8 + _d), (8 + _d)
+    R4_V_FMAC_F32_E32    (32 + %1 + 4), (32 + 4*8 + _d), (8 + _d)
+    R4_V_FMAC_F32_E32    (32 + %1 + 5), (32 + 5*8 + _d), (8 + _d)
+    R4_V_FMAC_F32_E32    (32 + %1 + 6), (32 + 6*8 + _d), (8 + _d)
+    R4_V_FMAC_F32_E32    (32 + %1 + 7), (32 + 7*8 + _d), (8 + _d)
+%assign _d (_d + 1)
 %endrep
 %endmacro
 
@@ -67,44 +77,6 @@ times (256 - 64) db 0
 ; MODE 0 (Direct) & MODE 1 (Candidate-Block Gather) Indexer Scorer
 ; ============================================================================
 .score_entry:
-    ; Cooperatively load idx_q[32, 128] (16384B) into LDS[0..16383]
-    ; 256 threads x 4 iterations x 16B = 16384B
-    R4_S_MOV_B32         24, 6                      ; q_ptr_lo
-    R4_S_MOV_B32         25, 7                      ; q_ptr_hi
-    R4_S_MOV_B32_LIT     26, 4096                   ; step = 4096B
-    R4_S_MOV_B32         27, R_IMM(0)               ; lds_base = 0
-    R4_S_MOV_B32         28, R_IMM(4)               ; 4 iters
-    R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0             ; v3 = tid * 16
-.ld_q_lp:
-    R4_GLOBAL_LOAD_B128  4, 3, 24, 0
-    R4_V_ADD_NC_U32_E32  8, 27, 3                   ; lds_addr = lds_base + tid*16
-    R4_S_WAIT_LOADCNT    0
-    R4_DS_STORE_B32      8, 4, 0
-    R4_DS_STORE_B32      8, 5, 4
-    R4_DS_STORE_B32      8, 6, 8
-    R4_DS_STORE_B32      8, 7, 12
-    R4_S_ADD_CO_U32      24, 24, 26
-    R4_S_ADD_CO_CI_U32   25, 25, R_IMM(0)
-    R4_S_ADD_CO_U32      27, 27, 26
-    R4_S_SUB_CO_U32      28, 28, R_IMM(1)
-    R4_S_CMP_EQ_U32      28, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .ld_q_lp
-
-    ; Threads 0..31 load idx_w[0..31] * wscale into LDS[16384..16511]
-    R4_V_CMP_GT_U32_E32  R_IMM(32), 0               ; vcc = (32 > tid)
-    R4_S_AND_SAVEEXEC_B32 29, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .ld_w_skip
-    R4_V_LSHLREV_B32_E32 4, R_IMM(2), 0             ; tid * 4
-    R4_GLOBAL_LOAD_B32   5, 4, 10, 0                ; idx_w[tid]
-    R4_S_WAIT_LOADCNT    0
-    R4_V_MUL_F32_E32     5, 23, 5                   ; w[tid] * wscale
-    R4_V_ADD_NC_U32_LIT  4, 16384, 4
-    R4_DS_STORE_B32      4, 5, 0
-    R4_S_WAIT_DSCNT      0
-.ld_w_skip:
-    R4_S_MOV_B32         S_EXEC_LO, 29
-    R4_S_BARRIER
-
     ; Compute slot = tgid * 256 + tid (v21), key_id (v22), valid (v23 = 1/0)
     R4_S_LSHL_B32        24, 2, R_IMM(8)            ; tgid * 256
     R4_V_ADD_NC_U32_E32  21, 24, 0                  ; v21 = slot
@@ -146,12 +118,11 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 29
 
 .resolve_done:
-    ; Initialize score = -INF (v24)
+    ; Initialize score = -INF (v24); skip wave if no lane is valid
     R4_V_MOV_B32_LIT     24, DSV41_NEG_INF
-    ; Only active lanes with valid != 0 run the 128-dim dot product
     R4_V_CMP_NE_U32_E32  R_IMM(0), 23
-    R4_S_AND_SAVEEXEC_B32 29, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .dot_skip
+    R4_S_CMP_EQ_U32      S_VCC_LO, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .dot_skip
 
     ; Zero dots[0..31] (v32..v63)
 %assign _h 0
@@ -160,54 +131,107 @@ times (256 - 64) db 0
 %assign _h (_h + 1)
 %endrep
 
-    ; key_byte_addr = key_id << 8 (256B per bf16[128] row)
-    R4_V_LSHLREV_B32_E32 25, R_IMM(8), 22           ; v25 = key_byte_addr
-    R4_V_MOV_B32_E32     16, R_IMM(0)               ; v16 = j_bytes = 0 (0..508)
-    R4_S_MOV_B32         28, R_IMM(16)              ; 16 chunks x 8 bf16s = 128 dims
-.dim_lp:
-    R4_GLOBAL_LOAD_B128  4, 25, 8, 0                ; v4..v7 = 8 packed bf16s
+    ; Precompute 4-lane-per-64B-cacheline coalesced addresses for 4 groups of 8 keys
+    ; q = lane >> 2 (0..7), f = lane & 3 (0..3)
+    R4_V_AND_B32_E32     16, R_IMM(3), 1            ; v16 = f (0..3)
+    R4_V_LSHLREV_B32_E32 17, R_IMM(4), 16           ; v17 = f * 16
+    R4_V_LSHRREV_B32_E32 18, R_IMM(2), 1            ; v18 = q (0..7)
+%assign _m 0
+%rep 4
+    R4_V_ADD_NC_U32_E32  19, R_IMM(_m * 8), 18      ; src_lane = m*8 + q
+    R4_V_LSHLREV_B32_E32 19, R_IMM(2), 19           ; src_lane * 4
+    R4_DS_BPERMUTE_B32   4, 19, 22                  ; key_id of m*8 + q
+    R4_DS_BPERMUTE_B32   5, 19, 23                  ; valid of m*8 + q
+    R4_S_WAIT_DSCNT      0
+    R4_V_LSHLREV_B32_E32 (25 + _m), R_IMM(8), 4     ; key_id * 256
+    R4_V_ADD_NC_U32_E32  (25 + _m), R_VSRC(25 + _m), 17 ; + f * 16
+    R4_V_CMP_NE_U32_E32  R_IMM(0), 5
+    R4_S_MOV_B32         (24 + _m), S_VCC_LO        ; s(24+m) = valid mask for group m
+%assign _m (_m + 1)
+%endrep
+
+    ; Wave-private 2048B LDS slice with XOR bank swizzle (wave*2048)
+    ; swz_f = (lane & 3) ^ ((lane >> 3) & 3)
+    R4_V_LSHRREV_B32_E32 30, R_IMM(1), 1            ; lane >> 1
+    R4_V_AND_B32_E32     30, R_IMM(3), 30           ; v30 = (lane >> 1) & 3 (read swizzle)
+    R4_V_LSHRREV_B32_E32 19, R_IMM(3), 1            ; lane >> 3
+    R4_V_AND_B32_E32     19, R_IMM(3), 19           ; (lane >> 3) & 3
+    R4_V_XOR_B32_E32     19, R_VSRC(16), 19         ; swz_f
+    R4_V_LSHLREV_B32_E32 19, R_IMM(4), 19           ; swz_f * 16
+    R4_V_LSHLREV_B32_E32 20, R_IMM(11), 2           ; wave * 2048
+    R4_V_LSHLREV_B32_E32 29, R_IMM(6), 1            ; lane * 64
+    R4_V_ADD_NC_U32_E32  29, R_VSRC(20), 29         ; v29 = wave*2048 + lane*64 (read base)
+    R4_V_LSHLREV_B32_E32 18, R_IMM(6), 18           ; q * 64
+    R4_V_ADD_NC_U32_E32  20, R_VSRC(20), 18         ; wave*2048 + q*64
+    R4_V_ADD_NC_U32_E32  20, R_VSRC(20), 19         ; v20 = store base (m*512 added via offset)
+
+    ; 4 outer passes x 64B (32 bf16 dims per pass) = 128 dims
+    R4_S_MOV_B32         28, R_IMM(4)
+.pass_lp:
+    ; Coalesced 64B cacheline loads for 4 groups of 8 keys -> v[4:19]
+%assign _m 0
+%rep 4
+    R4_S_AND_SAVEEXEC_B32 29, (24 + _m)
+    R4_GLOBAL_LOAD_B128  (4 + _m * 4), (25 + _m), 8, 0
+    R4_S_MOV_B32         S_EXEC_LO, 29
+    R4_V_ADD_NC_U32_E32  (25 + _m), R_IMM(64), (25 + _m)
+%assign _m (_m + 1)
+%endrep
     R4_S_WAIT_LOADCNT    0
+    R4_COLL_DS_STORE_B128 20, 4,  0
+    R4_COLL_DS_STORE_B128 20, 8,  512
+    R4_COLL_DS_STORE_B128 20, 12, 1024
+    R4_COLL_DS_STORE_B128 20, 16, 1536
+    R4_S_WAIT_DSCNT      0
+
+    ; 4 inner chunks x 8 bf16 dims = 32 dims
+    R4_S_MOV_B32         30, R_IMM(0)
+.chunk_lp:
+    R4_V_XOR_B32_E32     31, 30, 30                 ; c ^ ((lane >> 1) & 3)
+    R4_V_LSHLREV_B32_E32 31, R_IMM(4), 31           ; * 16
+    R4_V_ADD_NC_U32_E32  31, R_VSRC(29), 31         ; lds_read_addr
+    IDX_DS_LOAD_B128     4, 31, 0
+    R4_S_WAIT_DSCNT      0
     DSV41_UNPACK_BF16X2  8,  9,  4
     DSV41_UNPACK_BF16X2  10, 11, 5
     DSV41_UNPACK_BF16X2  12, 13, 6
     DSV41_UNPACK_BF16X2  14, 15, 7
 
-    IDX_DOT_1CH          8,  16
-    R4_V_ADD_NC_U32_E32  16, R_IMM(4), 16
-    IDX_DOT_1CH          9,  16
-    R4_V_ADD_NC_U32_E32  16, R_IMM(4), 16
-    IDX_DOT_1CH          10, 16
-    R4_V_ADD_NC_U32_E32  16, R_IMM(4), 16
-    IDX_DOT_1CH          11, 16
-    R4_V_ADD_NC_U32_E32  16, R_IMM(4), 16
-    IDX_DOT_1CH          12, 16
-    R4_V_ADD_NC_U32_E32  16, R_IMM(4), 16
-    IDX_DOT_1CH          13, 16
-    R4_V_ADD_NC_U32_E32  16, R_IMM(4), 16
-    IDX_DOT_1CH          14, 16
-    R4_V_ADD_NC_U32_E32  16, R_IMM(4), 16
-    IDX_DOT_1CH          15, 16
-    R4_V_ADD_NC_U32_E32  16, R_IMM(4), 16
+    IDX_DOT_8H_8D        0
+    IDX_DOT_8H_8D        8
+    IDX_DOT_8H_8D        16
+    IDX_DOT_8H_8D        24
 
-    R4_V_ADD_NC_U32_E32  25, R_IMM(16), 25          ; next 16 bytes of key
+    R4_S_ADD_CO_U32      6, 6, R_IMM(32)            ; idx_q += 8 f32s
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      30, 30, R_IMM(1)
+    R4_S_CMP_LT_U32      30, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .chunk_lp
+
     R4_S_SUB_CO_U32      28, 28, R_IMM(1)
     R4_S_CMP_EQ_U32      28, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .dim_lp
+    R4_S_CBRANCH_SCC0    .pass_lp
 
-    ; score = sum_{h=0..31} ws[h] * max(dots[h], 0.0f)
+    ; Load idx_w[0..31] into s[32:63] and sum ws[h] * max(dots[h], 0.0f) for valid lanes
+    R4_S_LOAD_B256       32, 10, 0
+    R4_S_LOAD_B256       40, 10, 32
+    R4_S_LOAD_B256       48, 10, 64
+    R4_S_LOAD_B256       56, 10, 96
+    R4_S_WAIT_KMCNT      0
+    R4_V_CMP_NE_U32_E32  R_IMM(0), 23
+    R4_S_AND_SAVEEXEC_B32 29, S_VCC_LO
     R4_V_MOV_B32_E32     24, R_IMM(0)               ; score = 0.0f
-    R4_V_MOV_B32_LIT     16, 16384                  ; LDS base of ws[0..31]
+    R4_V_MOV_B32_E32     17, 23                     ; v17 = wscale
 %assign _h 0
 %rep 32
-    R4_DS_LOAD_B32       17, 16, (_h * 4)
+    R4_V_MUL_F32_E32     18, (32 + _h), 17          ; ws[h] = idx_w[h] * wscale
     R4_V_MAX_NUM_F32_E32 (32 + _h), R_IMM(0), (32 + _h)
-    R4_S_WAIT_DSCNT      0
-    R4_V_FMAC_F32_E32    24, R_VSRC(17), (32 + _h)
+    R4_V_FMAC_F32_E32    24, R_VSRC(18), (32 + _h)
 %assign _h (_h + 1)
 %endrep
+    R4_S_MOV_B32         S_EXEC_LO, 29
 
 .dot_skip:
-    R4_S_MOV_B32         S_EXEC_LO, 29
 
     ; Write scores[slot] for slot < n_items
     R4_V_CMP_GT_U32_E32  19, 21                     ; vcc = (n_items > slot)

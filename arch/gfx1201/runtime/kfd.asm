@@ -936,7 +936,7 @@ kfd_init:
     mov qword [fence_seq],0
     mov dword [ring_stalled],0
     mov dword [batch_err],0
-    mov dword [flush_next],0
+    mov dword [flush_next],1    ; startup: one full SYS acquire (incl. I$) on first dispatch
     mov qword [last_desc_va],0
     mov dword [last_lds_bytes],0xFFFFFFFF
     mov dword [last_block_x],0
@@ -1276,10 +1276,12 @@ kfd_ring_reclaim:
 ;             -> rax (0 queued, -1 nothing queued)
 ; Direct PM4 compute dispatch into the ring with SH register caching.
 ;   barrier_flag:
-;     0 = NOBAR (zero flush/acquire)
-;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM PM4_GCR_BAR_GFX12: vector and scalar data caches)
-;     2 = SYS   (CS_PARTIAL_FLUSH + ACQUIRE_MEM PM4_GCR_SYS_GFX12: L2, metadata, L1, vector,
-;                scalar and instruction caches; the first dispatch of a batch gets the same acquire)
+;     0 = NOBAR    (zero flush/acquire)
+;     1 = BAR      (CS_PARTIAL_FLUSH if queued_disps > 0 + ACQUIRE_MEM PM4_GCR_BAR_GFX12)
+;     2 = SYS      (CS_PARTIAL_FLUSH if queued_disps > 0 + ACQUIRE_MEM PM4_GCR_SYS_GFX12:
+;                   L2, metadata, L1, vector, scalar and instruction caches)
+;     3 = GL2_ONLY (CS_PARTIAL_FLUSH if queued_disps > 0 + ACQUIRE_MEM PM4_GCR_GL2_ONLY:
+;                   data caches including GL2 without flushing the instruction cache)
 ;   Whatever the flag, a dispatch gets the SYS class when kfd_cache_flush_next asked for it.
 ; -1: the ring is full and a fence behind everything queued did not come back within
 ; kfd_sync's timeout. Nothing was written, and the batch stays failed until kfd_batch_reset
@@ -1379,25 +1381,41 @@ kfd_enqueue:
     call kfd_emit_ts
 .kp_nostart:
 
-    ; Barrier / Acquire logic
-    cmp dword [queued_disps],0
-    je .emit_sys_acq
+    ; Barrier / Acquire logic: honor flush_next first, then caller's barrier flag directly
     cmp dword [flush_next],0
-    jne .emit_sys_bar_acq       ; code changed since the last system acquire: this dispatch waits for one
-    cmp r9d,2
-    je .emit_sys_bar_acq
+    jne .emit_sys_chk_cs        ; code changed since the last system acquire: full SYS (with GLI_INV)
     test r9d,r9d
     jz .no_bar
+    cmp r9d,2
+    je .emit_sys_chk_cs
+    cmp r9d,3
+    je .emit_gl2_chk_cs
 
-    ; barrier_flag == 1: CS_PARTIAL_FLUSH + ACQUIRE_MEM(BAR)
+    ; barrier_flag == 1: agent-scope data barrier (skip CS_PARTIAL_FLUSH if queued_disps == 0)
+    cmp dword [queued_disps],0
+    je .emit_bar_acq
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
     mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
     add ebp,2
+.emit_bar_acq:
     mov eax,PM4_GCR_BAR_GFX12
     jmp .emit_acq_common
 
-.emit_sys_bar_acq:
-    ; barrier_flag == 2 mid-batch: CS_PARTIAL_FLUSH + ACQUIRE_MEM(SYS)
+.emit_gl2_chk_cs:
+    ; barrier_flag == 3: GL2+L1+GLV+GLK data acquire (no I$ invalidation)
+    cmp dword [queued_disps],0
+    je .emit_gl2_acq
+    mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
+    mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
+    add ebp,2
+.emit_gl2_acq:
+    mov eax,PM4_GCR_GL2_ONLY
+    jmp .emit_acq_common
+
+.emit_sys_chk_cs:
+    ; barrier_flag == 2 or flush_next != 0: full system-scope acquire (includes GLI_INV)
+    cmp dword [queued_disps],0
+    je .emit_sys_acq
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
     mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
     add ebp,2

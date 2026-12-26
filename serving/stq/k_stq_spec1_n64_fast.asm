@@ -364,16 +364,6 @@ times (256 - 64) db 0
 %assign _r (_r + 1)
 %endrep
 
-    ; Issue initial 2-tile prefetch (Tile A -> v36; Tile B -> v40)
-    R4_S_LSHL_B32        32, 17, R_IMM(3)           ; tiles_left_pf = kb_count * 8
-    R4_GLOBAL_LOAD_B32   36, 2, 6, 0
-    R4_S_ADD_CO_U32      6,  6, 22
-    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
-    R4_GLOBAL_LOAD_B32   40, 2, 6, 0
-    R4_S_ADD_CO_U32      6,  6, 22
-    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
-    R4_S_SUB_CO_U32      32, 32, R_IMM(2)
-
     R4_S_MOV_B32         26, R_IMM(0)               ; kb = 0 .. kb_count - 1
     R4_S_MOV_B32         31, R_IMM(0)               ; ping-pong LDS offset
 
@@ -381,22 +371,36 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .kb_loop
 
     ; ========================================================================
-    ; B=1 Fast Superblock Loop (8-wave parallel x_rot, 1 barrier per 64 tiles)
+    ; B=1 Fast Superblock Loop (zero-drain x_rot overlap + peeled final pair)
     ; ========================================================================
 .b1_sb_loop:
+    ; Issue x + suh FIRST so they sit ahead of W[0..1] in the VMEM FIFO
     R4_S_ADD_CO_U32      48, 26, 16
     R4_S_CMP_LT_U32      48, 17
-    R4_S_CBRANCH_SCC0    .b1_skip_rot
+    R4_S_CBRANCH_SCC0    .b1_pf_w_only
 
     R4_GLOBAL_LOAD_B128  24, 6, 8,  0
     R4_GLOBAL_LOAD_B64   28, 4, 10, 0
-    R4_S_MOV_B32_LIT     48, 4096
-    R4_S_ADD_CO_U32      8,  8,  48
+    R4_S_MOV_B32_LIT     49, 4096
+    R4_S_ADD_CO_U32      8,  8,  49
     R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_S_MOV_B32_LIT     48, 2048
-    R4_S_ADD_CO_U32      10, 10, 48
+    R4_S_MOV_B32_LIT     49, 2048
+    R4_S_ADD_CO_U32      10, 10, 49
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
-    R4_S_WAIT_LOADCNT    0
+
+.b1_pf_w_only:
+    ; Issue initial 2 weight prefetches (Tile A -> v36; Tile B -> v40)
+    R4_GLOBAL_LOAD_B32   36, 2, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 22
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+    R4_GLOBAL_LOAD_B32   40, 2, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 22
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+
+    R4_S_CMP_LT_U32      48, 17
+    R4_S_CBRANCH_SCC0    .b1_skip_rot
+    ; Wait ONLY for x + suh; keep both weight tile loads in flight across FWHT128 + barrier!
+    R4_S_WAIT_LOADCNT    2
 
     R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28
     R4_V_LSHRREV_B32_E32 31, R_IMM(16), 29
@@ -430,51 +434,32 @@ times (256 - 64) db 0
     R4_S_MOV_B32         48, R_IMM(8)
 .b1_cnt_ok:
     R4_S_LSHL_B32        27, 48, R_IMM(2)
+    R4_S_SUB_CO_U32      27, 27, R_IMM(1)           ; (cnt*4 - 1) >= 3 branchless pairs
     R4_V_ADD_NC_U32_E32  0,  31, 3
 
 .kt_loop_b1:
-    ; --- Tile A (v36) ---
+    ; --- Tile A (v36), always prefetches ---
     R4_DS_LOAD_B32       44, 0, 0
     R4_DS_LOAD_B32       45, 0, 16
-    R4_S_CMP_EQ_U32      32, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .b1_wa0
     R4_S_WAIT_LOADCNT    1
-    R4_S_BRANCH          .b1_wa_ok
-.b1_wa0:
-    R4_S_WAIT_LOADCNT    0
-.b1_wa_ok:
     R4_V_MOV_B32_E32     46, R_VSRC(36)
     R4_DS_BPERMUTE_B32   47, 43, 46
-    R4_S_CMP_EQ_U32      32, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .b1_no_pfa
     R4_GLOBAL_LOAD_B32   36, 2, 6, 0
     R4_S_ADD_CO_U32      6,  6, 22
     R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
-    R4_S_SUB_CO_U32      32, 32, R_IMM(1)
-.b1_no_pfa:
     R4_S_WAIT_DSCNT      0
     SPEC1_N64_DECODE_8
     DOT_TILE_1TOK_DUAL   8, 23, 44, 45
 
-    ; --- Tile B (v40) ---
+    ; --- Tile B (v40), always prefetches ---
     R4_DS_LOAD_B32       44, 0, 32
     R4_DS_LOAD_B32       45, 0, 48
-    R4_S_CMP_EQ_U32      32, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .b1_wb0
     R4_S_WAIT_LOADCNT    1
-    R4_S_BRANCH          .b1_wb_ok
-.b1_wb0:
-    R4_S_WAIT_LOADCNT    0
-.b1_wb_ok:
     R4_V_MOV_B32_E32     46, R_VSRC(40)
     R4_DS_BPERMUTE_B32   47, 43, 46
-    R4_S_CMP_EQ_U32      32, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .b1_no_pfb
     R4_GLOBAL_LOAD_B32   40, 2, 6, 0
     R4_S_ADD_CO_U32      6,  6, 22
     R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
-    R4_S_SUB_CO_U32      32, 32, R_IMM(1)
-.b1_no_pfb:
     R4_S_WAIT_DSCNT      0
     SPEC1_N64_DECODE_8
     DOT_TILE_1TOK_DUAL   8, 23, 44, 45
@@ -483,6 +468,25 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      27, 27, R_IMM(1)
     R4_S_CMP_EQ_U32      27, R_IMM(0)
     R4_S_CBRANCH_SCC0    .kt_loop_b1
+
+    ; --- Peeled final pair of superblock (drains LOADCNT to 0) ---
+    R4_DS_LOAD_B32       44, 0, 0
+    R4_DS_LOAD_B32       45, 0, 16
+    R4_S_WAIT_LOADCNT    1
+    R4_V_MOV_B32_E32     46, R_VSRC(36)
+    R4_DS_BPERMUTE_B32   47, 43, 46
+    R4_S_WAIT_DSCNT      0
+    SPEC1_N64_DECODE_8
+    DOT_TILE_1TOK_DUAL   8, 23, 44, 45
+
+    R4_DS_LOAD_B32       44, 0, 32
+    R4_DS_LOAD_B32       45, 0, 48
+    R4_S_WAIT_LOADCNT    0
+    R4_V_MOV_B32_E32     46, R_VSRC(40)
+    R4_DS_BPERMUTE_B32   47, 43, 46
+    R4_S_WAIT_DSCNT      0
+    SPEC1_N64_DECODE_8
+    DOT_TILE_1TOK_DUAL   8, 23, 44, 45
 
     R4_S_MOV_B32_LIT     48, 2048
     R4_S_XOR_B32         31, 31, 48
@@ -494,15 +498,26 @@ times (256 - 64) db 0
     R4_S_BRANCH          .epilogue_start
 
     ; ========================================================================
-    ; B=2..8 Outer K-block loop
+    ; B=2..8 Outer K-block loop (zero-drain x_rot overlap + peeled final pair)
     ; ========================================================================
 .kb_loop:
     R4_S_CMP_LT_U32      16, 15
-    R4_S_CBRANCH_SCC0    .skip_rot
+    R4_S_CBRANCH_SCC0    .bm_pf_w_only
 
     R4_GLOBAL_LOAD_B128  24, 6, 8,  0
     R4_GLOBAL_LOAD_B64   28, 4, 10, 0
-    R4_S_WAIT_LOADCNT    0
+
+.bm_pf_w_only:
+    R4_GLOBAL_LOAD_B32   36, 2, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 22
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+    R4_GLOBAL_LOAD_B32   40, 2, 6, 0
+    R4_S_ADD_CO_U32      6,  6, 22
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+
+    R4_S_CMP_LT_U32      16, 15
+    R4_S_CBRANCH_SCC0    .skip_rot
+    R4_S_WAIT_LOADCNT    2
 
     R4_V_LSHRREV_B32_E32 30, R_IMM(16), 28
     R4_V_LSHRREV_B32_E32 31, R_IMM(16), 29
@@ -540,23 +555,13 @@ times (256 - 64) db 0
     R4_S_MOV_B32         27, R_IMM(0)
 
 .kt_loop_multi:
-    ; --- Tile A ---
-    R4_S_CMP_EQ_U32      32, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .bm_wa0
+    ; --- Tile A (always prefetches in pairs 0..2) ---
     R4_S_WAIT_LOADCNT    1
-    R4_S_BRANCH          .bm_wa_ok
-.bm_wa0:
-    R4_S_WAIT_LOADCNT    0
-.bm_wa_ok:
     R4_V_MOV_B32_E32     46, R_VSRC(36)
     R4_DS_BPERMUTE_B32   47, 43, 46
-    R4_S_CMP_EQ_U32      32, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .bm_no_pfa
     R4_GLOBAL_LOAD_B32   36, 2, 6, 0
     R4_S_ADD_CO_U32      6,  6, 22
     R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
-    R4_S_SUB_CO_U32      32, 32, R_IMM(1)
-.bm_no_pfa:
     R4_S_WAIT_DSCNT      0
     SPEC1_N64_DECODE_8
 
@@ -591,23 +596,13 @@ times (256 - 64) db 0
     DOT_TILE_1TOK        15, 23, 34, 35
 .bm_after_a:
 
-    ; --- Tile B ---
-    R4_S_CMP_EQ_U32      32, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .bm_wb0
+    ; --- Tile B (always prefetches in pairs 0..2) ---
     R4_S_WAIT_LOADCNT    1
-    R4_S_BRANCH          .bm_wb_ok
-.bm_wb0:
-    R4_S_WAIT_LOADCNT    0
-.bm_wb_ok:
     R4_V_MOV_B32_E32     46, R_VSRC(40)
     R4_DS_BPERMUTE_B32   47, 43, 46
-    R4_S_CMP_EQ_U32      32, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .bm_no_pfb
     R4_GLOBAL_LOAD_B32   40, 2, 6, 0
     R4_S_ADD_CO_U32      6,  6, 22
     R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
-    R4_S_SUB_CO_U32      32, 32, R_IMM(1)
-.bm_no_pfb:
     R4_S_WAIT_DSCNT      0
     SPEC1_N64_DECODE_8
 
@@ -644,8 +639,82 @@ times (256 - 64) db 0
 
     R4_V_ADD_NC_U32_E32  0,  R_IMM(64), 0
     R4_S_ADD_CO_U32      27, 27, R_IMM(1)
-    R4_S_CMP_LT_U32      27, R_IMM(4)
+    R4_S_CMP_LT_U32      27, R_IMM(3)
     R4_S_CBRANCH_SCC1    .kt_loop_multi
+
+    ; --- Peeled pair 3 (Tiles 6 & 7, drains LOADCNT to 0) ---
+    R4_S_WAIT_LOADCNT    1
+    R4_V_MOV_B32_E32     46, R_VSRC(36)
+    R4_DS_BPERMUTE_B32   47, 43, 46
+    R4_S_WAIT_DSCNT      0
+    SPEC1_N64_DECODE_8
+
+    R4_DS_LOAD_B32       28, 0, 0
+    R4_DS_LOAD_B32       29, 0, 16
+    R4_DS_LOAD_B32       30, 0, 256
+    R4_DS_LOAD_B32       31, 0, 272
+    R4_DS_LOAD_B32       32, 0, 512
+    R4_DS_LOAD_B32       33, 0, 528
+    R4_DS_LOAD_B32       34, 0, 768
+    R4_DS_LOAD_B32       35, 0, 784
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_1TOK        8,  16, 28, 29
+    DOT_TILE_1TOK        9,  17, 30, 31
+    DOT_TILE_1TOK        10, 18, 32, 33
+    DOT_TILE_1TOK        11, 19, 34, 35
+
+    R4_S_CMP_LT_U32      R_IMM(4), 15
+    R4_S_CBRANCH_SCC0    .bm_after_ta
+    R4_DS_LOAD_B32       28, 0, 1024
+    R4_DS_LOAD_B32       29, 0, 1040
+    R4_DS_LOAD_B32       30, 0, 1280
+    R4_DS_LOAD_B32       31, 0, 1296
+    R4_DS_LOAD_B32       32, 0, 1536
+    R4_DS_LOAD_B32       33, 0, 1552
+    R4_DS_LOAD_B32       34, 0, 1792
+    R4_DS_LOAD_B32       35, 0, 1808
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_1TOK        12, 20, 28, 29
+    DOT_TILE_1TOK        13, 21, 30, 31
+    DOT_TILE_1TOK        14, 22, 32, 33
+    DOT_TILE_1TOK        15, 23, 34, 35
+.bm_after_ta:
+
+    R4_S_WAIT_LOADCNT    0
+    R4_V_MOV_B32_E32     46, R_VSRC(40)
+    R4_DS_BPERMUTE_B32   47, 43, 46
+    R4_S_WAIT_DSCNT      0
+    SPEC1_N64_DECODE_8
+
+    R4_DS_LOAD_B32       28, 0, 32
+    R4_DS_LOAD_B32       29, 0, 48
+    R4_DS_LOAD_B32       30, 0, 288
+    R4_DS_LOAD_B32       31, 0, 304
+    R4_DS_LOAD_B32       32, 0, 544
+    R4_DS_LOAD_B32       33, 0, 560
+    R4_DS_LOAD_B32       34, 0, 800
+    R4_DS_LOAD_B32       35, 0, 816
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_1TOK        8,  16, 28, 29
+    DOT_TILE_1TOK        9,  17, 30, 31
+    DOT_TILE_1TOK        10, 18, 32, 33
+    DOT_TILE_1TOK        11, 19, 34, 35
+
+    R4_S_CMP_LT_U32      R_IMM(4), 15
+    R4_S_CBRANCH_SCC0    .kb_next
+    R4_DS_LOAD_B32       28, 0, 1056
+    R4_DS_LOAD_B32       29, 0, 1072
+    R4_DS_LOAD_B32       30, 0, 1312
+    R4_DS_LOAD_B32       31, 0, 1328
+    R4_DS_LOAD_B32       32, 0, 1568
+    R4_DS_LOAD_B32       33, 0, 1584
+    R4_DS_LOAD_B32       34, 0, 1824
+    R4_DS_LOAD_B32       35, 0, 1840
+    R4_S_WAIT_DSCNT      0
+    DOT_TILE_1TOK        12, 20, 28, 29
+    DOT_TILE_1TOK        13, 21, 30, 31
+    DOT_TILE_1TOK        14, 22, 32, 33
+    DOT_TILE_1TOK        15, 23, 34, 35
 
 .kb_next:
     R4_S_MOV_B32_LIT     48, 2048

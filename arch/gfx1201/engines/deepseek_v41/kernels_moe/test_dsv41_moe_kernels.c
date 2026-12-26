@@ -19,20 +19,33 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 extern int64_t kfd_init(void);
 extern void *kfd_alloc(uint64_t size, uint64_t flags);
 extern int64_t kfd_dispatch(void *kernel_desc_va, void *kernarg_va,
                             uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+extern int64_t kfd_enqueue(void *kernel_desc_va, void *kernarg_va,
+                           uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes,
+                           uint32_t barrier);
+extern int64_t kfd_sync(void);
 extern void kfd_fini(void);
+
+static double now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e6 + (double)ts.tv_nsec * 1e-3;
+}
 
 #ifdef DSV41_ARCH_GFX1201
 extern void kfd_hdp_flush(void);
 static inline void dsv41_hdp_flush(void) { kfd_hdp_flush(); }
 static const char *ARCH_NAME = "gfx1201";
+#define KFD_ALLOC_BENCH_DATA 0xB0000001ULL
 #else
 static inline void dsv41_hdp_flush(void) {}
 static const char *ARCH_NAME = "gfx1151";
+#define KFD_ALLOC_BENCH_DATA 0xB0000001ULL
 #endif
 
 #define KFD_ALLOC_GTT_COHERENT 0xA6000002ULL
@@ -75,6 +88,18 @@ static void *alloc_gtt(size_t bytes) {
     void *p = kfd_alloc(sz, KFD_ALLOC_GTT_COHERENT);
     if (!p) {
         fprintf(stderr, "ERROR: kfd_alloc GTT (%zu bytes) failed\n", bytes);
+        exit(2);
+    }
+    memset(p, 0, sz);
+    return p;
+}
+
+static void *alloc_bench(size_t bytes) {
+    uint64_t sz = ((uint64_t)bytes + 4095u) & ~4095ULL;
+    if (sz == 0) sz = 4096;
+    void *p = kfd_alloc(sz, KFD_ALLOC_BENCH_DATA);
+    if (!p) {
+        fprintf(stderr, "ERROR: kfd_alloc BENCH (%zu bytes) failed\n", bytes);
         exit(2);
     }
     memset(p, 0, sz);
@@ -364,9 +389,21 @@ static int test_stq_clamped_swiglu(const char *stq_bin_path, void *ka) {
 }
 
 int main(int argc, char **argv) {
-    const char *bin_dir = (argc > 1) ? argv[1] : "build/gfx1201";
-    const char *oracle_path = (argc > 2) ? argv[2] : "build/oracle_vectors.bin";
-    const char *stq_gu_path = (argc > 3) ? argv[3] : NULL;
+    const char *bin_dir = "build/gfx1201";
+    const char *oracle_path = "build/oracle_vectors.bin";
+    const char *stq_gu_path = NULL;
+    int bench_hc = 0;
+    int pos_arg = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--bench-hc-pre") == 0) {
+            bench_hc = 1;
+        } else {
+            if (pos_arg == 0) bin_dir = argv[i];
+            else if (pos_arg == 1) oracle_path = argv[i];
+            else if (pos_arg == 2) stq_gu_path = argv[i];
+            pos_arg++;
+        }
+    }
 
     printf("=== DeepSeek-V4.1 MoE Kernel GPU Verification (%s) ===\n", ARCH_NAME);
     Oracle o = load_oracle(oracle_path);
@@ -511,6 +548,209 @@ int main(int argc, char **argv) {
         check_rc(kfd_dispatch(k, ka, 256, 256, 256), "hc_pre_self");
         dsv41_hdp_flush();
         fails += report_f32("k_dsv41_hc_pre(cpre=NULL)", out_h, hc_hself_ref, DSV41_H, 1e-5, 1e-5);
+
+        // Record single-WG GPU reference outputs (with cpre != NULL) for parity checks
+        float *ref1_h    = (float *)malloc(DSV41_H * 4);
+        float *ref1_pre  = (float *)malloc(4 * 4);
+        float *ref1_post = (float *)malloc(4 * 4);
+        float *ref1_comb = (float *)malloc(16 * 4);
+        a.cp = (uint64_t)(uintptr_t)cp_g;
+        memcpy(ka, &a, sizeof(a));
+        dsv41_hdp_flush();
+        check_rc(kfd_dispatch(k, ka, 256, 256, 256), "hc_pre_ref");
+        dsv41_hdp_flush();
+        memcpy(ref1_h,    out_h,    DSV41_H * 4);
+        memcpy(ref1_pre,  out_pre,  4 * 4);
+        memcpy(ref1_post, out_post, 4 * 4);
+        memcpy(ref1_comb, out_comb, 16 * 4);
+
+        // 2b. Parallel split-K: k_dsv41_hc_pre_matvec + k_dsv41_hc_pre_finalize
+        snprintf(path, sizeof(path), "%s/k_dsv41_hc_pre_matvec.bin", bin_dir);
+        void *k_mv = load_kernel_blob(path);
+        snprintf(path, sizeof(path), "%s/k_dsv41_hc_pre_finalize.bin", bin_dir);
+        void *k_fn = load_kernel_blob(path);
+        float *partials_g = (float *)alloc_gtt(4096);
+        float *nw_f32_g = (float *)alloc_gtt(DSV41_H * 4);
+        for (uint32_t i = 0; i < DSV41_H; i++) {
+            uint32_t bits = (uint32_t)hc_norm_h[i] << 16;
+            memcpy(&nw_f32_g[i], &bits, 4);
+        }
+
+        typedef struct {
+            uint64_t partials, x, fn;
+            uint32_t D, split_k;
+            uint64_t rsv0, rsv1;
+        } HcMvArgs;
+        typedef struct {
+            uint64_t oh, opr, opo, ocm, x, cp, partials, sc, bs, nw;
+            uint32_t D, flags, re, he, split_k, r0, r1, r2;
+        } HcFnArgs;
+
+        const uint32_t sk_list[3] = {4u, 2u, 8u};
+        for (int si = 0; si < 3; si++) {
+            uint32_t sk = sk_list[si];
+            HcMvArgs mva = {
+                (uint64_t)(uintptr_t)partials_g,
+                (uint64_t)(uintptr_t)x_g,
+                (uint64_t)(uintptr_t)fn_g,
+                DSV41_H, sk, 0ULL, 0ULL
+            };
+            HcFnArgs fna = {
+                (uint64_t)(uintptr_t)out_h, (uint64_t)(uintptr_t)out_pre,
+                (uint64_t)(uintptr_t)out_post, (uint64_t)(uintptr_t)out_comb,
+                (uint64_t)(uintptr_t)x_g, (uint64_t)(uintptr_t)cp_g,
+                (uint64_t)(uintptr_t)partials_g, (uint64_t)(uintptr_t)sc_g,
+                (uint64_t)(uintptr_t)bs_g, (uint64_t)(uintptr_t)nw_g,
+                DSV41_H, 0u, 0u, 0u, sk, 0u, 0u, 0u
+            };
+            memset(out_h, 0, DSV41_H * 4);
+            memcpy(ka, &mva, sizeof(mva));
+            dsv41_hdp_flush();
+            check_rc(kfd_dispatch(k_mv, ka, 24u * sk * 256u, 256u, 64u), "hc_pre_matvec");
+            memcpy(ka, &fna, sizeof(fna));
+            dsv41_hdp_flush();
+            check_rc(kfd_dispatch(k_fn, ka, 256u, 256u, 256u), "hc_pre_finalize");
+            dsv41_hdp_flush();
+
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "hc_pre_split(sk=%u,pre vs 1wg)", sk);
+            fails += report_f32(lbl, out_pre,  ref1_pre,  4,       1e-6, 1e-6);
+            snprintf(lbl, sizeof(lbl), "hc_pre_split(sk=%u,post vs 1wg)", sk);
+            fails += report_f32(lbl, out_post, ref1_post, 4,       1e-6, 1e-6);
+            snprintf(lbl, sizeof(lbl), "hc_pre_split(sk=%u,comb vs 1wg)", sk);
+            fails += report_f32(lbl, out_comb, ref1_comb, 16,      1e-6, 1e-6);
+            snprintf(lbl, sizeof(lbl), "hc_pre_split(sk=%u,out_h vs 1wg)", sk);
+            fails += report_f32(lbl, out_h,    ref1_h,    DSV41_H, 1e-6, 1e-6);
+            if (sk == 4u) {
+                fails += report_f32("hc_pre_split(sk=4,out_h vs fp64)", out_h, hc_h_ref, DSV41_H, 1e-5, 1e-5);
+                // F32 norm_w path (flags = 1)
+                fna.nw = (uint64_t)(uintptr_t)nw_f32_g;
+                fna.flags = 1u;
+                memcpy(ka, &fna, sizeof(fna));
+                dsv41_hdp_flush();
+                check_rc(kfd_dispatch(k_fn, ka, 256u, 256u, 256u), "hc_pre_finalize_f32");
+                dsv41_hdp_flush();
+                fails += report_f32("hc_pre_split(sk=4,norm_w=f32)", out_h, ref1_h, DSV41_H, 1e-6, 1e-6);
+                // Self-collapse path (cpre == NULL)
+                fna.nw = (uint64_t)(uintptr_t)nw_g;
+                fna.flags = 0u;
+                fna.cp = 0ULL;
+                memcpy(ka, &fna, sizeof(fna));
+                dsv41_hdp_flush();
+                check_rc(kfd_dispatch(k_fn, ka, 256u, 256u, 256u), "hc_pre_finalize_self");
+                dsv41_hdp_flush();
+                fails += report_f32("hc_pre_split(sk=4,cpre=NULL)", out_h, hc_hself_ref, DSV41_H, 1e-5, 1e-5);
+            }
+        }
+        free(ref1_h); free(ref1_pre); free(ref1_post); free(ref1_comb);
+
+        if (bench_hc) {
+            const uint32_t N_CALLS = 80u;
+            const size_t FN_BYTES = (size_t)24u * 4u * DSV41_H * 4u;
+            uint8_t *fn_pool = (uint8_t *)alloc_bench(N_CALLS * FN_BYTES);
+            float *bx_g   = (float *)alloc_bench(4 * DSV41_H * 4);
+            float *bcp_g  = (float *)alloc_bench(4 * 4);
+            float *bsc_g  = (float *)alloc_bench(3 * 4);
+            float *bbs_g  = (float *)alloc_bench(24 * 4);
+            uint16_t *bnw_g = (uint16_t *)alloc_bench(DSV41_H * 2);
+            float *boh_g  = (float *)alloc_bench(DSV41_H * 4);
+            float *bpr_g  = (float *)alloc_bench(4 * 4);
+            float *bpo_g  = (float *)alloc_bench(4 * 4);
+            float *bcm_g  = (float *)alloc_bench(16 * 4);
+            float *bpt_g  = (float *)alloc_bench(4096);
+            memcpy(bx_g, hc_x_h, 4 * DSV41_H * 4);
+            memcpy(bcp_g, hc_cpre_h, 4 * 4);
+            memcpy(bsc_g, hc_scale_h, 3 * 4);
+            memcpy(bbs_g, hc_base_h, 24 * 4);
+            memcpy(bnw_g, hc_norm_h, DSV41_H * 2);
+            for (uint32_t i = 0; i < N_CALLS; i++) {
+                memcpy(fn_pool + (size_t)i * FN_BYTES, hc_fn_w_h, FN_BYTES);
+            }
+            uint8_t *ka_old = (uint8_t *)alloc_gtt(N_CALLS * 128u);
+            uint8_t *ka_mv  = (uint8_t *)alloc_gtt(N_CALLS * 64u);
+            uint8_t *ka_fn  = (uint8_t *)alloc_gtt(N_CALLS * 128u);
+
+            for (uint32_t i = 0; i < N_CALLS; i++) {
+                a.oh = (uint64_t)(uintptr_t)boh_g;
+                a.opr = (uint64_t)(uintptr_t)bpr_g;
+                a.opo = (uint64_t)(uintptr_t)bpo_g;
+                a.ocm = (uint64_t)(uintptr_t)bcm_g;
+                a.x  = (uint64_t)(uintptr_t)bx_g;
+                a.cp = (uint64_t)(uintptr_t)bcp_g;
+                a.fn = (uint64_t)(uintptr_t)(fn_pool + (size_t)i * FN_BYTES);
+                a.sc = (uint64_t)(uintptr_t)bsc_g;
+                a.bs = (uint64_t)(uintptr_t)bbs_g;
+                a.nw = (uint64_t)(uintptr_t)bnw_g;
+                memcpy(ka_old + i * 128u, &a, sizeof(a));
+            }
+            dsv41_hdp_flush();
+
+            printf("\n--- HC-Pre 80-Call Full-Token Benchmark (%s, 157.3 MiB cold fn_w in device mem) ---\n", ARCH_NAME);
+            // Warmup old
+            for (uint32_t i = 0; i < N_CALLS; i++) {
+                kfd_enqueue(k, ka_old + i * 128u, 256u, 256u, 256u, 1u);
+            }
+            check_rc(kfd_sync(), "bench_old_warm");
+
+            for (int si = 0; si < 3; si++) {
+                uint32_t sk = sk_list[si];
+                for (uint32_t i = 0; i < N_CALLS; i++) {
+                    HcMvArgs mva = {
+                        (uint64_t)(uintptr_t)bpt_g,
+                        (uint64_t)(uintptr_t)bx_g,
+                        (uint64_t)(uintptr_t)(fn_pool + (size_t)i * FN_BYTES),
+                        DSV41_H, sk, 0ULL, 0ULL
+                    };
+                    HcFnArgs fna = {
+                        (uint64_t)(uintptr_t)boh_g, (uint64_t)(uintptr_t)bpr_g,
+                        (uint64_t)(uintptr_t)bpo_g, (uint64_t)(uintptr_t)bcm_g,
+                        (uint64_t)(uintptr_t)bx_g, (uint64_t)(uintptr_t)bcp_g,
+                        (uint64_t)(uintptr_t)bpt_g, (uint64_t)(uintptr_t)bsc_g,
+                        (uint64_t)(uintptr_t)bbs_g, (uint64_t)(uintptr_t)bnw_g,
+                        DSV41_H, 0u, 0u, 0u, sk, 0u, 0u, 0u
+                    };
+                    memcpy(ka_mv + i * 64u, &mva, sizeof(mva));
+                    memcpy(ka_fn + i * 128u, &fna, sizeof(fna));
+                }
+                dsv41_hdp_flush();
+                // Warmup new
+                for (uint32_t i = 0; i < N_CALLS; i++) {
+                    kfd_enqueue(k_mv, ka_mv + i * 64u, 24u * sk * 256u, 256u, 64u, 1u);
+                    kfd_enqueue(k_fn, ka_fn + i * 128u, 256u, 256u, 256u, 1u);
+                }
+                check_rc(kfd_sync(), "bench_new_warm");
+
+                // Palindromic A B B A (3 reps per slot)
+                double old_sum = 0.0, new_sum = 0.0;
+                const int order[4] = {0, 1, 1, 0};
+                for (int oidx = 0; oidx < 4; oidx++) {
+                    for (int rep = 0; rep < 3; rep++) {
+                        double t0 = now_us();
+                        if (order[oidx] == 0) {
+                            for (uint32_t i = 0; i < N_CALLS; i++) {
+                                kfd_enqueue(k, ka_old + i * 128u, 256u, 256u, 256u, 1u);
+                            }
+                            check_rc(kfd_sync(), "bench_old");
+                            old_sum += (now_us() - t0);
+                        } else {
+                            for (uint32_t i = 0; i < N_CALLS; i++) {
+                                kfd_enqueue(k_mv, ka_mv + i * 64u, 24u * sk * 256u, 256u, 64u, 1u);
+                                kfd_enqueue(k_fn, ka_fn + i * 128u, 256u, 256u, 256u, 1u);
+                            }
+                            check_rc(kfd_sync(), "bench_new");
+                            new_sum += (now_us() - t0);
+                        }
+                    }
+                }
+                double old_ms = (old_sum / 6.0) / 1000.0;
+                double new_ms = (new_sum / 6.0) / 1000.0;
+                printf("  [BENCH sk=%u (%2u WGs)] old_1wg=%.3f ms/tok (%.1f us/call) | "
+                       "new_split=%.3f ms/tok (%.1f us/call) | saved=%.3f ms/tok (%.2fx)\n",
+                       sk, 24u * sk, old_ms, (old_ms * 1000.0) / N_CALLS,
+                       new_ms, (new_ms * 1000.0) / N_CALLS,
+                       old_ms - new_ms, old_ms / new_ms);
+            }
+        }
     }
 
     // ========================================================================

@@ -33,12 +33,28 @@ bits 64
 RDNA4_KERNEL_DESC 256, 48, 8192, 24, 0, 0x80
 times (256 - 64) db 0
 
+; VOPC: v_cmp_eq_f32_e32 src0, vsrc1 -> vcc_lo = (src0 == vsrc1) (op=0x12)
+%macro V_CMP_EQ_F32_E32 2
+    dd (0x7C240000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+; Deterministic lowest-index tie-breaking argmax merge:
+; take = (cval > bval) || (cval == bval && cidx < bidx). Clobbers VCC_LO, %5.
+%macro PICK_ARGMAX_MERGE 5          ; bval, bidx, cval, cidx, stmp
+    V_CMP_EQ_F32_E32     R_VSRC(%3), %1
+    R4_S_MOV_B32         %5, S_VCC_LO
+    R4_V_CMP_LT_U32_E32  R_VSRC(%4), %2
+    R4_S_AND_B32         %5, %5, S_VCC_LO
+    R4_V_CMP_GT_F32_E32  R_VSRC(%3), %1
+    R4_S_OR_B32          S_VCC_LO, S_VCC_LO, %5
+    R4_V_CNDMASK_B32_E32 %1, R_VSRC(%1), %3
+    R4_V_CNDMASK_B32_E32 %2, R_VSRC(%2), %4
+%endmacro
+
 %macro ARGMAX_DPP_12 1
     R4_V_MOV_B32_DPP     14, 12, %1
     R4_V_MOV_B32_DPP     15, 13, %1
-    R4_V_CMP_GT_F32_E32  R_VSRC(14), 12
-    R4_V_CNDMASK_B32_E32 12, R_VSRC(12), 14
-    R4_V_CNDMASK_B32_E32 13, R_VSRC(13), 15
+    PICK_ARGMAX_MERGE    12, 13, 14, 15, 23
 %endmacro
 
     R4_S_MOV_B32         2,  S_TTMP9                ; s2 = token t
@@ -106,9 +122,11 @@ times (256 - 64) db 0
     R4_S_MOV_B32         20, R_IMM(0)               ; h = 0
 .h_lp:
     R4_V_MOV_B32_E32     12, R_VSRC(17)             ; best_val = -2^99
-    R4_V_MOV_B32_E32     13, R_IMM(0)               ; best_idx = 0
+    R4_V_MOV_B32_E32     13, R_NEG(1)               ; best_idx = 0xFFFFFFFF
     R4_S_MOV_B32         18, R_IMM(0)               ; base = 0
 .scan_lp:
+    ; Each lane visits strictly ascending indices (lane, lane+32, lane+64, ...),
+    ; so strict (val > best_val) already selects the lowest index on exact ties.
     R4_S_LSHL_B32        21, 18, R_IMM(2)
     R4_V_ADD_NC_U32_E32  3,  21, 18                 ; (base + lane) * 4
     R4_DS_LOAD_B32       4,  3, 0
@@ -149,9 +167,7 @@ times (256 - 64) db 0
     R4_DS_BPERMUTE_B32   14, 16, 12
     R4_DS_BPERMUTE_B32   15, 16, 13
     R4_S_WAIT_DSCNT      0
-    R4_V_CMP_GT_F32_E32  R_VSRC(14), 12
-    R4_V_CNDMASK_B32_E32 12, R_VSRC(12), 14
-    R4_V_CNDMASK_B32_E32 13, R_VSRC(13), 15
+    PICK_ARGMAX_MERGE    12, 13, 14, 15, 23
 
     ; Lane 0 writes out_ids[h] = win_chunk and masks LDS[win_chunk] = -2^99
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
@@ -174,7 +190,7 @@ times (256 - 64) db 0
     ; ========================================================================
 .mode_argmax:
     R4_V_MOV_B32_E32     12, R_VSRC(17)             ; best_val
-    R4_V_MOV_B32_E32     13, R_IMM(0)               ; best_idx
+    R4_V_MOV_B32_E32     13, R_NEG(1)               ; best_idx = 0xFFFFFFFF
     R4_S_MOV_B32         18, R_IMM(0)
 .am_lp:
     R4_V_ADD_NC_U32_E32  3,  18, 1
@@ -185,9 +201,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B32   14, 2, 8,  0
     R4_GLOBAL_LOAD_B32   15, 2, 10, 0
     R4_S_WAIT_LOADCNT    0
-    R4_V_CMP_GT_F32_E32  R_VSRC(14), 12
-    R4_V_CNDMASK_B32_E32 12, R_VSRC(12), 14
-    R4_V_CNDMASK_B32_E32 13, R_VSRC(13), 15
+    PICK_ARGMAX_MERGE    12, 13, 14, 15, 23
 .am_skip:
     R4_S_MOV_B32         S_EXEC_LO, 19
     R4_S_ADD_CO_U32      18, 18, R_IMM(32)
@@ -201,9 +215,7 @@ times (256 - 64) db 0
     R4_DS_BPERMUTE_B32   14, 16, 12
     R4_DS_BPERMUTE_B32   15, 16, 13
     R4_S_WAIT_DSCNT      0
-    R4_V_CMP_GT_F32_E32  R_VSRC(14), 12
-    R4_V_CNDMASK_B32_E32 12, R_VSRC(12), 14
-    R4_V_CNDMASK_B32_E32 13, R_VSRC(13), 15
+    PICK_ARGMAX_MERGE    12, 13, 14, 15, 23
 
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
     R4_S_AND_SAVEEXEC_B32 19, S_VCC_LO

@@ -30,6 +30,74 @@ bits 64
 RDNA4_KERNEL_DESC 256, 48, 2048, 48, 0, 0x80
 times (256 - 64) db 0
 
+; VOPC: v_cmp_eq_f32_e32 src0, vsrc1 -> vcc_lo = (src0 == vsrc1) (op=0x12)
+%macro V_CMP_EQ_F32_E32 2
+    dd (0x7C240000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
+%endmacro
+
+; Deterministic lowest-index tie-breaking argmax merge:
+; take = (cval > bval) || (cval == bval && cidx < bidx). Clobbers VCC_LO, %5.
+%macro SCR_ARGMAX_MERGE 5           ; bval, bidx, cval, cidx, stmp
+    V_CMP_EQ_F32_E32     R_VSRC(%3), %1
+    R4_S_MOV_B32         %5, S_VCC_LO
+    R4_V_CMP_LT_U32_E32  R_VSRC(%4), %2
+    R4_S_AND_B32         %5, %5, S_VCC_LO
+    R4_V_CMP_GT_F32_E32  R_VSRC(%3), %1
+    R4_S_OR_B32          S_VCC_LO, S_VCC_LO, %5
+    R4_V_CNDMASK_B32_E32 %1, R_VSRC(%1), %3
+    R4_V_CNDMASK_B32_E32 %2, R_VSRC(%2), %4
+%endmacro
+
+; Quantize one token's x_f32 (in %1) into LDS q8_1 at byte base %2 (imm).
+; Clobbers v16..v22, s35, s37. Preserves v25, v26, v27, v4..v15, v28..v31, v32..v39.
+%macro QUANT_X_TO_LDS 2             ; v_x, lds_tok_base_imm
+    R4_V_MOV_B32_E32     16, R_VSRC(%1)
+    R4_V_AND_B32_E32     17, 23, 16                 ; |x|
+    R4_V_MAX_NUM_F32_DPP 17, 17, 17, 0x00B1
+    R4_V_MAX_NUM_F32_DPP 17, 17, 17, 0x004E
+    R4_V_MAX_NUM_F32_DPP 17, 17, 17, 0x0164
+    R4_V_MAX_NUM_F32_DPP 17, 17, 17, 0x0168
+    R4_DS_BPERMUTE_B32   19, 42, 17
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 17, R_VSRC(17), 19         ; amax across all 32 lanes
+
+    R4_V_MOV_B32_E32     18, R_VSRC(16)
+    R4_WAVE32_SUM_F32    18, 19                     ; lane 0: sx = sum(x)
+
+    R4_V_MUL_F32_E32     19, 24, 17                 ; dx = amax / 127.0f
+    R4_V_RCP_F32_E32     20, R_VSRC(19)             ; 1 / dx
+    R4_V_MOV_B32_E32     21, R_IMM(0)
+    R4_V_CMP_LT_F32_E32  R_IMM(0), 17               ; 0 < amax?
+    R4_V_CNDMASK_B32_E32 20, R_VSRC(21), 20
+
+    R4_V_MUL_F32_E32     20, R_VSRC(16), 20
+    R4_V_RNDNE_F32_E32   20, R_VSRC(20)
+    R4_V_MIN_NUM_F32_E32 20, 25, 20
+    R4_V_MAX_NUM_F32_E32 20, 26, 20
+    R4_V_CVT_I32_F32_E32 20, R_VSRC(20)
+    R4_V_AND_B32_E32     20, 36, 20
+
+    R4_V_MOV_B32_DPP     21, 20, 0x00B1
+    R4_V_LSHLREV_B32_E32 21, R_IMM(8), 21
+    R4_V_OR_B32_E32      20, R_VSRC(20), 21
+    R4_V_MOV_B32_DPP     21, 20, 0x004E
+    R4_V_LSHLREV_B32_E32 21, R_IMM(16), 21
+    R4_V_OR_B32_E32      20, R_VSRC(20), 21
+
+    R4_V_AND_B32_E32     21, R_IMM(3), 45
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 21
+    R4_S_AND_SAVEEXEC_B32 35, S_VCC_LO
+    R4_DS_STORE_B32      47, 20, (%2)
+    R4_S_MOV_B32         S_EXEC_LO, 35
+
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 45
+    R4_S_AND_SAVEEXEC_B32 35, S_VCC_LO
+    R4_V_MOV_B32_E32     22, 22
+    R4_DS_STORE_B32      22, 19, (%2 + 0)
+    R4_DS_STORE_B32      22, 18, (%2 + 4)
+    R4_S_MOV_B32         S_EXEC_LO, 35
+%endmacro
+
 ; Unpack 64-bit packed 2-bit codes (v_lo, v_hi) -> v16..v23 (8 x i8x4 in {0,1,2,3})
 ; Uses s19 = 0x03030303.
 %macro UNPACK_64B_TO_8 2
@@ -143,11 +211,6 @@ times (256 - 64) db 0
 %assign _t (_t + 1)
 %endrep
 
-    ; Prefetch group 0 W_2bit
-    R4_GLOBAL_LOAD_U16   27, 2, 8, 0
-    R4_GLOBAL_LOAD_B128  4,  1, 8, 256
-    R4_GLOBAL_LOAD_B128  28, 1, 8, 2304
-
     ; Constants
     R4_V_MOV_B32_LIT     26, 0xBFC00000             ; -1.5f
     R4_S_MOV_B32_LIT     19, 0x03030303
@@ -161,84 +224,104 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     36, 255                    ; byte mask 0xFF
     R4_S_MOV_B32         30, R_IMM(0)               ; g = 0 .. n_groups - 1
 
+    R4_S_CMP_EQ_U32      14, R_IMM(1)
+    R4_S_CBRANCH_SCC0    .g_loop_bm
+
     ; ========================================================================
-    ; Group Loop (128 cols per group)
+    ; B=1 Double-Buffered Group Loop: x_f32[g] issued AHEAD of W_2bit[g] in
+    ; VMEM FIFO so wait_loadcnt 3 never drains the 3 cold W_2bit prefetches!
     ; ========================================================================
-.g_loop:
-    ; Quantize x_f32[t, g*128 + tid] -> LDS q8_1 for t = 0 .. n_tok - 1
-    R4_S_MOV_B32         31, R_IMM(0)               ; t = 0
-    R4_S_MOV_B32         32, 10                     ; cur_x lo
-    R4_S_MOV_B32         33, 11                     ; cur_x hi
-    R4_S_MOV_B32         34, R_IMM(0)               ; t * 160 (LDS tok base)
-.qx_loop:
-    R4_GLOBAL_LOAD_B32   16, 43, 32, 0
-    R4_S_WAIT_LOADCNT    0
+    R4_GLOBAL_LOAD_B32   25, 43, 10, 0              ; x_f32[g=0] (load #1)
+    R4_S_ADD_CO_U32      10, 10, 29
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+    R4_GLOBAL_LOAD_U16   27, 2, 8, 0                ; W_2bit[g=0] (loads #2..#4)
+    R4_GLOBAL_LOAD_B128  4,  1, 8, 256
+    R4_GLOBAL_LOAD_B128  28, 1, 8, 2304
 
-    ; Wave32 absmax -> v17, Wave32 sum -> v18
-    R4_V_AND_B32_E32     17, 23, 16                 ; |x|
-    R4_V_MAX_NUM_F32_DPP 17, 17, 17, 0x00B1
-    R4_V_MAX_NUM_F32_DPP 17, 17, 17, 0x004E
-    R4_V_MAX_NUM_F32_DPP 17, 17, 17, 0x0164
-    R4_V_MAX_NUM_F32_DPP 17, 17, 17, 0x0168
-    R4_DS_BPERMUTE_B32   19, 42, 17
-    R4_S_WAIT_DSCNT      0
-    R4_V_MAX_NUM_F32_E32 17, R_VSRC(17), 19         ; amax across all 32 lanes
-
-    R4_V_MOV_B32_E32     18, R_VSRC(16)
-    R4_WAVE32_SUM_F32    18, 19                     ; lane 0: sx = sum(x)
-
-    ; dx = amax / 127.0f -> v19; inv_dx = (amax > 0) ? 127.0f / amax : 0 -> v20
-    R4_V_MUL_F32_E32     19, 24, 17                 ; dx
-    R4_V_RCP_F32_E32     20, R_VSRC(19)             ; 1 / dx
-    R4_V_MOV_B32_E32     21, R_IMM(0)
-    R4_V_CMP_LT_F32_E32  R_IMM(0), 17               ; 0 < amax?
-    R4_V_CNDMASK_B32_E32 20, R_VSRC(21), 20
-
-    ; q = clamp(round(x * inv_dx), -127, 127) -> low 8 bits
-    R4_V_MUL_F32_E32     20, R_VSRC(16), 20
-    R4_V_RNDNE_F32_E32   20, R_VSRC(20)
-    R4_V_MIN_NUM_F32_E32 20, 25, 20
-    R4_V_MAX_NUM_F32_E32 20, 26, 20
-    R4_V_CVT_I32_F32_E32 20, R_VSRC(20)
-    R4_V_AND_B32_E32     20, 36, 20                 ; byte 0
-
-    ; Pack 4 consecutive lanes into i8x4 dword in lanes 0,4,8,12,16,20,24,28
-    R4_V_MOV_B32_DPP     21, 20, 0x00B1             ; lane+1 byte
-    R4_V_LSHLREV_B32_E32 21, R_IMM(8), 21
-    R4_V_OR_B32_E32      20, R_VSRC(20), 21         ; [b0, b1]
-    R4_V_MOV_B32_DPP     21, 20, 0x004E             ; lane+2 [b2, b3]
-    R4_V_LSHLREV_B32_E32 21, R_IMM(16), 21
-    R4_V_OR_B32_E32      20, R_VSRC(20), 21         ; packed i8x4
-
-    ; Store packed qx words (lanes (lane & 3) == 0)
-    R4_V_AND_B32_E32     21, R_IMM(3), 45
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 21
-    R4_S_AND_SAVEEXEC_B32 35, S_VCC_LO
-    R4_V_ADD_NC_U32_E32  22, 34, 47
-    R4_DS_STORE_B32      22, 20, 0
-    R4_S_MOV_B32         S_EXEC_LO, 35
-
-    ; Store (dx, sx) from lane 0
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 45
-    R4_S_AND_SAVEEXEC_B32 35, S_VCC_LO
-    R4_S_ADD_CO_U32      37, 34, 22                 ; t*160 + wave*40
-    R4_V_MOV_B32_E32     22, 37
-    R4_DS_STORE_B32      22, 19, 0
-    R4_DS_STORE_B32      22, 18, 4
-    R4_S_MOV_B32         S_EXEC_LO, 35
-
-    R4_S_ADD_CO_U32      32, 32, 28                 ; cur_x += K * 4
-    R4_S_ADD_CO_CI_U32   33, 33, R_IMM(0)
-    R4_S_MOV_B32_LIT     37, 160
-    R4_S_ADD_CO_U32      34, 34, 37
-    R4_S_ADD_CO_U32      31, 31, R_IMM(1)
-    R4_S_CMP_LT_U32      31, 14
-    R4_S_CBRANCH_SCC1    .qx_loop
-
+.g_loop_b1:
+    ; Wait ONLY for x_f32[g]; all 3 W_2bit[g] loads stay in flight across quant + barrier!
+    R4_S_WAIT_LOADCNT    3
+    QUANT_X_TO_LDS       25, 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; W_2bit for group g already landed (drained by loadcnt 0 above)
+    ; Wait for scale (v27) + first 64 cols (v4..v7); v28..v31 can still be arriving!
+    R4_S_WAIT_LOADCNT    1
+    R4_V_CVT_F32_F16_E32 3,  R_VSRC(27)
+
+    UNPACK_64B_TO_8      4,  5
+    EVAL_1TOK_BLK        8,  0
+
+    UNPACK_64B_TO_8      6,  7
+    EVAL_1TOK_BLK        8,  40
+
+    ; Now wait for upper 64 cols (v28..v31)
+    R4_S_WAIT_LOADCNT    0
+    UNPACK_64B_TO_8      28, 29
+    EVAL_1TOK_BLK        8,  80
+
+    UNPACK_64B_TO_8      30, 31
+
+    ; Prefetch group g+1: x_f32 FIRST (into v25), then 3 W_2bit loads!
+    R4_S_ADD_CO_U32      30, 30, R_IMM(1)
+    R4_S_CMP_LT_U32      30, 16
+    R4_S_CBRANCH_SCC0    .no_gpf_b1
+    R4_GLOBAL_LOAD_B32   25, 43, 10, 0
+    R4_S_ADD_CO_U32      10, 10, 29
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+    R4_S_ADD_CO_U32      8,  8,  27
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+    R4_GLOBAL_LOAD_U16   27, 2, 8, 0
+    R4_GLOBAL_LOAD_B128  4,  1, 8, 256
+    R4_GLOBAL_LOAD_B128  28, 1, 8, 2304
+.no_gpf_b1:
+
+    EVAL_1TOK_BLK        8,  120
+
+    R4_S_CMP_LT_U32      30, 16
+    R4_S_CBRANCH_SCC0    .g_done
+    R4_S_BARRIER
+    R4_S_BRANCH          .g_loop_b1
+
+    ; ========================================================================
+    ; B=2..8 Zero-Drain Group Loop: issue all n_tok x_f32 loads BEFORE W_2bit,
+    ; then wait_loadcnt 3 so W_2bit streams in parallel with x quantization!
+    ; ========================================================================
+.g_loop_bm:
+    R4_S_MOV_B32         32, 10                     ; cur_x lo
+    R4_S_MOV_B32         33, 11                     ; cur_x hi
+%assign _t 0
+%rep 8
+    R4_S_CMP_LT_U32      R_IMM(_t), 14
+    R4_S_CBRANCH_SCC0    .bm_ldx_done
+    R4_GLOBAL_LOAD_B32   (32 + _t), 43, 32, 0
+    R4_S_ADD_CO_U32      32, 32, 28
+    R4_S_ADD_CO_CI_U32   33, 33, R_IMM(0)
+%assign _t (_t + 1)
+%endrep
+.bm_ldx_done:
+    R4_GLOBAL_LOAD_U16   27, 2, 8, 0
+    R4_GLOBAL_LOAD_B128  4,  1, 8, 256
+    R4_GLOBAL_LOAD_B128  28, 1, 8, 2304
+    R4_S_ADD_CO_U32      8,  8,  27
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+    R4_S_ADD_CO_U32      10, 10, 29
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+
+    ; Wait ONLY for x_f32[0..n_tok-1]; all 3 W_2bit loads stay in flight!
+    R4_S_WAIT_LOADCNT    3
+%assign _t 0
+%rep 8
+    R4_S_CMP_LT_U32      R_IMM(_t), 14
+    R4_S_CBRANCH_SCC0    .bm_qx_done
+    QUANT_X_TO_LDS       (32 + _t), (_t * 160)
+%assign _t (_t + 1)
+%endrep
+.bm_qx_done:
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    R4_S_WAIT_LOADCNT    1
     R4_V_CVT_F32_F16_E32 3,  R_VSRC(27)
 
     UNPACK_64B_TO_8      4,  5
@@ -247,31 +330,18 @@ times (256 - 64) db 0
     UNPACK_64B_TO_8      6,  7
     EVAL_ALL_TOK_BLK     40
 
+    R4_S_WAIT_LOADCNT    0
     UNPACK_64B_TO_8      28, 29
     EVAL_ALL_TOK_BLK     80
 
     UNPACK_64B_TO_8      30, 31
-
-    ; Prefetch group g+1 W_2bit into v27, v4..v7, v28..v31
-    R4_S_ADD_CO_U32      30, 30, R_IMM(1)
-    R4_S_CMP_LT_U32      30, 16
-    R4_S_CBRANCH_SCC0    .no_gpf
-    R4_S_ADD_CO_U32      8,  8,  27
-    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_GLOBAL_LOAD_U16   27, 2, 8, 0
-    R4_GLOBAL_LOAD_B128  4,  1, 8, 256
-    R4_GLOBAL_LOAD_B128  28, 1, 8, 2304
-.no_gpf:
-
     EVAL_ALL_TOK_BLK     120
 
-    R4_S_ADD_CO_U32      10, 10, 29                 ; x_f32 += 512
-    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
-
+    R4_S_ADD_CO_U32      30, 30, R_IMM(1)
     R4_S_CMP_LT_U32      30, 16
     R4_S_CBRANCH_SCC0    .g_done
     R4_S_BARRIER
-    R4_S_BRANCH          .g_loop
+    R4_S_BRANCH          .g_loop_bm
 .g_done:
 
     ; ========================================================================
@@ -307,9 +377,7 @@ times (256 - 64) db 0
     R4_DS_BPERMUTE_B32   22, (24 + _s), 20
     R4_DS_BPERMUTE_B32   23, (24 + _s), 21
     R4_S_WAIT_DSCNT      0
-    R4_V_CMP_GT_F32_E32  R_VSRC(22), 20
-    R4_V_CNDMASK_B32_E32 20, R_VSRC(20), 22
-    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 23
+    SCR_ARGMAX_MERGE     20, 21, 22, 23, 38
 %assign _s (_s + 1)
 %endrep
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 45
@@ -340,17 +408,9 @@ times (256 - 64) db 0
     R4_DS_LOAD_B32       27, 3, 140
     R4_S_WAIT_DSCNT      0
 
-    R4_V_CMP_GT_F32_E32  R_VSRC(22), 20
-    R4_V_CNDMASK_B32_E32 20, R_VSRC(20), 22
-    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 23
-
-    R4_V_CMP_GT_F32_E32  R_VSRC(26), 24
-    R4_V_CNDMASK_B32_E32 24, R_VSRC(24), 26
-    R4_V_CNDMASK_B32_E32 25, R_VSRC(25), 27
-
-    R4_V_CMP_GT_F32_E32  R_VSRC(24), 20
-    R4_V_CNDMASK_B32_E32 20, R_VSRC(20), 24
-    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 25
+    SCR_ARGMAX_MERGE     20, 21, 22, 23, 38
+    SCR_ARGMAX_MERGE     24, 25, 26, 27, 38
+    SCR_ARGMAX_MERGE     20, 21, 24, 25, 38
 
     ; Global store offset = (tok * n_chunks + nb) * 4
     R4_V_MUL_LO_U32      22, R_VSRC(0), 15

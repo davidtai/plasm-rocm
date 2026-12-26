@@ -123,12 +123,13 @@
 ; (gfx_v11_0_emit_mem_sync) and ROCr (amd_gpu_agent.cpp:3966-3971, gfx10+ invalidate) both do.
 ; BAR (between dependent dispatches): Plasm's gfx12 0x101C0 + GL1_INV.
 %define PM4_GCR_BAR_GFX12           0x000103C0  ; SEQ(1)|GL1_INV|GLV_INV|GLK_INV|GLK_WB
-; SYS (start of a batch, after CPU writes): the full gfx_v11_0_emit_mem_sync mask + GLK_WB + SEQ(1).
+; SYS (startup/hotswap, barrier == 2): the full gfx_v11_0_emit_mem_sync mask + GLK_WB + SEQ(1).
 %define PM4_GCR_SYS_GFX12           0x0001C3F1  ; SEQ(1)|GL2_WB|GL2_INV|GL1_INV|GLV_INV|GLK_INV|GLK_WB|GLM_INV|GLM_WB|GLI_INV
+; GL2_ONLY (barrier == 3, e.g. GTT_CACHED SSD miss): full data caches without GLI_INV (no I$ flush).
+%define PM4_GCR_GL2_ONLY            0x0001C3F0  ; PM4_GCR_SYS_GFX12 with GLI_INV (bit 0) cleared
 %define PM4_RELEASE_MEM_HDR         0xC0064900  ; PACKET3(RELEASE_MEM 0x49, 6)
-; RELEASE_MEM dw1 as gfx_v11_0_ring_emit_fence: EVENT CACHE_FLUSH_AND_INV_TS(0x14) | INDEX(5) |
-; GCR_GLM_WB(b12) | GCR_GLM_INV(b13, "must be set with GLM_WB") | GCR_GL2_WB(b21) | GCR_SEQ(b22) | CACHE_POLICY(3)<<25.
-%define PM4_RELEASE_MEM_DW1         0x06603514
+; RELEASE_MEM dw1: EOP write-back fence without invalidation (bit 12 cleared; matching gfx1201's 0x06600514).
+%define PM4_RELEASE_MEM_DW1         0x06602514
 %define PM4_RELEASE_MEM_DW2         0x40000000  ; DATA_SEL(2) = 64-bit data, INT_SEL(0), DST_SEL(0) memory
 %define PM4_DISPATCH_DIRECT_SC      0xC0031502  ; PACKET3_COMPUTE(DISPATCH_DIRECT 0x15, 3)
 %define PM4_DISPATCH_INIT_WAVE32    0x00008005  ; COMPUTE_SHADER_EN b0 | FORCE_START_AT_000 b2 | CS_W32_EN b15 (gc_11_5_0_sh_mask.h)

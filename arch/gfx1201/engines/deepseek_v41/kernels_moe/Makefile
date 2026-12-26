@@ -17,6 +17,8 @@ CFLAGS    := -O2 -Wall -Wextra -Werror -std=c11
 KERNELS := \
 	k_dsv41_embed_q4g64 \
 	k_dsv41_hc_pre \
+	k_dsv41_hc_pre_matvec \
+	k_dsv41_hc_pre_finalize \
 	k_dsv41_hc_post \
 	k_dsv41_gate_logits \
 	k_dsv41_router_top6 \
@@ -68,7 +70,7 @@ $(BUILD)/gfx1151/%.bin: $(BUILD)/gfx1201/%.bin | $(BUILD)/gfx1151 $(BUILD)/work
 	$(PYTHON) -I $(TRANSLATE) verify $$w/k.gfx11.dis gfx1151/$*.s $$(stat -c %s $$w/k.gfx11.code)
 
 verify-gfx1151: $(GFX11_BINS)
-	@echo "GFX1151_VERIFY_OK: all 9 DeepSeek-V4.1 MoE kernels translated, packed, and verified (0 invalid)"
+	@echo "GFX1151_VERIFY_OK: all 11 DeepSeek-V4.1 MoE kernels translated, packed, and verified (0 invalid)"
 
 $(BUILD)/kfd_gfx1201.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)/gfx1201
 	$(NASM) -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/tools/prof/ -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@

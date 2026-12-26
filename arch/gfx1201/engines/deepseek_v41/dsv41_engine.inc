@@ -15,8 +15,9 @@
 %define DSV41_KARG_SLOTS            2048
 %define DSV41_KARG_STRIDE           256
 %define DSV41_WIN_RING_CAP          512
-%define DSV41_DEFAULT_PF_CHUNK      64
+%define DSV41_DEFAULT_PF_CHUNK      256
 %define DSV41_MAX_PF_CHUNK          64
+%define DSV41_WIDE_PF_CHUNK         384
 %define DSV41_HEAD_SCREEN_H         64
 %define DSV41_HEAD_CHUNKS           (DSV41_VOCAB / 128)
 %define DSV41_HEAD_W2BIT_BYTES      (((DSV41_HEAD_CHUNKS * (DSV41_HIDDEN / 128) * 4352) + 4095) & ~4095)
@@ -53,7 +54,12 @@ struc Dsv41InitCfg
     .smoke_layers:      resd 1      ; +0x40 0 = all 40 layers, >0 = partial smoke N
     ._pad0:             resd 1      ; +0x44
     ._pad1:             resq 1      ; +0x48
-endstruc                            ; 80 bytes
+    ; Appended DSpark MTP config fields (zero offset changes above)
+    .no_mtp:            resd 1      ; +0x50 1 = disable DSpark MTP even if shards present
+    .mtp_max_draft:     resd 1      ; +0x54 0 = default 5, else 1..5
+    .mtp_fixed_r:       resd 1      ; +0x58 0 = adaptive confidence R, else fixed R in 1..6
+    ._pad_ds_cfg:       resd 1      ; +0x5C
+endstruc                            ; 96 bytes
 
 ; ============================================================================
 ; Dsv41Ctx - Complete zero-libc runtime state for DeepSeek-V4.1-Flash
@@ -275,6 +281,118 @@ struc Dsv41Ctx
     .pf_uniq_off_va:        resq 1                  ; u32[384]
     .pf_tok_list_va:        resq 1                  ; u32[B * 6]
     .pf_slot_list_va:       resq 1                  ; u32[B * 6]
+
+    ; ========================================================================
+    ; Appended DSpark 3-Stage MTP State & Scratch (zero offset changes above)
+    ; ========================================================================
+    ; New DSpark GPU kernel descriptor VAs (3 kernels)
+    .k_dspark_attn:         resq 1
+    .k_dspark_markov:       resq 1
+    .k_dspark_glue:         resq 1
+
+    ; DSpark host runtime state & metrics
+    .ds_active:             resd 1                  ; 1 if resident DSpark active
+    .ds_max_draft:          resd 1                  ; 1..5 (default 5)
+    .ds_fixed_r:            resd 1                  ; 0 = adaptive, else 1..6
+    .ds_win_start:          resd 1                  ; earliest committed pos in ds_win_ring
+    .ds_rounds:             resq 1                  ; total verify rounds
+    .ds_drafted:            resq 1                  ; total draft tokens verified
+    .ds_accepted:           resq 1                  ; total draft tokens accepted
+    .ds_draft_ns:           resq 1                  ; cumulative draft time (ns)
+    .ds_verify_ns:          resq 1                  ; cumulative verify time (ns)
+    .ds_ema_plain_ms:       resq 1                  ; f64 EMA plain 1-row step ms
+    .ds_ema_step_ms:        resq 1                  ; f64 EMA marginal extra-row ms
+    .ds_ema_draft_ms:       resq 1                  ; f64 EMA draft ms
+
+    ; DSpark GPU arenas
+    .ds_arena_va:           resq 1                  ; Device/GTT_CACHED arena (~14 MiB)
+    .ds_arena_bytes:        resq 1
+    .ds_gtt_hs_va:          resq 1                  ; Coherent GTT handshake (~128 KiB)
+
+    ; DSpark stage KV rings & widened F32 norms
+    .ds_win_ring_va:        resq DSV41_N_MTP        ; 3 x bf16[512, 512]
+    .ds_q_norm_f32_va:      resq 1                  ; f32[3, 1280]
+    .ds_kv_norm_f32_va:     resq 1                  ; f32[3, 512]
+    .ds_main_norm_f32_va:   resq 1                  ; f32[5120]
+    .ds_final_norm_f32_va:  resq 1                  ; f32[5120]
+    .ds_conf_f32_va:        resq 1                  ; f32[5376]
+
+    ; DSpark draft + target commit buffers
+    .ds_targets_va:         resq 1                  ; f32[8, 15360] (L37, L38, L39 means)
+    .ds_main_x_va:          resq 1                  ; f32[8, 5120]
+    .ds_blk_kv_va:          resq 1                  ; bf16[8, 512]
+    .ds_hout_va:            resq 1                  ; f32[8, 5120]
+    .ds_logits_va:          resq 1                  ; f32[5, 129280] (2.59 MiB)
+    .ds_mk_pval_va:         resq 1                  ; f32[1024]
+    .ds_mk_pidx_va:         resq 1                  ; u32[1024]
+
+    ; Saved ratio-2 comp_kv_in / comp_gate_in for exact verify rollback (3 x f32[8, 512])
+    .ds_vfy_comp_kv_va:     resq 3
+    .ds_vfy_comp_gate_va:   resq 3
+
+    ; Batched verify / draft activation scratch (B <= 8, independent of pf_act_arena)
+    .ds_vfy_x_hc_va:        resq 1                  ; f32[8, 4, 5120]
+    .ds_vfy_cpre_a_va:      resq 1                  ; f32[8, 4]
+    .ds_vfy_cpre_b_va:      resq 1                  ; f32[8, 4]
+    .ds_vfy_hc_post_va:     resq 1                  ; f32[8, 4]
+    .ds_vfy_hc_comb_va:     resq 1                  ; f32[8, 16]
+    .ds_vfy_h_norm_va:      resq 1                  ; f32[8, 5120]
+    .ds_vfy_qr_buf_va:      resq 1                  ; f32[8, 1280]
+    .ds_vfy_q_buf_va:       resq 1                  ; f32[8, 64, 512]
+    .ds_vfy_kv_in_va:       resq 1                  ; f32[8, 512]
+    .ds_vfy_comp_kv_in_va:  resq 1                  ; f32[8, 512]
+    .ds_vfy_comp_gate_in_va:resq 1                  ; f32[8, 512]
+    .ds_vfy_latent_out_va:  resq 1                  ; f32[8, 512]
+    .ds_vfy_idx_q_buf_va:   resq 1                  ; f32[8, 32, 128]
+    .ds_vfy_idx_k_in_va:    resq 1                  ; f32[8, 128]
+    .ds_vfy_idx_w_buf_va:   resq 1                  ; f32[8, 32]
+    .ds_vfy_attn_out_va:    resq 1                  ; f32[8, 8, 4096]
+    .ds_vfy_wo_mid_va:      resq 1                  ; f32[8, 8192]
+    .ds_vfy_sublayer_out_va:resq 1                  ; f32[8, 5120]
+    .ds_vfy_router_logits_va:resq 1                 ; f32[8, 384]
+    .ds_vfy_moe_mid_va:     resq 1                  ; f32[8, 6, 2304]
+    .ds_vfy_shexp_gate_va:  resq 1                  ; f32[8, 2304]
+    .ds_vfy_shexp_up_va:    resq 1                  ; f32[8, 2304]
+    .ds_vfy_shexp_out_va:   resq 1                  ; f32[8, 5120]
+    .ds_vfy_engram_f32_va:  resq 1                  ; f32[8, 6144]
+    .ds_vfy_engram_kv_va:   resq 1                  ; f32[8, 25600]
+    .ds_vfy_split_buf_va:   resq 1                  ; f32[8, 8, 8192] (2 MiB)
+    .ds_vfy_topk_idx_va:    resq 1                  ; i32[8, 512]
+    .ds_vfy_cand_blocks_va: resq 1                  ; i32[8, 2048]
+    .ds_vfy_head_pval_va:   resq 1                  ; f32[8 * 1010]
+    .ds_vfy_head_pidx_va:   resq 1                  ; u32[8 * 1010]
+    .ds_vfy_head_hot_va:    resq 1                  ; u32[8 * 64]
+    .ds_vfy_head_vval_va:   resq 1                  ; f32[8 * 64]
+    .ds_vfy_head_vidx_va:   resq 1                  ; u32[8 * 64]
+
+    ; Coherent GTT handshake buffers for DSpark draft & verify
+    .ds_tok_ids_va:         resq 1                  ; u32[8]
+    .ds_prev_tok_va:        resq 1                  ; u32[1]
+    .ds_picks_va:           resq 1                  ; u32[8]
+    .ds_conf_out_va:        resq 1                  ; f32[8]
+    .ds_topk_ids_va:        resq 1                  ; u32[8 * 6]
+    .ds_topk_w_va:          resq 1                  ; f32[8 * 6]
+    .ds_engram_raw_w_va:    resq 1                  ; u8[8 * 6144]
+    .ds_engram_raw_s_va:    resq 1                  ; u8[8 * 192]
+
+    ; Host scratch for verify deduplication, deferred unpin & Engram hashes
+    .ds_vfy_cand_active:    resb 8
+    .ds_vfy_prev_pin_cnt:   resd 1
+    ._pad_ds_h:             resd 1
+    .ds_vfy_prev_pins:      resd 64
+    .ds_engram_row_ids:     resd 8 * 48
+    .ds_engram_m_ids:       resd 8 * 24
+
+    ; Appended parallel hc_pre & async Engram fields
+    .k_hc_pre_matvec:       resq 1
+    .k_hc_pre_finalize:     resq 1
+    .hc_partials_va:        resq 1                  ; f32[25 * 4] = 512 B aligned
+    .engram_raw_w1_va:      resq 1                  ; u8[6144] L14 async staging
+    .engram_raw_s1_va:      resq 1                  ; u8[192]  L14 async staging
+    .ds_engram_raw_w1_va:   resq 1                  ; u8[8 * 6144] L14 verify staging
+    .ds_engram_raw_s1_va:   resq 1                  ; u8[8 * 192]  L14 verify staging
+    .engram_async_mask:     resd 1                  ; bit0=L1, bit1=L14 pending async
+    ._pad_eng_async:        resd 1
 endstruc
 
 %endif

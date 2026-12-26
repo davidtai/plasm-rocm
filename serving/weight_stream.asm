@@ -31,6 +31,10 @@ default rel
 
 %include "weight_stream_consts.inc"
 
+; Internal WsRecState.flags bit: active batch compute pin is held on Pool B
+; (used when WS_FLAG_ALLOW_DIRECT_GTT serves Pool B GTT VA while Pool A H2D is in flight).
+%define WS_REC_PIN_HOST_BIT         0x00000004
+
 section .text
 
 global ws_meta_size
@@ -1188,9 +1192,11 @@ ws_host_slot_complete:
 ; ============================================================================
 ws_poll:
     push rbx
+    push rbp
     push r12
     push r13
     push r14
+    push r15
     mov rbx, rdi
     xor r12d, r12d                  ; retired count
 
@@ -1221,7 +1227,8 @@ ws_poll:
     mov [r8], r13d
 
 .poll_vram:
-    ; 2. Retire completed Pool A (VRAM) H2D copies
+    ; 2. Retire completed Pool A (VRAM) H2D copies in O(inflight) via intrusive loading list
+    ;    (pool_vram.arena_cpu: lo32 = head+1, hi32 = tail+1, 0 = empty; WsSlot.io_pending = next).
     cmp dword [rbx + WsEngine.pool_vram + WsPool.loading_cnt], 0
     je .poll_done
     mov rax, [rbx + WsEngine.copy_done]
@@ -1231,19 +1238,46 @@ ws_poll:
     call rax
     mov r13, rax                    ; done_ticket
 
-    xor r14d, r14d                  ; slot idx
+    mov r14d, [rbx + WsEngine.pool_vram + WsPool.arena_cpu]
+    test r14d, r14d
+    jz .poll_done
+    dec r14d                        ; cur slot idx
+    mov r15d, WS_NONE               ; prev slot idx
 .vr_loop:
-    cmp r14d, [rbx + WsEngine.pool_vram + WsPool.num_slots]
-    jae .poll_done
+    cmp r14d, WS_NONE
+    je .poll_done
     mov r8, [rbx + WsEngine.pool_vram + WsPool.slots]
     mov eax, r14d
     shl rax, 5
     lea r9, [r8 + rax]
+    mov ebp, [r9 + WsSlot.io_pending] ; next slot idx in loading list
     cmp dword [r9 + WsSlot.state], WS_SLOT_LOADING
-    jne .vr_next
+    jne .vr_advance
     mov rcx, [r9 + WsSlot.ticket]
     cmp rcx, r13
-    ja .vr_next
+    ja .vr_advance
+
+    ; Unlink r14d from Pool A loading list
+    cmp r15d, WS_NONE
+    jne .vr_unlink_mid
+    cmp ebp, WS_NONE
+    jne .vr_new_head
+    mov qword [rbx + WsEngine.pool_vram + WsPool.arena_cpu], 0
+    jmp .vr_unlinked
+.vr_new_head:
+    lea eax, [ebp + 1]
+    mov [rbx + WsEngine.pool_vram + WsPool.arena_cpu], eax
+    jmp .vr_unlinked
+.vr_unlink_mid:
+    mov eax, r15d
+    shl rax, 5
+    mov [r8 + rax + WsSlot.io_pending], ebp
+    cmp ebp, WS_NONE
+    jne .vr_unlinked
+    lea eax, [r15d + 1]
+    mov [rbx + WsEngine.pool_vram + WsPool.arena_cpu + 4], eax
+.vr_unlinked:
+    mov dword [r9 + WsSlot.io_pending], 0
 
     ; Transition Pool A slot LOADING -> READY
     mov dword [r9 + WsSlot.state], WS_SLOT_READY
@@ -1279,15 +1313,21 @@ ws_poll:
     call ws_update_live_va
 .vr_inc:
     inc r12d
-.vr_next:
-    inc r14d
+    mov r14d, ebp                   ; cur = next (prev unchanged)
+    jmp .vr_loop
+
+.vr_advance:
+    mov r15d, r14d                  ; prev = cur
+    mov r14d, ebp                   ; cur = next
     jmp .vr_loop
 
 .poll_done:
     mov eax, r12d
+    pop r15
     pop r14
     pop r13
     pop r12
+    pop rbp
     pop rbx
     ret
 
@@ -1379,8 +1419,28 @@ ws_try_promote_vram:
     mov [r11 + WsSlot.rec_id], r12d
     mov dword [r11 + WsSlot.state], WS_SLOT_LOADING
     mov dword [r11 + WsSlot.pin_cnt], 1
+    mov dword [r11 + WsSlot.io_pending], WS_NONE
     mov [r11 + WsSlot.ticket], rax
     inc dword [rbx + WsEngine.pool_vram + WsPool.loading_cnt]
+
+    ; Append r14d to Pool A O(inflight) intrusive loading list
+    mov rdx, [rbx + WsEngine.pool_vram + WsPool.arena_cpu]
+    test rdx, rdx
+    jnz .pr_list_append
+    lea ecx, [r14d + 1]
+    mov rdx, rcx
+    shl rdx, 32
+    or rcx, rdx
+    mov [rbx + WsEngine.pool_vram + WsPool.arena_cpu], rcx
+    jmp .pr_list_done
+.pr_list_append:
+    shr rdx, 32
+    dec edx                         ; old tail slot idx
+    shl rdx, 5
+    mov [r10 + rdx + WsSlot.io_pending], r14d
+    lea ecx, [r14d + 1]
+    mov [rbx + WsEngine.pool_vram + WsPool.arena_cpu + 4], ecx
+.pr_list_done:
 
     ; Pin Pool B source slot until H2D copy completes
     mov r10, [rbx + WsEngine.pool_host + WsPool.slots]
@@ -1470,9 +1530,34 @@ ws_prefetch_batch:
     mov eax, ecx
     shl rax, 5
     lea r9, [r8 + rax]
-    inc dword [r9 + WsSlot.pin_cnt] ; active compute pin on Pool A slot
     cmp dword [r9 + WsSlot.state], WS_SLOT_READY
-    jne .pb_next
+    je .pb_vram_ready
+    ; Pool A slot is still LOADING: if ALLOW_DIRECT_GTT && !FORCE_VRAM and Pool B is READY,
+    ; serve Pool B GTT VA immediately and pin Pool B instead of blocking on H2D.
+    mov eax, [rsp + 16]
+    test eax, WS_FLAG_FORCE_VRAM
+    jnz .pb_pin_vram_loading
+    test eax, WS_FLAG_ALLOW_DIRECT_GTT
+    jz .pb_pin_vram_loading
+    mov edx, [r15 + WsRecState.host_slot]
+    cmp edx, WS_NONE
+    je .pb_pin_vram_loading
+    mov r10, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, edx
+    shl rax, 5
+    cmp dword [r10 + rax + WsSlot.state], WS_SLOT_READY
+    jne .pb_pin_vram_loading
+    inc dword [r10 + rax + WsSlot.pin_cnt]
+    or dword [r15 + WsRecState.flags], WS_REC_PIN_HOST_BIT
+    inc qword [rbx + WsEngine.stats + WsStats.direct_gtt_reads]
+    jmp .pb_next
+.pb_pin_vram_loading:
+    inc dword [r9 + WsSlot.pin_cnt] ; active compute pin on Pool A slot
+    and dword [r15 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
+    jmp .pb_next
+.pb_vram_ready:
+    inc dword [r9 + WsSlot.pin_cnt] ; active compute pin on Pool A slot
+    and dword [r15 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
     inc qword [rbx + WsEngine.stats + WsStats.vram_hits]
     lea rdi, [rbx + WsEngine.pool_vram]
     mov esi, ecx
@@ -1521,7 +1606,20 @@ ws_prefetch_batch:
     call ws_try_promote_vram
     test eax, eax
     jz .pb_direct_gtt
+    ; When ALLOW_DIRECT_GTT && !FORCE_VRAM, keep compute pin on Pool B so ws_wait_batch can
+    ; return Pool B GTT VA immediately without spinning on the async H2D promotion ticket.
+    mov eax, [rsp + 16]
+    test eax, WS_FLAG_FORCE_VRAM
+    jnz .pb_pin_vram_new
+    test eax, WS_FLAG_ALLOW_DIRECT_GTT
+    jz .pb_pin_vram_new
+    or dword [r15 + WsRecState.flags], WS_REC_PIN_HOST_BIT
+    inc qword [rbx + WsEngine.stats + WsStats.direct_gtt_reads]
+    inc dword [rsp + 8]             ; h2d_queued++
+    jmp .pb_next
+.pb_pin_vram_new:
     ; Move compute pin from Pool B slot onto new Pool A slot
+    and dword [r15 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
     mov ecx, [r15 + WsRecState.vram_slot]
     mov r8, [rbx + WsEngine.pool_vram + WsPool.slots]
     mov eax, ecx
@@ -1769,7 +1867,18 @@ ws_wait_batch:
     call ws_try_promote_vram
     test eax, eax
     jz .wb_pr_next
+    ; If ALLOW_DIRECT_GTT && !FORCE_VRAM, keep compute pin on Pool B while H2D runs async
+    mov rax, [rsp + 8]
+    test eax, WS_FLAG_FORCE_VRAM
+    jnz .wb_pr_pin_vram
+    test eax, WS_FLAG_ALLOW_DIRECT_GTT
+    jz .wb_pr_pin_vram
+    or dword [r15 + WsRecState.flags], WS_REC_PIN_HOST_BIT
+    inc dword [rsp + 16]
+    jmp .wb_pr_next
+.wb_pr_pin_vram:
     ; Transfer compute pin from Pool B slot to new Pool A slot
+    and dword [r15 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
     mov ecx, [r15 + WsRecState.vram_slot]
     mov r8, [rbx + WsEngine.pool_vram + WsPool.slots]
     mov eax, ecx
@@ -1795,7 +1904,9 @@ ws_wait_batch:
     call rax
 
 .wb_wait_vram:
-    ; Phase 3: wait for all Pool A H2D copies needed by this batch
+    ; Phase 3: wait for Pool A H2D copies needed by this batch.
+    ; When WS_FLAG_ALLOW_DIRECT_GTT && !WS_FLAG_FORCE_VRAM and Pool B is already READY,
+    ; never spin on an in-flight H2D promotion ticket: return the valid Pool B GTT VA now.
     cmp dword [rbx + WsEngine.pool_vram + WsPool.num_slots], 0
     je .wb_emit
 .wb_vr_spin:
@@ -1809,7 +1920,8 @@ ws_wait_batch:
     mov eax, [r12 + r14*4]
     shl rax, 5
     mov r8, [rbx + WsEngine.recs]
-    mov ecx, [r8 + rax + WsRecState.vram_slot]
+    lea r10, [r8 + rax]
+    mov ecx, [r10 + WsRecState.vram_slot]
     cmp ecx, WS_NONE
     je .wb_cv_next
     mov r9, [rbx + WsEngine.pool_vram + WsPool.slots]
@@ -1817,6 +1929,21 @@ ws_wait_batch:
     shl rdx, 5
     cmp dword [r9 + rdx + WsSlot.state], WS_SLOT_LOADING
     jne .wb_cv_next
+    ; In-flight H2D copy: bypass spin if ALLOW_DIRECT_GTT && !FORCE_VRAM && Pool B READY
+    mov rax, [rsp + 8]
+    test eax, WS_FLAG_FORCE_VRAM
+    jnz .wb_cv_must_wait
+    test eax, WS_FLAG_ALLOW_DIRECT_GTT
+    jz .wb_cv_must_wait
+    mov ecx, [r10 + WsRecState.host_slot]
+    cmp ecx, WS_NONE
+    je .wb_cv_must_wait
+    mov r11, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov edx, ecx
+    shl rdx, 5
+    cmp dword [r11 + rdx + WsSlot.state], WS_SLOT_READY
+    je .wb_cv_next
+.wb_cv_must_wait:
     mov r15d, 1
 .wb_cv_next:
     inc r14d
@@ -1828,6 +1955,45 @@ ws_wait_batch:
     jmp .wb_vr_spin
 
 .wb_emit:
+    ; If an async H2D already finished before ws_wait_batch returned, live_va now points to
+    ; Pool A VRAM: move the compute pin from Pool B onto Pool A so Pool B is not over-pinned.
+    cmp dword [rbx + WsEngine.pool_vram + WsPool.num_slots], 0
+    je .wb_emit_vas
+    mov r8, [rbx + WsEngine.recs]
+    xor r14d, r14d
+.wb_pin_sync:
+    cmp r14d, r13d
+    jae .wb_emit_vas
+    mov eax, [r12 + r14*4]
+    shl rax, 5
+    lea r10, [r8 + rax]
+    test dword [r10 + WsRecState.flags], WS_REC_PIN_HOST_BIT
+    jz .wb_ps_next
+    mov ecx, [r10 + WsRecState.vram_slot]
+    cmp ecx, WS_NONE
+    je .wb_ps_next
+    mov r9, [rbx + WsEngine.pool_vram + WsPool.slots]
+    mov edx, ecx
+    shl rdx, 5
+    cmp dword [r9 + rdx + WsSlot.state], WS_SLOT_READY
+    jne .wb_ps_next
+    inc dword [r9 + rdx + WsSlot.pin_cnt]
+    mov ecx, [r10 + WsRecState.host_slot]
+    cmp ecx, WS_NONE
+    je .wb_ps_clr
+    mov r11, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov edx, ecx
+    shl rdx, 5
+    cmp dword [r11 + rdx + WsSlot.pin_cnt], 0
+    je .wb_ps_clr
+    dec dword [r11 + rdx + WsSlot.pin_cnt]
+.wb_ps_clr:
+    and dword [r10 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
+.wb_ps_next:
+    inc r14d
+    jmp .wb_pin_sync
+
+.wb_emit_vas:
     ; Populate out_vas[i] if requested
     mov r9, [rsp + 0]
     test r9, r9
@@ -1874,7 +2040,10 @@ ws_unpin_batch:
     dec dword [r9 + WsRecState.batch_pins]
     jnz .up_next                    ; still pinned by duplicate ref in batch
 
-    ; Last batch pin dropped: release slot compute pin (Pool A if bound, else Pool B)
+    ; Last batch pin dropped: release slot compute pin (Pool B if WS_REC_PIN_HOST_BIT,
+    ; else Pool A if bound, else Pool B).
+    test dword [r9 + WsRecState.flags], WS_REC_PIN_HOST_BIT
+    jnz .up_host_clear
     mov r10d, [r9 + WsRecState.vram_slot]
     cmp r10d, WS_NONE
     je .up_host
@@ -1886,6 +2055,8 @@ ws_unpin_batch:
     dec dword [r11 + rax + WsSlot.pin_cnt]
     jmp .up_next
 
+.up_host_clear:
+    and dword [r9 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
 .up_host:
     mov r10d, [r9 + WsRecState.host_slot]
     cmp r10d, WS_NONE

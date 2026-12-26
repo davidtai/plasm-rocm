@@ -37,6 +37,10 @@ extern dsv41_ctx_init
 extern dsv41_ctx_fini
 extern dsv41_step_token
 extern dsv41_prefill_chunk
+extern dsv41_dspark_draft
+extern dsv41_step_verify
+extern dsv41_dspark_finish_verify
+extern dsv41_dspark_choose_width
 
 section .rodata
 
@@ -55,6 +59,10 @@ s_opt_pf_chunk:     db '--pf-chunk',0
 s_opt_no_head_scr:  db '--no-head-screen',0
 s_opt_smoke_layers: db '--smoke-layers',0
 s_opt_no_engram:    db '--no-engram',0
+s_opt_mtp:          db '--mtp',0
+s_opt_no_mtp:       db '--no-mtp',0
+s_opt_mtp_depth:    db '--mtp-depth',0
+s_opt_mtp_fixed_r:  db '--mtp-fixed-r',0
 s_opt_chat:         db '--chat',0
 s_opt_debug:        db '--debug-stats',0
 s_opt_help:         db '--help',0
@@ -63,6 +71,7 @@ s_opt_h:            db '-h',0
 s_usage:
     db 'Usage: plasm-dsv41 [--model <dir>] [--prompt <text>|--prompt-file <path>]',10
     db '                   [--max-tokens <N>] [--max-seq <N>] [--pf-chunk <N>]',10
+    db '                   [--mtp|--no-mtp] [--mtp-depth <1..5>] [--mtp-fixed-r <1..6>]',10
     db '                   [--no-head-screen] [--smoke-layers <N>] [--chat] [--no-engram]',10
     db '                   [--debug-stats] [--stream-mode <ram|ssd|unified>]',10
     db '                   [--stream-vram-gb <G>] [--stream-ram-gb <G>]',10
@@ -81,6 +90,7 @@ s_hdr_maxseq:       db ' max_seq=',0
 s_hdr_eng:          db ' engram_mask=',0
 s_hdr_pfc:          db ' pf_chunk=',0
 s_hdr_hscr:         db ' head_screen=',0
+s_hdr_mtp:          db ' mtp=',0
 s_hdr_layers:       db ' layers=',0
 s_hdr_out:          db '--- OUTPUT ---',10,0
 s_hdr_end:          db 10,'--- BENCHMARK ---',10,0
@@ -90,6 +100,14 @@ s_m_decode:         db 'Decode tok/s:             ',0
 s_m_ttft:           db 'TTFT (s):                 ',0
 s_m_wall:           db 'Wall time (s):            ',0
 s_m_spec:           db 'Spec-decode hit rate (%): -',10,0
+s_m_spec_pfx:       db 'Spec-decode hit rate (%): ',0
+s_m_spec_mid1:      db '% (',0
+s_m_spec_sl:        db '/',0
+s_m_spec_mid2:      db ', ',0
+s_m_spec_mid3:      db ' tok/round, rounds=',0
+s_m_spec_mid4:      db ', draft=',0
+s_m_spec_mid5:      db ' ms/rnd, verify=',0
+s_m_spec_end:       db ' ms/rnd)',10,0
 s_m_mem:            db 'Peak memory (GiB):        ',0
 s_m_mem_gpu:        db ' (GPU=',0
 s_m_mem_host:       db ' GiB, Host VmHWM=',0
@@ -121,10 +139,16 @@ s_nl:               db 10,0
 
 align 8
 f64_1e9:            dq 1000000000.0
+f64_1e6:            dq 1000000.0
 f64_100:            dq 100.0
 f64_1000:           dq 1000.0
 f64_gib:            dq 1073741824.0
 f64_kib_to_gib:     dq 1048576.0
+f64_ema_alpha:      dq 0.2
+f64_ema_beta:       dq 0.8
+f64_step_min:       dq 1.0
+f64_step_max:       dq 25.0
+f64_one:            dq 1.0
 
 section .bss
 
@@ -136,6 +160,10 @@ g_init_cfg:         resb Dsv41InitCfg_size
 g_ws_stats:         resb WsStats_size
 alignb 16
 g_prompt_ids:       resd MAIN_MAX_PROMPT_TOKS
+g_ds_draft_picks:   resd 8
+g_ds_draft_conf:    resd 8
+g_ds_vfy_toks:      resd 8
+g_ds_vfy_out:       resd 8
 g_dec_buf:          resb 1024
 g_status_buf:       resb 4096
 g_prompt_file_buf:  resb 65536
@@ -470,7 +498,7 @@ _start:
     mov r12, [rsp]                  ; argc
     lea r13, [rsp + 8]              ; argv
     and rsp, -16
-    sub rsp, 160
+    sub rsp, 192
     ; Stack locals:
     ;   [rsp + 0x00]: const char *model_dir
     ;   [rsp + 0x08]: const char *prompt_str
@@ -493,6 +521,12 @@ _start:
     ;   [rsp + 0x64]: u32 no_head_screen
     ;   [rsp + 0x80]: u32 smoke_layers
     ;   [rsp + 0x88]: const char *prompt_file
+    ;   [rsp + 0x90]: u32 no_mtp
+    ;   [rsp + 0x94]: u32 mtp_max_draft
+    ;   [rsp + 0x98]: u32 mtp_fixed_r
+    ;   [rsp + 0xA0]: u64 ds_t0
+    ;   [rsp + 0xA8]: u32 ds_R
+    ;   [rsp + 0xAC]: u32 ds_accepted
 
     lea rax, [s_default_model]
     mov [rsp + 0x00], rax
@@ -509,6 +543,9 @@ _start:
     mov dword [rsp + 0x64], 0
     mov dword [rsp + 0x80], 0
     mov qword [rsp + 0x88], 0
+    mov dword [rsp + 0x90], 0
+    mov dword [rsp + 0x94], 0
+    mov dword [rsp + 0x98], 0
 
     ; Initialize streaming options from env
     lea rdi, [g_ws_opts]
@@ -656,9 +693,55 @@ _start:
     lea rsi, [s_opt_no_engram]
     call m_streq
     test eax, eax
-    jz .chk_chat
+    jz .chk_mtp
     mov dword [rsp + 0x18], 1
     jmp .arg_inc1
+
+.chk_mtp:
+    mov rdi, r15
+    lea rsi, [s_opt_mtp]
+    call m_streq
+    test eax, eax
+    jz .chk_no_mtp
+    mov dword [rsp + 0x90], 0
+    jmp .arg_inc1
+
+.chk_no_mtp:
+    mov rdi, r15
+    lea rsi, [s_opt_no_mtp]
+    call m_streq
+    test eax, eax
+    jz .chk_mtp_depth
+    mov dword [rsp + 0x90], 1
+    jmp .arg_inc1
+
+.chk_mtp_depth:
+    mov rdi, r15
+    lea rsi, [s_opt_mtp_depth]
+    call m_streq
+    test eax, eax
+    jz .chk_mtp_fixed_r
+    test rbx, rbx
+    jz .arg_inc1
+    mov rdi, rbx
+    call m_parse_u32
+    mov [rsp + 0x94], eax
+    add r14, 2
+    jmp .arg_lp
+
+.chk_mtp_fixed_r:
+    mov rdi, r15
+    lea rsi, [s_opt_mtp_fixed_r]
+    call m_streq
+    test eax, eax
+    jz .chk_chat
+    test rbx, rbx
+    jz .arg_inc1
+    mov rdi, rbx
+    call m_parse_u32
+    mov [rsp + 0x98], eax
+    add r14, 2
+    jmp .arg_lp
 
 .chk_chat:
     mov rdi, r15
@@ -769,6 +852,12 @@ _start:
     mov dword [g_ws_opts + WsCliOpts.mode], WS_MODE_SSD_TO_RAM_TO_VRAM
 %endif
 .ws_res:
+%ifndef GFX1151
+    cmp dword [g_ws_opts + WsCliOpts.vram_gb], 0
+    jne .ws_res_go
+    mov dword [g_ws_opts + WsCliOpts.vram_gb], 20
+.ws_res_go:
+%endif
     lea rdi, [g_ws_opts]
     call ws_resolve_opts
     ; Default to O_DIRECT unless env explicitly set it to 0
@@ -822,6 +911,12 @@ _start:
     mov [g_init_cfg + Dsv41InitCfg.pf_chunk], eax
     mov eax, [rsp + 0x80]
     mov [g_init_cfg + Dsv41InitCfg.smoke_layers], eax
+    mov eax, [rsp + 0x90]
+    mov [g_init_cfg + Dsv41InitCfg.no_mtp], eax
+    mov eax, [rsp + 0x94]
+    mov [g_init_cfg + Dsv41InitCfg.mtp_max_draft], eax
+    mov eax, [rsp + 0x98]
+    mov [g_init_cfg + Dsv41InitCfg.mtp_fixed_r], eax
 
     lea rdi, [g_ctx]
     lea rsi, [g_init_cfg]
@@ -929,6 +1024,10 @@ _start:
     call m_eprint
     mov edi, [g_ctx + Dsv41Ctx.head_screen_active]
     call m_eprint_u64
+    lea rdi, [s_hdr_mtp]
+    call m_eprint
+    mov edi, [g_ctx + Dsv41Ctx.ds_active]
+    call m_eprint_u64
     lea rdi, [s_hdr_layers]
     call m_eprint
     mov edi, [g_ctx + Dsv41Ctx.n_layers]
@@ -987,7 +1086,10 @@ _start:
     mov [rsp + 0x54], r15d          ; cur_pos = n_prompt
     mov qword [rsp + 0x48], 0       ; gen_count = 0
 
-    ; 6. Autoregressive greedy decode loop
+    ; 6. Autoregressive greedy decode loop (DSpark speculative or B=1 serial)
+    cmp dword [g_ctx + Dsv41Ctx.ds_active], 0
+    jne .ds_dec_lp
+
 .dec_lp:
     mov eax, [rsp + 0x50]           ; cur_tok
     cmp eax, [g_dsv41_tok_eos]
@@ -1030,6 +1132,227 @@ _start:
     mov [rsp + 0x50], eax
     inc dword [rsp + 0x54]
     jmp .dec_lp
+
+    ; --- DSpark 3-stage MTP speculative decode loop (exact greedy parity) ---
+.ds_dec_lp:
+    mov eax, [rsp + 0x50]           ; cur_tok
+    cmp eax, [g_dsv41_tok_eos]
+    je .dec_done
+    mov ecx, [g_dsv41_tok_eot]
+    cmp ecx, 0xFFFFFFFF
+    je .ds_emit_cur
+    cmp eax, ecx
+    je .dec_done
+
+.ds_emit_cur:
+    mov edi, eax
+    lea rsi, [g_dec_buf]
+    mov edx, 1024
+    call dsv41_tok_decode
+    test rax, rax
+    jle .ds_cnt_cur
+    mov edi, 1
+    lea rsi, [g_dec_buf]
+    mov rdx, rax
+    call m_write_fd
+
+.ds_cnt_cur:
+    inc qword [rsp + 0x48]          ; gen_count++
+    mov eax, [rsp + 0x10]           ; max_tokens
+    sub eax, [rsp + 0x48]           ; rem_tok = max_tokens - gen_count
+    jle .dec_done
+    mov edx, [g_ctx + Dsv41Ctx.max_seq]
+    sub edx, [rsp + 0x54]           ; rem_seq = max_seq - cur_pos
+    jle .dec_done
+
+    ; max_r = min(1 + ds_max_draft, rem_tok, rem_seq)
+    mov r14d, [g_ctx + Dsv41Ctx.ds_max_draft]
+    inc r14d
+    cmp r14d, eax
+    cmova r14d, eax
+    cmp r14d, edx
+    cmova r14d, edx
+    cmp r14d, 1
+    jbe .ds_plain_step
+
+    ; Draft K=5 candidate tokens + confidences
+    call m_now_ns
+    mov [rsp + 0xA0], rax
+    lea rdi, [g_ctx]
+    mov esi, [rsp + 0x50]           ; cur_tok
+    mov edx, [rsp + 0x54]           ; cur_pos
+    lea rcx, [g_ds_draft_picks]
+    lea r8,  [g_ds_draft_conf]
+    call dsv41_dspark_draft
+    test eax, eax
+    js .fail_step
+    call m_now_ns
+    sub rax, [rsp + 0xA0]
+    add [g_ctx + Dsv41Ctx.ds_draft_ns], rax
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e6]
+    mulsd xmm0, [f64_ema_alpha]
+    movsd xmm1, [g_ctx + Dsv41Ctx.ds_ema_draft_ms]
+    mulsd xmm1, [f64_ema_beta]
+    addsd xmm0, xmm1
+    movsd [g_ctx + Dsv41Ctx.ds_ema_draft_ms], xmm0
+
+    ; Truncate max_r before any EOS/EOT in draft_picks[0 .. max_r - 2]
+    xor ecx, ecx
+    lea edx, [r14d - 1]
+    mov r8d, [g_dsv41_tok_eos]
+    mov r9d, [g_dsv41_tok_eot]
+.ds_trunc_lp:
+    cmp ecx, edx
+    jae .ds_trunc_done
+    mov eax, [g_ds_draft_picks + rcx*4]
+    cmp eax, r8d
+    je .ds_trunc_hit
+    cmp r9d, 0xFFFFFFFF
+    je .ds_trunc_nx
+    cmp eax, r9d
+    je .ds_trunc_hit
+.ds_trunc_nx:
+    inc ecx
+    jmp .ds_trunc_lp
+.ds_trunc_hit:
+    lea r14d, [ecx + 1]             ; verify up to j, bonus becomes EOS/EOT
+.ds_trunc_done:
+
+    ; Choose optimal verify width R in [1 .. max_r]
+    lea rdi, [g_ctx]
+    lea rsi, [g_ds_draft_conf]
+    mov edx, r14d
+    call dsv41_dspark_choose_width
+    mov [rsp + 0xA8], eax           ; R
+    cmp eax, 1
+    jbe .ds_plain_step
+
+    ; Build vfy_toks[0] = cur_tok, vfy_toks[1..R-1] = draft_picks[0..R-2]
+    mov ecx, [rsp + 0x50]
+    mov [g_ds_vfy_toks + 0], ecx
+    mov edx, 1
+.ds_cp_vfy:
+    cmp edx, eax
+    jae .ds_run_vfy
+    mov ecx, [g_ds_draft_picks + rdx*4 - 4]
+    mov [g_ds_vfy_toks + rdx*4], ecx
+    inc edx
+    jmp .ds_cp_vfy
+
+.ds_run_vfy:
+    call m_now_ns
+    mov [rsp + 0xA0], rax
+    lea rdi, [g_ctx]
+    lea rsi, [g_ds_vfy_toks]
+    mov edx, [rsp + 0xA8]           ; R
+    mov ecx, [rsp + 0x54]           ; cur_pos
+    lea r8,  [g_ds_vfy_out]
+    call dsv41_step_verify
+    test eax, eax
+    js .fail_step
+    call m_now_ns
+    sub rax, [rsp + 0xA0]
+    add [g_ctx + Dsv41Ctx.ds_verify_ns], rax
+
+    ; Update ds_ema_step_ms = clamp((vfy_ms - ema_plain) / (R - 1), 1.0, 25.0)
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e6]
+    subsd xmm0, [g_ctx + Dsv41Ctx.ds_ema_plain_ms]
+    mov eax, [rsp + 0xA8]
+    dec eax
+    cvtsi2sd xmm1, eax
+    divsd xmm0, xmm1
+    maxsd xmm0, [f64_step_min]
+    minsd xmm0, [f64_step_max]
+    mulsd xmm0, [f64_ema_alpha]
+    movsd xmm1, [g_ctx + Dsv41Ctx.ds_ema_step_ms]
+    mulsd xmm1, [f64_ema_beta]
+    addsd xmm0, xmm1
+    movsd [g_ctx + Dsv41Ctx.ds_ema_step_ms], xmm0
+
+    ; Exact greedy maximal-acceptance check
+    xor r14d, r14d                  ; accepted = 0
+    mov r15d, [rsp + 0xA8]
+    dec r15d                        ; R - 1 = drafted
+.ds_acc_lp:
+    cmp r14d, r15d
+    jae .ds_acc_done
+    mov eax, [g_ds_vfy_out + r14*4]
+    cmp eax, [g_ds_draft_picks + r14*4]
+    jne .ds_acc_done
+    inc r14d
+    jmp .ds_acc_lp
+.ds_acc_done:
+    mov [rsp + 0xAC], r14d          ; accepted
+
+    ; Commit kept targets to ds_win_ring & restore ratio-2 pending if needed
+    lea rdi, [g_ctx]
+    mov esi, [rsp + 0x54]           ; cur_pos
+    mov edx, [rsp + 0xA8]           ; R
+    mov ecx, r14d                   ; accepted
+    call dsv41_dspark_finish_verify
+    test eax, eax
+    js .fail_step
+
+    ; Update speculative counters
+    inc qword [g_ctx + Dsv41Ctx.ds_rounds]
+    movsxd rax, r15d
+    add [g_ctx + Dsv41Ctx.ds_drafted], rax
+    movsxd rax, r14d
+    add [g_ctx + Dsv41Ctx.ds_accepted], rax
+
+    ; Emit accepted draft tokens draft_picks[0 .. accepted - 1]
+    xor ebx, ebx
+.ds_emit_acc:
+    cmp ebx, r14d
+    jae .ds_emit_acc_done
+    mov edi, [g_ds_draft_picks + rbx*4]
+    lea rsi, [g_dec_buf]
+    mov edx, 1024
+    call dsv41_tok_decode
+    test rax, rax
+    jle .ds_emit_acc_cnt
+    mov edi, 1
+    lea rsi, [g_dec_buf]
+    mov rdx, rax
+    call m_write_fd
+.ds_emit_acc_cnt:
+    inc qword [rsp + 0x48]          ; gen_count++
+    inc ebx
+    jmp .ds_emit_acc
+.ds_emit_acc_done:
+    ; Bonus token = vfy_out[accepted]; cur_pos += accepted + 1
+    mov eax, [g_ds_vfy_out + r14*4]
+    mov [rsp + 0x50], eax
+    lea eax, [r14d + 1]
+    add [rsp + 0x54], eax
+    jmp .ds_dec_lp
+
+.ds_plain_step:
+    call m_now_ns
+    mov [rsp + 0xA0], rax
+    lea rdi, [g_ctx]
+    mov esi, [rsp + 0x50]
+    mov edx, [rsp + 0x54]
+    mov ecx, 1
+    call dsv41_step_token
+    test eax, eax
+    js .fail_step
+    mov [rsp + 0x50], eax
+    inc dword [rsp + 0x54]
+    call m_now_ns
+    sub rax, [rsp + 0xA0]
+    add [g_ctx + Dsv41Ctx.ds_verify_ns], rax
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e6]
+    mulsd xmm0, [f64_ema_alpha]
+    movsd xmm1, [g_ctx + Dsv41Ctx.ds_ema_plain_ms]
+    mulsd xmm1, [f64_ema_beta]
+    addsd xmm0, xmm1
+    movsd [g_ctx + Dsv41Ctx.ds_ema_plain_ms], xmm0
+    inc qword [g_ctx + Dsv41Ctx.ds_rounds]
+    jmp .ds_dec_lp
 
 .dec_done:
     call m_now_ns
@@ -1118,8 +1441,65 @@ _start:
     call m_eprint
 
     ; Spec-decode hit rate (%)
+    mov rax, [g_ctx + Dsv41Ctx.ds_drafted]
+    test rax, rax
+    jz .spec_dash
+    lea rdi, [s_m_spec_pfx]
+    call m_eprint
+    mov rax, [g_ctx + Dsv41Ctx.ds_accepted]
+    cvtsi2sd xmm0, rax
+    mulsd xmm0, [f64_100]
+    mov rcx, [g_ctx + Dsv41Ctx.ds_drafted]
+    cvtsi2sd xmm1, rcx
+    divsd xmm0, xmm1
+    call m_eprint_f64_2
+    lea rdi, [s_m_spec_mid1]
+    call m_eprint
+    mov rdi, [g_ctx + Dsv41Ctx.ds_accepted]
+    call m_eprint_u64
+    lea rdi, [s_m_spec_sl]
+    call m_eprint
+    mov rdi, [g_ctx + Dsv41Ctx.ds_drafted]
+    call m_eprint_u64
+    lea rdi, [s_m_spec_mid2]
+    call m_eprint
+    ; tok/round = 1 + accepted / rounds
+    mov rax, [g_ctx + Dsv41Ctx.ds_accepted]
+    cvtsi2sd xmm0, rax
+    mov rcx, [g_ctx + Dsv41Ctx.ds_rounds]
+    cvtsi2sd xmm1, rcx
+    divsd xmm0, xmm1
+    addsd xmm0, [f64_one]
+    call m_eprint_f64_2
+    lea rdi, [s_m_spec_mid3]
+    call m_eprint
+    mov rdi, [g_ctx + Dsv41Ctx.ds_rounds]
+    call m_eprint_u64
+    lea rdi, [s_m_spec_mid4]
+    call m_eprint
+    mov rax, [g_ctx + Dsv41Ctx.ds_draft_ns]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e6]
+    mov rcx, [g_ctx + Dsv41Ctx.ds_rounds]
+    cvtsi2sd xmm1, rcx
+    divsd xmm0, xmm1
+    call m_eprint_f64_2
+    lea rdi, [s_m_spec_mid5]
+    call m_eprint
+    mov rax, [g_ctx + Dsv41Ctx.ds_verify_ns]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e6]
+    mov rcx, [g_ctx + Dsv41Ctx.ds_rounds]
+    cvtsi2sd xmm1, rcx
+    divsd xmm0, xmm1
+    call m_eprint_f64_2
+    lea rdi, [s_m_spec_end]
+    call m_eprint
+    jmp .spec_done
+.spec_dash:
     lea rdi, [s_m_spec]
     call m_eprint
+.spec_done:
 
     ; Peak memory (GiB)
     call m_read_vmhwm_kib

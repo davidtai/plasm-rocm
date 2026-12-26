@@ -19,113 +19,101 @@
 
 // Decode two SPEC1 codewords -> x4096 scaled fp16x2 in dst
 // Uses s64=mult_lo16, s65=mult_hi16, s34=mask, s35=win_mask, v84=PERM_LO, v85=PERM_HI, v86=4096x2
-// Clobbers v94..v97
+// Clobbers v71..v73, v76
 .macro SPEC1_DEC_PAIR_SCALED dst, cw0, cw1
-    v_and_b32_e32        v94, s35, \cw0
-    v_and_b32_e32        v95, s35, \cw1
-    v_mul_u32_u24_e32    v96, s65, v94
-    v_mul_u32_u24_e32    v97, s65, v95
-    v_mul_u32_u24_e32    v94, s64, v94
-    v_mul_u32_u24_e32    v95, s64, v95
-    v_lshl_add_u32       v94, v96, 16, v94
-    v_lshl_add_u32       v95, v97, 16, v95
-    v_and_b32_e32        v96, s34, v94
-    v_and_b32_e32        v97, s34, v95
-    v_perm_b32           v94, v97, v96, v84
-    v_perm_b32           v95, v97, v96, v85
-    v_pk_add_f16         \dst, v94, v95
+    v_and_b32_e32        v71, s35, \cw0
+    v_and_b32_e32        v72, s35, \cw1
+    v_mul_u32_u24_e32    v73, s65, v71
+    v_mul_u32_u24_e32    v76, s65, v72
+    v_mul_u32_u24_e32    v71, s64, v71
+    v_mul_u32_u24_e32    v72, s64, v72
+    v_lshl_add_u32       v71, v73, 16, v71
+    v_lshl_add_u32       v72, v76, 16, v72
+    v_and_b32_e32        v73, s34, v71
+    v_and_b32_e32        v76, s34, v72
+    v_add_f16_e32        \dst\().l, v73.l, v73.h
+    v_add_f16_e32        \dst\().h, v76.l, v76.h
     v_pk_mul_f16         \dst, \dst, v86
 .endm
 
 // Register-only STQ TENSOR_CORE_PERM (p0..p3) -> RDNA3.5 8-VGPR WMMA fragment v[40:47]
-// Uses v74=v_perm_lo, v75=v_perm_hi, s62=0xAAAAAAAA, s63=0xCCCCCCCC
-// Clobbers p0..p3 and v94..v97
+// Stage 2 (quad_perm:[2,3,0,1]) is eliminated on RDNA3.5 by routing bperm(v74/v75) directly!
 .macro STQ_W_TRANSPOSE_G11 p0, p1, p2, p3
     s_mov_b32            vcc_lo, s62
-    v_cndmask_b32_e32    v94, \p2, \p0, vcc_lo
-    v_cndmask_b32_e32    v95, \p3, \p1, vcc_lo
-    v_mov_b32_dpp        v96, v94 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
-    v_mov_b32_dpp        v97, v95 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
-    v_cndmask_b32_e32    \p0, \p0, v96, vcc_lo
-    v_cndmask_b32_e32    \p2, v96, \p2, vcc_lo
-    v_cndmask_b32_e32    \p1, \p1, v97, vcc_lo
-    v_cndmask_b32_e32    \p3, v97, \p3, vcc_lo
-
-    s_mov_b32            vcc_lo, s63
-    v_cndmask_b32_e32    v94, \p1, \p0, vcc_lo
-    v_cndmask_b32_e32    v95, \p3, \p2, vcc_lo
-    v_mov_b32_dpp        v96, v94 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
-    v_mov_b32_dpp        v97, v95 quad_perm:[2,3,0,1] row_mask:0xf bank_mask:0xf
-    v_cndmask_b32_e32    \p0, \p0, v96, vcc_lo
-    v_cndmask_b32_e32    \p2, \p2, v97, vcc_lo
-    v_cndmask_b32_e32    \p1, v96, \p1, vcc_lo
-    v_cndmask_b32_e32    \p3, v97, \p3, vcc_lo
+    v_cndmask_b32_e32    v71, \p2, \p0, vcc_lo
+    v_cndmask_b32_e32    v72, \p3, \p1, vcc_lo
+    v_mov_b32_dpp        v73, v71 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_mov_b32_dpp        v76, v72 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf
+    v_cndmask_b32_e32    \p0, \p0, v73, vcc_lo
+    v_cndmask_b32_e32    \p2, v73, \p2, vcc_lo
+    v_cndmask_b32_e32    \p1, \p1, v76, vcc_lo
+    v_cndmask_b32_e32    \p3, v76, \p3, vcc_lo
 
     ds_bpermute_b32      v40, v74, \p0
     ds_bpermute_b32      v41, v74, \p2
-    ds_bpermute_b32      v42, v74, \p1
-    ds_bpermute_b32      v43, v74, \p3
-    ds_bpermute_b32      v44, v75, \p0
-    ds_bpermute_b32      v45, v75, \p2
+    ds_bpermute_b32      v42, v75, \p0
+    ds_bpermute_b32      v43, v75, \p2
+    ds_bpermute_b32      v44, v74, \p1
+    ds_bpermute_b32      v45, v74, \p3
     ds_bpermute_b32      v46, v75, \p1
     ds_bpermute_b32      v47, v75, \p3
     s_waitcnt            lgkmcnt(0)
 .endm
 
-// Register-only 128-point FWHT on v[88:91], scratch v[94:100], v1=lane, v87=(lane^16)*4
+// Register-only 128-point FWHT on v[88:91], scratch v[52:58], v1=lane, v47=(lane^16)*4
 .macro G11_FWHT_DPP_STAGE dpp_op, bit_mask
-    v_mov_b32_dpp        v94, v88 \dpp_op row_mask:0xf bank_mask:0xf
-    v_mov_b32_dpp        v95, v89 \dpp_op row_mask:0xf bank_mask:0xf
-    v_mov_b32_dpp        v96, v90 \dpp_op row_mask:0xf bank_mask:0xf
-    v_mov_b32_dpp        v97, v91 \dpp_op row_mask:0xf bank_mask:0xf
-    v_and_b32_e32        v100, \bit_mask, v1
-    v_cmp_ne_u32_e32     vcc_lo, 0, v100
-    v_add_f32_e32        v98, v88, v94
-    v_sub_f32_e32        v99, v94, v88
-    v_cndmask_b32_e32    v88, v98, v99, vcc_lo
-    v_add_f32_e32        v98, v89, v95
-    v_sub_f32_e32        v99, v95, v89
-    v_cndmask_b32_e32    v89, v98, v99, vcc_lo
-    v_add_f32_e32        v98, v90, v96
-    v_sub_f32_e32        v99, v96, v90
-    v_cndmask_b32_e32    v90, v98, v99, vcc_lo
-    v_add_f32_e32        v98, v91, v97
-    v_sub_f32_e32        v99, v97, v91
-    v_cndmask_b32_e32    v91, v98, v99, vcc_lo
+    v_mov_b32_dpp        v52, v88 \dpp_op row_mask:0xf bank_mask:0xf
+    v_mov_b32_dpp        v53, v89 \dpp_op row_mask:0xf bank_mask:0xf
+    v_mov_b32_dpp        v54, v90 \dpp_op row_mask:0xf bank_mask:0xf
+    v_mov_b32_dpp        v55, v91 \dpp_op row_mask:0xf bank_mask:0xf
+    v_and_b32_e32        v58, \bit_mask, v1
+    v_cmp_ne_u32_e32     vcc_lo, 0, v58
+    v_add_f32_e32        v56, v88, v52
+    v_sub_f32_e32        v57, v52, v88
+    v_cndmask_b32_e32    v88, v56, v57, vcc_lo
+    v_add_f32_e32        v56, v89, v53
+    v_sub_f32_e32        v57, v53, v89
+    v_cndmask_b32_e32    v89, v56, v57, vcc_lo
+    v_add_f32_e32        v56, v90, v54
+    v_sub_f32_e32        v57, v54, v90
+    v_cndmask_b32_e32    v90, v56, v57, vcc_lo
+    v_add_f32_e32        v56, v91, v55
+    v_sub_f32_e32        v57, v55, v91
+    v_cndmask_b32_e32    v91, v56, v57, vcc_lo
 .endm
 
 .macro G11_FWHT128_V88_91
-    v_add_f32_e32        v94, v88, v89
-    v_sub_f32_e32        v95, v88, v89
-    v_add_f32_e32        v96, v90, v91
-    v_sub_f32_e32        v97, v90, v91
-    v_add_f32_e32        v88, v94, v96
-    v_add_f32_e32        v89, v95, v97
-    v_sub_f32_e32        v90, v94, v96
-    v_sub_f32_e32        v91, v95, v97
+    v_add_f32_e32        v52, v88, v89
+    v_sub_f32_e32        v53, v88, v89
+    v_add_f32_e32        v54, v90, v91
+    v_sub_f32_e32        v55, v90, v91
+    v_add_f32_e32        v88, v52, v54
+    v_add_f32_e32        v89, v53, v55
+    v_sub_f32_e32        v90, v52, v54
+    v_sub_f32_e32        v91, v53, v55
     G11_FWHT_DPP_STAGE   "quad_perm:[1,0,3,2]", 1
     G11_FWHT_DPP_STAGE   "quad_perm:[2,3,0,1]", 2
     G11_FWHT_DPP_STAGE   "row_xmask:4",         4
     G11_FWHT_DPP_STAGE   "row_xmask:8",         8
-    ds_bpermute_b32      v94, v87, v88
-    ds_bpermute_b32      v95, v87, v89
-    ds_bpermute_b32      v96, v87, v90
-    ds_bpermute_b32      v97, v87, v91
+    ds_bpermute_b32      v52, v47, v88
+    ds_bpermute_b32      v53, v47, v89
+    ds_bpermute_b32      v54, v47, v90
+    ds_bpermute_b32      v55, v47, v91
     s_waitcnt            lgkmcnt(0)
-    v_and_b32_e32        v100, 16, v1
-    v_cmp_ne_u32_e32     vcc_lo, 0, v100
-    v_add_f32_e32        v98, v88, v94
-    v_sub_f32_e32        v99, v94, v88
-    v_cndmask_b32_e32    v88, v98, v99, vcc_lo
-    v_add_f32_e32        v98, v89, v95
-    v_sub_f32_e32        v99, v95, v89
-    v_cndmask_b32_e32    v89, v98, v99, vcc_lo
-    v_add_f32_e32        v98, v90, v96
-    v_sub_f32_e32        v99, v96, v90
-    v_cndmask_b32_e32    v90, v98, v99, vcc_lo
-    v_add_f32_e32        v98, v91, v97
-    v_sub_f32_e32        v99, v97, v91
-    v_cndmask_b32_e32    v91, v98, v99, vcc_lo
+    v_and_b32_e32        v58, 16, v1
+    v_cmp_ne_u32_e32     vcc_lo, 0, v58
+    v_add_f32_e32        v56, v88, v52
+    v_sub_f32_e32        v57, v52, v88
+    v_cndmask_b32_e32    v88, v56, v57, vcc_lo
+    v_add_f32_e32        v56, v89, v53
+    v_sub_f32_e32        v57, v53, v89
+    v_cndmask_b32_e32    v89, v56, v57, vcc_lo
+    v_add_f32_e32        v56, v90, v54
+    v_sub_f32_e32        v57, v54, v90
+    v_cndmask_b32_e32    v90, v56, v57, vcc_lo
+    v_add_f32_e32        v56, v91, v55
+    v_sub_f32_e32        v57, v55, v91
+    v_cndmask_b32_e32    v91, v56, v57, vcc_lo
 .endm
 
 // One K-tile decode + 1..4 M-tile RDNA3.5 FP16 WMMAs (xrd = v80..v83, double-buffered wA/wB)
@@ -161,20 +149,20 @@
     v_alignbit_b32       v91, v89, v88, v7          // d0
     v_alignbit_b32       v92, v90, v89, v7          // d1
 
-    v_lshrrev_b32_e32    v98, 10, v92
-    v_lshrrev_b32_e32    v99, 4,  v92
-    SPEC1_DEC_PAIR_SCALED v88, v98, v99             // p0
+    v_lshrrev_b32_e32    v77, 10, v92
+    v_lshrrev_b32_e32    v78, 4,  v92
+    SPEC1_DEC_PAIR_SCALED v88, v77, v78             // p0
 
-    v_alignbit_b32       v98, v92, v91, 30
-    v_alignbit_b32       v99, v92, v91, 24
-    SPEC1_DEC_PAIR_SCALED v89, v98, v99             // p1
+    v_alignbit_b32       v77, v92, v91, 30
+    v_alignbit_b32       v78, v92, v91, 24
+    SPEC1_DEC_PAIR_SCALED v89, v77, v78             // p1
 
-    v_alignbit_b32       v98, v92, v91, 18
-    v_alignbit_b32       v99, v92, v91, 12
-    SPEC1_DEC_PAIR_SCALED v90, v98, v99             // p2
+    v_alignbit_b32       v77, v92, v91, 18
+    v_alignbit_b32       v78, v92, v91, 12
+    SPEC1_DEC_PAIR_SCALED v90, v77, v78             // p2
 
-    v_alignbit_b32       v98, v92, v91, 6
-    SPEC1_DEC_PAIR_SCALED v93, v98, v91             // p3
+    v_alignbit_b32       v77, v92, v91, 6
+    SPEC1_DEC_PAIR_SCALED v93, v77, v91             // p3
 
     // Load M-tile 0 X_frag (32B = 2 b128) overlapped with W transpose bpermutes
     ds_load_b128         v[48:51], \xrd_reg offset:0
@@ -470,26 +458,11 @@ k_stq_spec1_n96_wmma_pf:
     v_lshlrev_b32_e32    v83, 5, v83
     v_add_nc_u32_e32     v83, v88, v83
 
-    // Epilogue LDS store address (RDNA3.5 D[r] = col 2*r + half):
-    //   v76 = (lane&15)*512 + wave*64 + (lane>>4)*4
-    v_and_b32_e32        v76, 15, v1
-    v_lshlrev_b32_e32    v76, 9, v76
-    s_lshl_b32           s46, s16, 6
-    v_add_nc_u32_e32     v76, s46, v76
-    v_lshrrev_b32_e32    v88, 4, v1
-    v_lshlrev_b32_e32    v88, 2, v88
-    v_add_nc_u32_e32     v76, v76, v88
-
-    // FWHT x16 permute addr
-    v_xor_b32_e32        v87, 16, v1
-    v_lshlrev_b32_e32    v87, 2, v87
-
     // Constants
     v_mov_b32_e32        v84, 0x05040100            // STQ_PERM_LO
     v_mov_b32_e32        v85, 0x07060302            // STQ_PERM_HI
     v_mov_b32_e32        v86, 0x6C006C00            // fp16x2(4096.0, 4096.0)
     s_mov_b32            s62, 0xAAAAAAAA
-    s_mov_b32            s63, 0xCCCCCCCC
     s_mov_b32            s29, 128
 
     v_cmp_gt_u32_e32     vcc_lo, s30, v78
@@ -508,52 +481,52 @@ k_stq_spec1_n96_wmma_pf:
     s_cmp_eq_u32         s30, 64
     s_cbranch_scc0       .Lx_load_partial
 
-    global_load_b128     v[100:103], v68, s[8:9] offset:0
-    global_load_b128     v[104:107], v69, s[8:9] offset:0
-    global_load_b32      v64,  v2, s[6:7] offset:0
-    global_load_b32      v65,  v3, s[6:7] offset:0
+    global_load_b128     v[48:51], v68, s[8:9] offset:0
+    global_load_b128     v[52:55], v69, s[8:9] offset:0
+    global_load_b32      v64, v2, s[6:7] offset:0
+    global_load_b32      v65, v3, s[6:7] offset:0
     s_add_u32            s6, s6, s22
     s_addc_u32           s7, s7, 0
-    global_load_b32      v108, v2, s[6:7] offset:0
-    global_load_b32      v109, v3, s[6:7] offset:0
+    global_load_b32      v66, v2, s[6:7] offset:0
+    global_load_b32      v70, v3, s[6:7] offset:0
     s_add_u32            s6, s6, s22
     s_addc_u32           s7, s7, 0
     s_waitcnt            vmcnt(4)
-    ds_store_b128        v67, v[100:103] offset:0
-    ds_store_b128        v67, v[104:107] offset:4096
+    ds_store_b128        v67, v[48:51] offset:0
+    ds_store_b128        v67, v[52:55] offset:4096
     s_branch             .Lx_store_sync
 
 .Lx_load_partial:
-    v_mov_b32_e32        v100, 0
-    v_mov_b32_e32        v101, 0
-    v_mov_b32_e32        v102, 0
-    v_mov_b32_e32        v103, 0
+    v_mov_b32_e32        v48, 0
+    v_mov_b32_e32        v49, 0
+    v_mov_b32_e32        v50, 0
+    v_mov_b32_e32        v51, 0
     s_and_saveexec_b32   s46, s59
-    global_load_b128     v[100:103], v68, s[8:9] offset:0
+    global_load_b128     v[48:51], v68, s[8:9] offset:0
     s_mov_b32            exec_lo, s46
 
     s_cmp_lt_u32         32, s30
     s_cbranch_scc0       .Lx_part_no_b
-    v_mov_b32_e32        v104, 0
-    v_mov_b32_e32        v105, 0
-    v_mov_b32_e32        v106, 0
-    v_mov_b32_e32        v107, 0
+    v_mov_b32_e32        v52, 0
+    v_mov_b32_e32        v53, 0
+    v_mov_b32_e32        v54, 0
+    v_mov_b32_e32        v55, 0
     s_and_saveexec_b32   s46, s60
-    global_load_b128     v[104:107], v69, s[8:9] offset:0
+    global_load_b128     v[52:55], v69, s[8:9] offset:0
     s_mov_b32            exec_lo, s46
 .Lx_part_no_b:
     s_waitcnt            vmcnt(0)
-    ds_store_b128        v67, v[100:103] offset:0
+    ds_store_b128        v67, v[48:51] offset:0
     s_cmp_lt_u32         32, s30
     s_cbranch_scc0       .Lx_part_pf
-    ds_store_b128        v67, v[104:107] offset:4096
+    ds_store_b128        v67, v[52:55] offset:4096
 .Lx_part_pf:
-    global_load_b32      v64,  v2, s[6:7] offset:0
-    global_load_b32      v65,  v3, s[6:7] offset:0
+    global_load_b32      v64, v2, s[6:7] offset:0
+    global_load_b32      v65, v3, s[6:7] offset:0
     s_add_u32            s6, s6, s22
     s_addc_u32           s7, s7, 0
-    global_load_b32      v108, v2, s[6:7] offset:0
-    global_load_b32      v109, v3, s[6:7] offset:0
+    global_load_b32      v66, v2, s[6:7] offset:0
+    global_load_b32      v70, v3, s[6:7] offset:0
     s_add_u32            s6, s6, s22
     s_addc_u32           s7, s7, 0
 
@@ -564,10 +537,10 @@ k_stq_spec1_n96_wmma_pf:
     s_add_u32            s8, s8, s29
     s_addc_u32           s9, s9, 0
 
-    SPEC1_N96_KTILE      0, v80, v64,  v65
-    SPEC1_N96_KTILE      1, v81, v108, v109
-    SPEC1_N96_KTILE      2, v82, v64,  v65
-    SPEC1_N96_KTILE      3, v83, v108, v109
+    SPEC1_N96_KTILE      0, v80, v64, v65
+    SPEC1_N96_KTILE      1, v81, v66, v70
+    SPEC1_N96_KTILE      2, v82, v64, v65
+    SPEC1_N96_KTILE      3, v83, v66, v70
 
     s_barrier
     s_add_u32            s24, s24, 1
@@ -575,25 +548,35 @@ k_stq_spec1_n96_wmma_pf:
     s_cbranch_scc1       .Lkc_loop
 
     // ========================================================================
-    // Epilogue: Preload svh_f32 * HAD_SCALE -> v[104:107]
+    // Epilogue: Preload svh_f32 * HAD_SCALE -> v[40:43], epilogue addrs v[44:47]
     // ========================================================================
     v_lshlrev_b32_e32    v88, 3, v1
-    global_load_b64      v[104:105], v88, s[10:11] offset:0
+    global_load_b64      v[40:41], v88, s[10:11] offset:0
+    // Recompute epilogue LDS store addr (v44) & FWHT x16 addr (v47) while svh loads
+    v_and_b32_e32        v44, 15, v1
+    v_lshlrev_b32_e32    v44, 9, v44
+    s_lshl_b32           s46, s16, 6
+    v_add_nc_u32_e32     v44, s46, v44
+    v_lshrrev_b32_e32    v88, 4, v1
+    v_lshlrev_b32_e32    v88, 2, v88
+    v_add_nc_u32_e32     v44, v44, v88
+    v_xor_b32_e32        v47, 16, v1
+    v_lshlrev_b32_e32    v47, 2, v47
     s_waitcnt            vmcnt(0)
 
-    v_lshrrev_b32_e32    v106, 16, v104
-    v_lshrrev_b32_e32    v107, 16, v105
-    v_cvt_f32_f16_e32    v104, v104
-    v_cvt_f32_f16_e32    v106, v106
-    v_cvt_f32_f16_e32    v105, v105
-    v_cvt_f32_f16_e32    v107, v107
+    v_lshrrev_b32_e32    v42, 16, v40
+    v_lshrrev_b32_e32    v43, 16, v41
+    v_cvt_f32_f16_e32    v40, v40
+    v_cvt_f32_f16_e32    v42, v42
+    v_cvt_f32_f16_e32    v41, v41
+    v_cvt_f32_f16_e32    v43, v43
 
     s_mov_b32            s46, 0x3DB504F3            // HAD_SCALE = 1/sqrt(128)
-    v_mul_f32_e32        v104, s46, v104            // svh0 * HAD_SCALE
-    v_mul_f32_e32        v88,  s46, v106            // svh1 * HAD_SCALE
-    v_mul_f32_e32        v106, s46, v105            // svh2 * HAD_SCALE
-    v_mov_b32_e32        v105, v88
-    v_mul_f32_e32        v107, s46, v107            // svh3 * HAD_SCALE
+    v_mul_f32_e32        v40, s46, v40              // svh0 * HAD_SCALE
+    v_mul_f32_e32        v88, s46, v42              // svh1 * HAD_SCALE
+    v_mul_f32_e32        v42, s46, v41              // svh2 * HAD_SCALE
+    v_mov_b32_e32        v41, v88
+    v_mul_f32_e32        v43, s46, v43              // svh3 * HAD_SCALE
 
     // Advance y base
     s_mul_i32            s46, s39, s38
@@ -612,22 +595,22 @@ k_stq_spec1_n96_wmma_pf:
     s_add_u32            s4,  s4,  s46
     s_addc_u32           s5,  s5,  0
 
-    v_lshlrev_b32_e32    v77, 4, v1                 // lane * 16
+    v_lshlrev_b32_e32    v45, 4, v1                 // lane * 16
     s_lshl_b32           s46, s16, 9                // wave * 512
-    v_add_nc_u32_e32     v101, s46, v77             // LDS epilogue read
+    v_add_nc_u32_e32     v46, s46, v45              // LDS epilogue read
 
 .macro EPILOGUE_MT mt, a0, a1, a2, a3, a4, a5, a6, a7
     s_cmp_lt_u32         \mt, s43
     s_cbranch_scc0       .Ldone
 
-    ds_store_b32         v76, \a0 offset:0
-    ds_store_b32         v76, \a1 offset:8
-    ds_store_b32         v76, \a2 offset:16
-    ds_store_b32         v76, \a3 offset:24
-    ds_store_b32         v76, \a4 offset:32
-    ds_store_b32         v76, \a5 offset:40
-    ds_store_b32         v76, \a6 offset:48
-    ds_store_b32         v76, \a7 offset:56
+    ds_store_b32         v44, \a0 offset:0
+    ds_store_b32         v44, \a1 offset:8
+    ds_store_b32         v44, \a2 offset:16
+    ds_store_b32         v44, \a3 offset:24
+    ds_store_b32         v44, \a4 offset:32
+    ds_store_b32         v44, \a5 offset:40
+    ds_store_b32         v44, \a6 offset:48
+    ds_store_b32         v44, \a7 offset:56
     s_waitcnt            lgkmcnt(0)
     s_barrier
 
@@ -635,36 +618,36 @@ k_stq_spec1_n96_wmma_pf:
     s_add_u32            s48, s16, (\mt * 16)
     s_cmp_lt_u32         s48, s30
     s_cbranch_scc0       .Lskip_ta_\@
-    ds_load_b128         v[88:91], v101 offset:0
+    ds_load_b128         v[88:91], v46 offset:0
     s_waitcnt            lgkmcnt(0)
     G11_FWHT128_V88_91
-    v_mul_f32_e32        v88, v88, v104
-    v_mul_f32_e32        v89, v89, v105
-    v_mul_f32_e32        v90, v90, v106
-    v_mul_f32_e32        v91, v91, v107
+    v_mul_f32_e32        v88, v88, v40
+    v_mul_f32_e32        v89, v89, v41
+    v_mul_f32_e32        v90, v90, v42
+    v_mul_f32_e32        v91, v91, v43
     s_mul_i32            s46, s48, s25
     s_mul_hi_u32         s47, s48, s25
     s_add_u32            s50, s4,  s46
     s_addc_u32           s51, s5,  s47
-    global_store_b128    v77, v[88:91], s[50:51] offset:0
+    global_store_b128    v45, v[88:91], s[50:51] offset:0
 .Lskip_ta_\@:
 
     // Token B: mt*16 + wave + 8
     s_add_u32            s48, s16, (\mt * 16 + 8)
     s_cmp_lt_u32         s48, s30
     s_cbranch_scc0       .Lskip_tb_\@
-    ds_load_b128         v[88:91], v101 offset:4096
+    ds_load_b128         v[88:91], v46 offset:4096
     s_waitcnt            lgkmcnt(0)
     G11_FWHT128_V88_91
-    v_mul_f32_e32        v88, v88, v104
-    v_mul_f32_e32        v89, v89, v105
-    v_mul_f32_e32        v90, v90, v106
-    v_mul_f32_e32        v91, v91, v107
+    v_mul_f32_e32        v88, v88, v40
+    v_mul_f32_e32        v89, v89, v41
+    v_mul_f32_e32        v90, v90, v42
+    v_mul_f32_e32        v91, v91, v43
     s_mul_i32            s46, s48, s25
     s_mul_hi_u32         s47, s48, s25
     s_add_u32            s50, s4,  s46
     s_addc_u32           s51, s5,  s47
-    global_store_b128    v77, v[88:91], s[50:51] offset:0
+    global_store_b128    v45, v[88:91], s[50:51] offset:0
 .Lskip_tb_\@:
     .if \mt < 3
         s_barrier
@@ -691,7 +674,7 @@ k_stq_spec1_n96_wmma_pf:
     .amdhsa_user_sgpr_kernarg_segment_ptr 1
     .amdhsa_system_sgpr_workgroup_id_x 1
     .amdhsa_system_vgpr_workitem_id 0
-    .amdhsa_next_free_vgpr 112
+    .amdhsa_next_free_vgpr 96
     .amdhsa_next_free_sgpr 68
     .amdhsa_reserve_vcc 1
     .amdhsa_wavefront_size32 1
@@ -718,7 +701,7 @@ amdhsa.kernels:
     .kernarg_segment_align: 8
     .wavefront_size: 32
     .sgpr_count:     68
-    .vgpr_count:     112
+    .vgpr_count:     96
     .max_flat_workgroup_size: 256
 ...
 .end_amdgpu_metadata

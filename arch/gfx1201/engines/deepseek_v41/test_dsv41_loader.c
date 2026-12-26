@@ -179,6 +179,25 @@ typedef struct {
 _Static_assert(sizeof(Dsv41Globals) == 0x200, "Dsv41Globals size mismatch");
 
 typedef struct {
+    uint32_t loaded_mtp_trunk_mask;
+    uint32_t loaded_mtp_expert_mask;
+    uint64_t total_mtp_trunk_bytes;
+    uint64_t total_mtp_expert_bytes;
+    Dsv41StqLin   main_proj;
+    Dsv41DenseRef main_norm;
+    Dsv41DenseRef final_norm;
+    Dsv41DenseRef markov_embed;
+    Dsv41DenseRef markov_head;
+    Dsv41DenseRef conf_proj;
+    uint64_t mtp_expert_gate_tr_va[3];
+    uint64_t mtp_expert_up_tr_va[3];
+    uint64_t mtp_expert_dn_tr_va[3];
+    uint8_t  _pad_ds[136];
+    Dsv41Layer stages[3];
+} Dsv41DsparkIndex;
+_Static_assert(sizeof(Dsv41DsparkIndex) == 0x7A00, "Dsv41DsparkIndex size mismatch");
+
+typedef struct {
     Dsv41Globals globals;
     uint64_t loaded_trunk_mask;
     uint64_t loaded_expert_mask;
@@ -198,9 +217,11 @@ typedef struct {
     int32_t  last_err;
     uint8_t  _pad[148];
     Dsv41Layer layers[40];
+    Dsv41DsparkIndex dspark;
 } Dsv41PackIndex;
 _Static_assert(offsetof(Dsv41PackIndex, layers) == 0x300, "Dsv41PackIndex layers offset");
-_Static_assert(sizeof(Dsv41PackIndex) == 0x64300, "Dsv41PackIndex size mismatch");
+_Static_assert(offsetof(Dsv41PackIndex, dspark) == 0x64300, "Dsv41PackIndex dspark offset");
+_Static_assert(sizeof(Dsv41PackIndex) == 0x6BD00, "Dsv41PackIndex size mismatch");
 
 typedef struct {
     uint32_t n_layers;
@@ -323,6 +344,9 @@ extern int32_t  engram_table_open(EngramTable *tab, const EngramTableCfg *cfg);
 extern void     engram_table_close(EngramTable *tab);
 extern int32_t  engram_table_read_rows(EngramTable *tab, const uint32_t *row_ids,
                                        uint32_t count, uint8_t *out_w, uint8_t *out_s);
+extern int32_t  engram_table_submit_async(EngramTable *tab, const uint32_t *row_ids,
+                                          uint32_t n_rows, void *dst_w, void *dst_s);
+extern int32_t  engram_table_reap_async(EngramTable *tab);
 
 #define CHECK(cond, ...) do {                                              \
     if (!(cond)) {                                                         \
@@ -703,6 +727,75 @@ static void test_engram_cache_and_io(void) {
         free(cmem);
     }
 
+    // 3c. Async submit+reap parity test vs synchronous engram_table_read_rows (io_uring & pread64)
+    uint8_t ref_w[100 * 256], ref_s[100 * 8];
+    uint8_t async_w[100 * 256], async_s[100 * 8];
+    {
+        EngramTableCfg ref_cfg = {
+            .path = spath, .rows = NROWS,
+            .w_off = idx->globals.engram_w0.file_off,
+            .s_off = idx->globals.engram_s0.file_off,
+            .cache = NULL, .w_row = 256, .sdim = 8,
+            .use_uring = 1u, .use_odirect = 1u,
+        };
+        EngramTable rtab;
+        CHECK(engram_table_open(&rtab, &ref_cfg) == 0, "async ref open failed");
+        CHECK(engram_table_read_rows(&rtab, batch, 100, ref_w, ref_s) == 0, "async ref read failed");
+        engram_table_close(&rtab);
+    }
+
+    for (int mode = 0; mode < 2; mode++) {
+        uint64_t csz = engram_cache_meta_size(256, 256, 8);
+        void *cmem = calloc(1, csz);
+        EngramRowCache cache;
+        CHECK(engram_cache_init(&cache, cmem, csz, 256, 256, 8) == 0, "async cache init failed");
+
+        EngramTableCfg cfg = {
+            .path = spath, .rows = NROWS,
+            .w_off = idx->globals.engram_w0.file_off,
+            .s_off = idx->globals.engram_s0.file_off,
+            .cache = &cache, .w_row = 256, .sdim = 8,
+            .use_uring = (mode == 0) ? 1u : 0u,
+            .use_odirect = 1u,
+        };
+        EngramTable tab;
+        CHECK(engram_table_open(&tab, &cfg) == 0, "async table open mode=%d failed", mode);
+
+        // Cold single-wave 24-row decode batch (standard decode size)
+        memset(async_w, 0, sizeof(async_w));
+        memset(async_s, 0, sizeof(async_s));
+        int32_t pend24 = engram_table_submit_async(&tab, batch, 24, async_w, async_s);
+        CHECK(pend24 > 0, "async submit 24-row expected pending > 0, got %d", pend24);
+        CHECK(engram_table_reap_async(&tab) == 0, "async reap 24-row failed");
+        CHECK(memcmp(async_w, ref_w, 24 * 256) == 0 && memcmp(async_s, ref_s, 24 * 8) == 0,
+              "async 24-row bit-exact parity mismatch mode=%d", mode);
+
+        // Cold + partial-hit multi-wave 100-row batch (80 unique rows > 64)
+        memset(async_w, 0, sizeof(async_w));
+        memset(async_s, 0, sizeof(async_s));
+        int32_t pend100 = engram_table_submit_async(&tab, batch, 100, async_w, async_s);
+        CHECK(pend100 > 0, "async submit 100-row expected pending > 0, got %d", pend100);
+        CHECK(engram_table_reap_async(&tab) == 0, "async reap 100-row failed");
+        CHECK(memcmp(async_w, ref_w, sizeof(ref_w)) == 0 && memcmp(async_s, ref_s, sizeof(ref_s)) == 0,
+              "async 100-row bit-exact parity mismatch mode=%d", mode);
+
+        // Warm 100% cache hit: submit returns 0 immediately, reap is a no-op, 0 new SSD reads
+        uint64_t reads_before = tab.ssd_reads;
+        memset(async_w, 0, sizeof(async_w));
+        memset(async_s, 0, sizeof(async_s));
+        int32_t pend_warm = engram_table_submit_async(&tab, batch, 100, async_w, async_s);
+        CHECK(pend_warm == 0, "async warm submit expected 0 pending, got %d", pend_warm);
+        CHECK(engram_table_reap_async(&tab) == 0, "async warm reap failed");
+        CHECK(tab.ssd_reads == reads_before, "async warm triggered SSD I/O");
+        CHECK(memcmp(async_w, ref_w, sizeof(ref_w)) == 0 && memcmp(async_s, ref_s, sizeof(ref_s)) == 0,
+              "async warm bit-exact parity mismatch mode=%d", mode);
+
+        printf("[PASS] test_engram_async_parity mode=%s (uring=%u pend24=%d pend100=%d ssd_reads=%" PRIu64 ")\n",
+               mode == 0 ? "io_uring" : "pread64", tab.uring_active, pend24, pend100, tab.ssd_reads);
+        engram_table_close(&tab);
+        free(cmem);
+    }
+
     unlink(spath);
     free(idx);
 }
@@ -734,6 +827,26 @@ static void test_real_pack(const char *pack_dir) {
     printf("  expert_shards      : %d / 40 (mask=0x%010" PRIx64 ")\n", n_exp, idx->loaded_expert_mask);
     printf("  engram_shards      : mask=0x%x (L1 rows=%u, L14 rows=%u)\n",
            idx->globals.engram_loaded_mask, idx->globals.engram_w0.dim0, idx->globals.engram_w1.dim0);
+    printf("  dspark_mtp_shards  : trunk_mask=0x%x (%.2f MiB), expert_mask=0x%x (%.2f GiB)\n",
+           idx->dspark.loaded_mtp_trunk_mask,
+           (double)idx->dspark.total_mtp_trunk_bytes / (1024.0 * 1024.0),
+           idx->dspark.loaded_mtp_expert_mask,
+           (double)idx->dspark.total_mtp_expert_bytes / (1024.0 * 1024.0 * 1024.0));
+    if (idx->dspark.loaded_mtp_trunk_mask == 7 && idx->dspark.loaded_mtp_expert_mask == 7) {
+        CHECK(idx->dspark.main_proj.in_dim == 15360 && idx->dspark.main_proj.out_dim == 5120 &&
+              idx->dspark.main_proj.rate_n == 64, "bad dspark main_proj");
+        CHECK(idx->dspark.markov_embed.dim0 == 129280 && idx->dspark.markov_embed.dim1 == 256,
+              "bad dspark markov_embed");
+        CHECK(idx->dspark.markov_head.dim0 == 129280 && idx->dspark.markov_head.dim1 == 256,
+              "bad dspark markov_head");
+        for (int s = 0; s < 3; s++) {
+            Dsv41RateGroup *rg = &idx->dspark.stages[s].rate_groups[0];
+            CHECK(rg->expert_count == 128 && rg->n_gate == 32 && rg->n_up == 32 && rg->n_dn == 32,
+                  "bad dspark stage %d rate group", s);
+            CHECK(rg->gate_tr_len == 377487360ULL && rg->up_tr_len == 377487360ULL &&
+                  rg->dn_tr_len == 377487360ULL, "bad dspark stage %d trellis len", s);
+        }
+    }
     printf("  __pad__ skipped    : %u\n", idx->n_pads_skipped);
     printf("  vision skipped     : %u tensors (%.2f MiB)\n",
            idx->globals.vision_skipped_count, (double)idx->globals.vision_skipped_bytes / (1024.0 * 1024.0));

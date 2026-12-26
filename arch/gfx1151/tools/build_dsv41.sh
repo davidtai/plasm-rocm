@@ -26,8 +26,8 @@ cp "$PORT/arch/gfx1151/runtime/kfd_consts.inc" "$B/kfd_consts.inc"
 cp "$PORT/arch/gfx1151/runtime/kfd.asm" "$B/kfd.asm"
 cp "$SRC/dsv41_consts.inc" "$SRC/dsv41_engine.inc" "$SRC/dsv41_engram_token_map.bin" "$B/dsv41/"
 cp "$SRC/dsv41_main.asm" "$SRC/dsv41_forward.asm" "$SRC/dsv41_prefill.asm" \
-   "$SRC/dsv41_weights_load.asm" "$SRC/dsv41_warm.asm" "$SRC/stq_safetensors.asm" \
-   "$SRC/engram_io.asm" "$SRC/dsv41_tokenizer.asm" "$B/dsv41/"
+   "$SRC/dsv41_dspark.asm" "$SRC/dsv41_weights_load.asm" "$SRC/dsv41_warm.asm" \
+   "$SRC/stq_safetensors.asm" "$SRC/engram_io.asm" "$SRC/dsv41_tokenizer.asm" "$B/dsv41/"
 
 cd "$B/dsv41"
 
@@ -86,8 +86,9 @@ build_native_s_kblob() {
   python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$w/k.so" "$name" "build/$name.bin"
 }
 
-# 1. Translate & pack all 24 gfx1201 -> gfx1151 GPU kernel blobs
-for k in k_dsv41_embed_q4g64 k_dsv41_hc_pre k_dsv41_hc_post \
+# 1. Translate & pack all 29 gfx1201 -> gfx1151 GPU kernel blobs
+for k in k_dsv41_embed_q4g64 k_dsv41_hc_pre k_dsv41_hc_pre_matvec \
+         k_dsv41_hc_pre_finalize k_dsv41_hc_post \
          k_dsv41_gate_logits k_dsv41_router_top6 \
          k_dsv41_engram_dequant_mxfp8 k_dsv41_engram_apply \
          k_dsv41_swiglu_clamp_add k_dsv41_rmsnorm_argmax; do
@@ -109,6 +110,10 @@ for k in k_dsv41_had128_suh_batch k_dsv41_pf_glue; do
   build_translated_kblob "$k" "$SRC/kernels_pf/$k.asm" "$SRC/kernels_pf/" "$PORT/serving/stq/"
 done
 
+for k in k_dsv41_dspark_attn k_dsv41_dspark_markov k_dsv41_dspark_glue; do
+  build_translated_kblob "$k" "$SRC/kernels_dspark/$k.asm" "$SRC/kernels_dspark/" "$SRC/kernels_attn/"
+done
+
 # 4 native gfx1151 FP16 WMMA prefill kernels (NOT run through plasm_isa.py)
 for k in k_stq_spec1_n64_wmma_pf k_stq_spec1_n96_wmma_pf k_stq_pair1_wmma_moe_gu k_stq_pair1_wmma_moe_dn; do
   build_native_s_kblob "$k" "$SRC/kernels_pf/gfx1151/$k.s"
@@ -124,7 +129,7 @@ if grep -qiE 'invalid|<unknown>' "$B/work/k_stream_copy.dis"; then
 fi
 python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$B/work/k_stream_copy.o" "k_stream_copy" "build/k_stream_copy.bin"
 
-# Verify all 29 gfx1151 kernel blobs via amdgpu.py
+# Verify all 34 gfx1151 kernel blobs via amdgpu.py
 for kb in build/*.bin; do
   python3 -I "$AMDGPU" --arch gfx1151 --skip-desc 256 --objdump "$OBJDUMP" "$kb" | tail -n 1
 done
@@ -143,12 +148,13 @@ INCS=(-I.. -I. -I"$PORT/serving" -I"$PORT/serving/stq")
 "$NASM" "${WFLAGS[@]}" "${INCS[@]}" dsv41_warm.asm -o build/dsv41_warm.o
 "$NASM" "${WFLAGS[@]}" "${INCS[@]}" dsv41_forward.asm -o build/dsv41_forward.o
 "$NASM" "${WFLAGS[@]}" "${INCS[@]}" dsv41_prefill.asm -o build/dsv41_prefill.o
+"$NASM" "${WFLAGS[@]}" "${INCS[@]}" dsv41_dspark.asm -o build/dsv41_dspark.o
 "$NASM" "${WFLAGS[@]}" "${INCS[@]}" dsv41_main.asm -o build/dsv41_main.o
 
 # 3. Link static zero-libc ELF64 binary
 BIN="build/plasm-dsv41-gfx1151"
 "$LD" -static -nostdlib -z noexecstack -o "$BIN" \
-  build/dsv41_main.o build/dsv41_forward.o build/dsv41_prefill.o \
+  build/dsv41_main.o build/dsv41_forward.o build/dsv41_prefill.o build/dsv41_dspark.o \
   build/dsv41_weights_load.o build/dsv41_warm.o build/stq_safetensors.o \
   build/engram_io.o build/dsv41_tokenizer.o build/kfd.o \
   build/weight_stream.o build/ws_bridge.o

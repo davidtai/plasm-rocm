@@ -21,6 +21,8 @@
 ;   engram_table_open(tab, cfg) -> i32
 ;   engram_table_close(tab)
 ;   engram_table_read_rows(tab, row_ids, count, out_w, out_s) -> i32
+;   engram_table_submit_async(tab, row_ids, n_rows, dst_w, dst_s) -> i32
+;   engram_table_reap_async(tab) -> i32
 ; ============================================================================
 
 bits 64
@@ -39,6 +41,41 @@ default rel
 %define ENGRAM_BOUNCE_STRIDE 16384              ; 8K weights + 8K scales per unique row
 %define ENGRAM_BOUNCE_BYTES  (DSV41_ENGRAM_BATCH_MAX * ENGRAM_BOUNCE_STRIDE)
 
+; Async submit/reap state stored inside EngramTable._pad (+0xD0..+0xFF, 48 B)
+%define ET_ASYNC_CTX         0xD0
+%define ET_ASYNC_PEND        0xD8
+%define ET_ASYNC_FLAGS       0xDC               ; bit 0 = active, bit 1 = uring_submitted
+%define ET_ASYNC_DST_W       0xE0
+%define ET_ASYNC_DST_S       0xE8
+%define ET_ASYNC_NROWS       0xF0
+%define ET_ASYNC_NMISS       0xF4
+%define ET_ASYNC_NUNIQ       0xF8
+%define ET_ASYNC_NSQES       0xFC
+
+%define ENGRAM_ASYNC_CTX_SZ   65536
+%define ENGRAM_ASYNC_MAX_ROWS 7680
+%define AC_UNIQ_IDS           0x0000            ; u32[64]  (256 B)
+%define AC_W_PADS             0x0100            ; u32[64]  (256 B)
+%define AC_S_PADS             0x0200            ; u32[64]  (256 B)
+%define AC_MIN_OK             0x0300            ; u64[128] (1024 B)
+%define AC_WAVE_END           0x0700            ; u32
+%define AC_SQES_REM_SUB       0x0704            ; u32
+%define AC_MISSED             0x0800            ; u32[7680] (30720 B)
+%define AC_ROW_IDS            0x8000            ; u32[7680] (30720 B)
+
+; Copy rcx bytes from rsi -> rdi using rep movsq (256B = 32 qwords, 8B = 1 qword)
+; with a byte tail only if len is not a multiple of 8. Clobbers rax, rcx, rsi, rdi.
+%macro ENGRAM_COPY_QWORDS 0
+    mov rax, rcx
+    shr rcx, 3
+    rep movsq
+    mov ecx, eax
+    and ecx, 7
+    jz %%done
+    rep movsb
+%%done:
+%endmacro
+
 section .text
 
 global engram_unpack_token_map
@@ -51,6 +88,8 @@ global engram_cache_insert
 global engram_table_open
 global engram_table_close
 global engram_table_read_rows
+global engram_table_submit_async
+global engram_table_reap_async
 
 ; ============================================================================
 ; i32 engram_unpack_token_map(u32 *out_map [rdi], const u8 *packed [rsi],
@@ -1100,7 +1139,7 @@ engram_cache_lookup:
     mov rax, r9
     imul rax, rcx
     add rsi, rax
-    rep movsb
+    ENGRAM_COPY_QWORDS
 
 .ecl_cp_s:
     mov ecx, [rbx + EngramRowCache.sl]
@@ -1116,7 +1155,7 @@ engram_cache_lookup:
     mov rax, r9
     imul rax, rcx
     add rsi, rax
-    rep movsb
+    ENGRAM_COPY_QWORDS
     jmp .ecl_next
 
 .ecl_miss:
@@ -1283,7 +1322,7 @@ engram_cache_insert:
     mov rax, r9
     imul rax, rcx
     add rdi, rax
-    rep movsb
+    ENGRAM_COPY_QWORDS
 
 .eci_ins_s:
     mov ecx, [rbx + EngramRowCache.sl]
@@ -1299,7 +1338,7 @@ engram_cache_insert:
     mov rax, r9
     imul rax, rcx
     add rdi, rax
-    rep movsb
+    ENGRAM_COPY_QWORDS
 
 .eci_next:
     inc r15d
@@ -1596,6 +1635,17 @@ engram_table_close:
     push rbx
     mov rbx, rdi
 
+    mov rdi, [rbx + ET_ASYNC_CTX]
+    test rdi, rdi
+    jz .etc_bounce
+    mov rsi, ENGRAM_ASYNC_CTX_SZ
+    mov eax, DSV41_SYS_munmap
+    syscall
+    mov qword [rbx + ET_ASYNC_CTX], 0
+    mov dword [rbx + ET_ASYNC_FLAGS], 0
+    mov dword [rbx + ET_ASYNC_PEND], 0
+
+.etc_bounce:
     mov rdi, [rbx + EngramTable.bounce_buf]
     test rdi, rdi
     jz .etc_ur1
@@ -2161,7 +2211,7 @@ engram_table_read_rows:
     add rsi, [rbx + EngramTable.bounce_buf]
     mov eax, [rbp - 0x260 + r9*4]   ; head_pad
     add rsi, rax
-    rep movsb
+    ENGRAM_COPY_QWORDS
 
 .etr_sc_s:
     mov ecx, [rbx + EngramTable.sdim]
@@ -2179,7 +2229,7 @@ engram_table_read_rows:
     add rsi, [rbx + EngramTable.bounce_buf]
     mov eax, [rbp - 0x360 + r9*4]   ; head_pad_s
     add rsi, rax
-    rep movsb
+    ENGRAM_COPY_QWORDS
 
 .etr_sc_nxt:
     inc r15d
@@ -2228,6 +2278,563 @@ engram_table_read_rows:
 .etr_ok_fast:
     xor eax, eax
     add rsp, 0x778
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; i32 engram_table_submit_async(EngramTable *tab [rdi], const u32 *row_ids [rsi],
+;                               u32 n_rows [edx], void *dst_w [rcx], void *dst_s [r8])
+; Non-blocking Engram prefetch:
+;   - Probes 8-way RowCache (copies hits immediately via rep movsq)
+;   - Deduplicates wave 0 misses (up to 64 unique rows)
+;   - When io_uring is active, queues IORING_OP_READ SQEs and submits with
+;     io_uring_enter(to_submit, min_complete=0, flags=0) (non-blocking)
+;   - Returns >= 0 pending count (0 if 100% cache hit), or < 0 error code.
+; ============================================================================
+engram_table_submit_async:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 40
+    mov rbx, rdi                    ; tab
+    mov [rbp - 0x38], rsi           ; row_ids
+    mov [rbp - 0x40], edx           ; n_rows
+    mov [rbp - 0x48], rcx           ; dst_w
+    mov [rbp - 0x50], r8            ; dst_s
+
+    mov dword [rbx + ET_ASYNC_FLAGS], 0
+    mov dword [rbx + ET_ASYNC_PEND], 0
+    test edx, edx
+    jz .esa_zero
+    cmp edx, ENGRAM_ASYNC_MAX_ROWS
+    ja .esa_err_param
+
+    ; Lazily mmap 64 KiB async scratch block
+    mov r12, [rbx + ET_ASYNC_CTX]
+    test r12, r12
+    jnz .esa_ctx_ok
+    mov eax, DSV41_SYS_mmap
+    xor edi, edi
+    mov rsi, ENGRAM_ASYNC_CTX_SZ
+    mov edx, WS_PROT_READ | WS_PROT_WRITE
+    mov r10d, WS_MAP_PRIVATE | WS_MAP_ANONYMOUS
+    mov r8d, -1
+    xor r9d, r9d
+    syscall
+    cmp rax, -4095
+    jae .esa_err_mmap
+    mov [rbx + ET_ASYNC_CTX], rax
+    mov r12, rax
+
+.esa_ctx_ok:
+    mov rax, [rbp - 0x48]
+    mov [rbx + ET_ASYNC_DST_W], rax
+    mov rax, [rbp - 0x50]
+    mov [rbx + ET_ASYNC_DST_S], rax
+    mov ecx, [rbp - 0x40]
+    mov [rbx + ET_ASYNC_NROWS], ecx
+
+    ; Copy row_ids into async_ctx + AC_ROW_IDS
+    lea rdi, [r12 + AC_ROW_IDS]
+    mov rsi, [rbp - 0x38]
+    rep movsd
+
+    ; Probe RowCache (copies cache hits via rep movsq)
+    mov rdi, [rbx + EngramTable.cache]
+    test rdi, rdi
+    jz .esa_all_miss
+    lea rsi, [r12 + AC_ROW_IDS]
+    mov edx, [rbx + ET_ASYNC_NROWS]
+    mov rcx, [rbx + ET_ASYNC_DST_W]
+    mov r8, [rbx + ET_ASYNC_DST_S]
+    lea r9, [r12 + AC_MISSED]
+    call engram_cache_lookup
+    mov [rbx + ET_ASYNC_NMISS], eax
+    test eax, eax
+    jz .esa_zero
+    jmp .esa_dedup_w0
+
+.esa_all_miss:
+    mov ecx, [rbx + ET_ASYNC_NROWS]
+    mov [rbx + ET_ASYNC_NMISS], ecx
+    lea rdi, [r12 + AC_MISSED]
+    xor eax, eax
+.esa_am_lp:
+    cmp eax, ecx
+    jae .esa_dedup_w0
+    mov [rdi + rax*4], eax
+    inc eax
+    jmp .esa_am_lp
+
+.esa_dedup_w0:
+    ; Collect up to 64 distinct row IDs for wave 0
+    xor r13d, r13d                  ; n_uniq = 0
+    xor r14d, r14d                  ; wave_end = 0
+    mov r15d, [rbx + ET_ASYNC_NMISS]
+.esa_col:
+    cmp r14d, r15d
+    jae .esa_col_done
+    mov eax, [r12 + AC_MISSED + r14*4]
+    mov esi, [r12 + AC_ROW_IDS + rax*4]
+    xor edx, edx
+.esa_dd:
+    cmp edx, r13d
+    jae .esa_new_u
+    cmp [r12 + AC_UNIQ_IDS + rdx*4], esi
+    je .esa_col_nxt
+    inc edx
+    jmp .esa_dd
+.esa_new_u:
+    cmp r13d, DSV41_ENGRAM_BATCH_MAX
+    jae .esa_col_done
+    mov eax, esi
+    cmp rax, [rbx + EngramTable.rows]
+    jae .esa_err_param
+    mov [r12 + AC_UNIQ_IDS + r13*4], esi
+    inc r13d
+.esa_col_nxt:
+    inc r14d
+    jmp .esa_col
+
+.esa_col_done:
+    mov [r12 + AC_WAVE_END], r14d
+    mov [rbx + ET_ASYNC_NUNIQ], r13d
+
+    cmp dword [rbx + EngramTable.uring_active], 0
+    jne .esa_uring
+    ; pread64 fallback: defer synchronous reads to engram_table_reap_async
+    mov dword [rbx + ET_ASYNC_FLAGS], 1
+    mov dword [rbx + ET_ASYNC_NSQES], 0
+    mov eax, [rbx + ET_ASYNC_NMISS]
+    mov [rbx + ET_ASYNC_PEND], eax
+    jmp .esa_ret
+
+.esa_uring:
+    mov rax, [rbx + EngramTable.uring_sq_tail]
+    mov r13d, [rax]                 ; local sq_tail
+    xor r14d, r14d                  ; n_sqes = 0
+    xor r15d, r15d                  ; u = 0 .. n_uniq - 1
+
+.esa_ur_lp:
+    cmp r15d, [rbx + ET_ASYNC_NUNIQ]
+    jae .esa_ur_submit
+    mov eax, [r12 + AC_UNIQ_IDS + r15*4]
+
+    ; Weight segment SQE
+    mov ecx, [rbx + EngramTable.w_row]
+    imul rax, rcx
+    add rax, [rbx + EngramTable.w_off]
+    mov r8, rax
+    and r8, DSV41_PAGE_MASK
+    mov [r12 + AC_W_PADS + r15*4], r8d
+    mov r9, rax
+    and r9, ~DSV41_PAGE_MASK
+    lea r10, [r8 + rcx]             ; min_ok
+    mov [r12 + AC_MIN_OK + r14*8], r10
+    lea r11, [r10 + DSV41_PAGE_MASK]
+    and r11, ~DSV41_PAGE_MASK       ; aligned_len
+
+    mov eax, r13d
+    and eax, [rbx + EngramTable.uring_sq_mask]
+    mov rdx, [rbx + EngramTable.uring_sq_array]
+    mov [rdx + rax*4], eax
+    shl rax, 6
+    add rax, [rbx + EngramTable.uring_sqes]
+    mov qword [rax + 0], 0
+    mov qword [rax + 8], 0
+    mov qword [rax + 16], 0
+    mov qword [rax + 24], 0
+    mov qword [rax + 32], 0
+    mov qword [rax + 40], 0
+    mov qword [rax + 48], 0
+    mov qword [rax + 56], 0
+    mov byte [rax + 0], IORING_OP_READ
+    mov edx, [rbx + EngramTable.fd]
+    mov [rax + 4], edx
+    mov [rax + 8], r9
+    mov rdx, r15
+    shl rdx, 14
+    add rdx, [rbx + EngramTable.bounce_buf]
+    mov [rax + 16], rdx
+    mov [rax + 24], r11d
+    mov [rax + 32], r14
+    inc r13d
+    inc r14d
+    inc qword [rbx + EngramTable.ssd_reads]
+    add [rbx + EngramTable.ssd_bytes], r11
+
+    ; Scale segment SQE (if sdim > 0)
+    mov ecx, [rbx + EngramTable.sdim]
+    test ecx, ecx
+    jz .esa_ur_nxt
+    mov eax, [r12 + AC_UNIQ_IDS + r15*4]
+    imul rax, rcx
+    add rax, [rbx + EngramTable.s_off]
+    mov r8, rax
+    and r8, DSV41_PAGE_MASK
+    mov [r12 + AC_S_PADS + r15*4], r8d
+    mov r9, rax
+    and r9, ~DSV41_PAGE_MASK
+    lea r10, [r8 + rcx]
+    mov [r12 + AC_MIN_OK + r14*8], r10
+    lea r11, [r10 + DSV41_PAGE_MASK]
+    and r11, ~DSV41_PAGE_MASK
+
+    mov eax, r13d
+    and eax, [rbx + EngramTable.uring_sq_mask]
+    mov rdx, [rbx + EngramTable.uring_sq_array]
+    mov [rdx + rax*4], eax
+    shl rax, 6
+    add rax, [rbx + EngramTable.uring_sqes]
+    mov qword [rax + 0], 0
+    mov qword [rax + 8], 0
+    mov qword [rax + 16], 0
+    mov qword [rax + 24], 0
+    mov qword [rax + 32], 0
+    mov qword [rax + 40], 0
+    mov qword [rax + 48], 0
+    mov qword [rax + 56], 0
+    mov byte [rax + 0], IORING_OP_READ
+    mov edx, [rbx + EngramTable.fd]
+    mov [rax + 4], edx
+    mov [rax + 8], r9
+    mov rdx, r15
+    shl rdx, 14
+    add rdx, 8192
+    add rdx, [rbx + EngramTable.bounce_buf]
+    mov [rax + 16], rdx
+    mov [rax + 24], r11d
+    mov [rax + 32], r14
+    inc r13d
+    inc r14d
+    inc qword [rbx + EngramTable.ssd_reads]
+    add [rbx + EngramTable.ssd_bytes], r11
+
+.esa_ur_nxt:
+    inc r15d
+    jmp .esa_ur_lp
+
+.esa_ur_submit:
+    sfence
+    mov rdx, [rbx + EngramTable.uring_sq_tail]
+    mov [rdx], r13d
+    mov [rbx + ET_ASYNC_NSQES], r14d
+
+    ; Non-blocking submit: io_uring_enter(to_submit=n_sqes, min_complete=0, flags=0)
+.esa_enter:
+    mov eax, DSV41_SYS_io_uring_enter
+    mov edi, [rbx + EngramTable.uring_fd]
+    mov esi, r14d                   ; to_submit
+    xor edx, edx                    ; min_complete = 0 (non-blocking)
+    xor r10d, r10d                  ; flags = 0
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -DSV41_EINTR
+    je .esa_enter
+    test rax, rax
+    js .esa_err_read
+
+    mov ecx, r14d
+    sub ecx, eax
+    cmp ecx, 0
+    jge .esa_rem_ok
+    xor ecx, ecx
+.esa_rem_ok:
+    mov [r12 + AC_SQES_REM_SUB], ecx
+    mov dword [rbx + ET_ASYNC_FLAGS], 3 ; active | uring_submitted
+    mov [rbx + ET_ASYNC_PEND], r14d
+    mov eax, r14d                   ; return pending SQE count (>= 0)
+    jmp .esa_ret
+
+.esa_zero:
+    xor eax, eax
+    jmp .esa_ret
+.esa_err_param:
+    mov eax, DSV41_ERR_PARAM
+    jmp .esa_ret
+.esa_err_mmap:
+    mov eax, DSV41_ERR_MMAP
+    jmp .esa_ret
+.esa_err_read:
+    mov eax, DSV41_ERR_READ
+.esa_ret:
+    add rsp, 40
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+; ============================================================================
+; i32 engram_table_reap_async(EngramTable *tab [rdi])
+; Reaps CQEs submitted by engram_table_submit_async, scatters rows to
+; dst_w/dst_s via rep movsq, completes any remaining waves or pread64
+; fallback, and inserts fetched rows into RowCache. Returns 0 on success.
+; ============================================================================
+engram_table_reap_async:
+    push rbp
+    mov rbp, rsp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 24
+    mov rbx, rdi                    ; tab
+
+    mov eax, [rbx + ET_ASYNC_FLAGS]
+    test eax, 1
+    jz .era_ok                      ; nothing pending
+    mov [rbp - 0x38], eax           ; save flags
+    mov dword [rbx + ET_ASYNC_FLAGS], 0
+    mov dword [rbx + ET_ASYNC_PEND], 0
+
+    mov r12, [rbx + ET_ASYNC_CTX]
+    test r12, r12
+    jz .era_err_param
+
+    test dword [rbp - 0x38], 2      ; uring_submitted?
+    jz .era_fallback_waves
+
+    ; --- Reap wave 0 io_uring CQEs ---
+    mov r15d, [r12 + AC_SQES_REM_SUB] ; remaining to submit
+    mov r13d, [rbx + ET_ASYNC_NSQES]  ; remaining to reap
+.era_ur_enter:
+    mov eax, DSV41_SYS_io_uring_enter
+    mov edi, [rbx + EngramTable.uring_fd]
+    mov esi, r15d
+    mov edx, r13d
+    mov r10d, IORING_ENTER_GETEVENTS
+    xor r8d, r8d
+    xor r9d, r9d
+    syscall
+    cmp rax, -DSV41_EINTR
+    je .era_ur_enter
+    test rax, rax
+    js .era_err_read
+    sub r15d, eax
+    cmp r15d, 0
+    jge .era_ur_reap
+    xor r15d, r15d
+
+.era_ur_reap:
+    mov r8, [rbx + EngramTable.uring_cq_head]
+    mov r9, [rbx + EngramTable.uring_cq_tail]
+    mov ecx, [r8]
+    mov edx, [r9]
+    lfence
+    xor r14d, r14d                  ; err flag
+.era_cqe_lp:
+    cmp ecx, edx
+    je .era_cqe_upd
+    mov eax, ecx
+    and eax, [rbx + EngramTable.uring_cq_mask]
+    shl rax, 4
+    add rax, [rbx + EngramTable.uring_cqes]
+    mov rsi, [rax + 0]              ; user_data (sqe ordinal)
+    mov edi, [rax + 8]              ; res (i32)
+    cmp edi, 0
+    jl .era_cqe_bad
+    movsxd rdi, edi
+    cmp rdi, [r12 + AC_MIN_OK + rsi*8]
+    jae .era_cqe_ok
+.era_cqe_bad:
+    mov r14d, 1
+.era_cqe_ok:
+    inc ecx
+    dec r13d
+    jmp .era_cqe_lp
+.era_cqe_upd:
+    sfence
+    mov [r8], ecx
+    test r14d, r14d
+    jnz .era_err_read
+    cmp r13d, 0
+    jg .era_ur_enter
+
+    ; Scatter wave 0 [0, wave_end) from bounce_buf -> dst_w / dst_s via rep movsq
+    xor r15d, r15d                  ; m = 0
+    mov r14d, [r12 + AC_WAVE_END]
+.era_sc0_lp:
+    cmp r15d, r14d
+    jae .era_after_w0
+    mov eax, [r12 + AC_MISSED + r15*4]
+    mov esi, [r12 + AC_ROW_IDS + rax*4]
+    xor edx, edx
+.era_find0:
+    cmp [r12 + AC_UNIQ_IDS + rdx*4], esi
+    je .era_got0
+    inc edx
+    jmp .era_find0
+.era_got0:
+    mov r8d, eax                    ; pos
+    mov r9d, edx                    ; u
+    mov ecx, [rbx + EngramTable.w_row]
+    test ecx, ecx
+    jz .era_sc0_s
+    mov rdi, [rbx + ET_ASYNC_DST_W]
+    test rdi, rdi
+    jz .era_sc0_s
+    mov rax, r8
+    imul rax, rcx
+    add rdi, rax
+    mov rsi, r9
+    shl rsi, 14
+    add rsi, [rbx + EngramTable.bounce_buf]
+    mov eax, [r12 + AC_W_PADS + r9*4]
+    add rsi, rax
+    ENGRAM_COPY_QWORDS
+.era_sc0_s:
+    mov ecx, [rbx + EngramTable.sdim]
+    test ecx, ecx
+    jz .era_sc0_nxt
+    mov rdi, [rbx + ET_ASYNC_DST_S]
+    test rdi, rdi
+    jz .era_sc0_nxt
+    mov rax, r8
+    imul rax, rcx
+    add rdi, rax
+    mov rsi, r9
+    shl rsi, 14
+    add rsi, 8192
+    add rsi, [rbx + EngramTable.bounce_buf]
+    mov eax, [r12 + AC_S_PADS + r9*4]
+    add rsi, rax
+    ENGRAM_COPY_QWORDS
+.era_sc0_nxt:
+    inc r15d
+    jmp .era_sc0_lp
+
+.era_after_w0:
+    mov r13d, r14d                  ; wave_start = wave_end
+    jmp .era_rem_waves
+
+.era_fallback_waves:
+    xor r13d, r13d                  ; wave_start = 0 (pread64 fallback processes all waves)
+
+.era_rem_waves:
+    ; Process any remaining misses in 64-unique-row waves (handles pread64 & >64 misses)
+    cmp r13d, [rbx + ET_ASYNC_NMISS]
+    jae .era_insert
+    xor r14d, r14d                  ; n_uniq = 0
+    mov r15d, r13d                  ; wave_end = wave_start
+.era_col:
+    cmp r15d, [rbx + ET_ASYNC_NMISS]
+    jae .era_do_rd
+    mov eax, [r12 + AC_MISSED + r15*4]
+    mov esi, [r12 + AC_ROW_IDS + rax*4]
+    xor edx, edx
+.era_dd:
+    cmp edx, r14d
+    jae .era_nu
+    cmp [r12 + AC_UNIQ_IDS + rdx*4], esi
+    je .era_cnxt
+    inc edx
+    jmp .era_dd
+.era_nu:
+    cmp r14d, DSV41_ENGRAM_BATCH_MAX
+    jae .era_do_rd
+    mov [r12 + AC_UNIQ_IDS + r14*4], esi
+    inc r14d
+.era_cnxt:
+    inc r15d
+    jmp .era_col
+
+.era_do_rd:
+    mov rdi, rbx
+    lea rsi, [r12 + AC_UNIQ_IDS]
+    mov edx, r14d
+    lea rcx, [r12 + AC_W_PADS]
+    lea r8, [r12 + AC_S_PADS]
+    call engram_read_wave
+    test eax, eax
+    js .era_ret
+
+    ; Scatter [r13d, r15d)
+    mov [rbp - 0x40], r15d          ; save wave_end
+.era_scn_lp:
+    cmp r13d, [rbp - 0x40]
+    jae .era_rem_waves
+    mov eax, [r12 + AC_MISSED + r13*4]
+    mov esi, [r12 + AC_ROW_IDS + rax*4]
+    xor edx, edx
+.era_findn:
+    cmp [r12 + AC_UNIQ_IDS + rdx*4], esi
+    je .era_gotn
+    inc edx
+    jmp .era_findn
+.era_gotn:
+    mov r8d, eax
+    mov r9d, edx
+    mov ecx, [rbx + EngramTable.w_row]
+    test ecx, ecx
+    jz .era_scn_s
+    mov rdi, [rbx + ET_ASYNC_DST_W]
+    test rdi, rdi
+    jz .era_scn_s
+    mov rax, r8
+    imul rax, rcx
+    add rdi, rax
+    mov rsi, r9
+    shl rsi, 14
+    add rsi, [rbx + EngramTable.bounce_buf]
+    mov eax, [r12 + AC_W_PADS + r9*4]
+    add rsi, rax
+    ENGRAM_COPY_QWORDS
+.era_scn_s:
+    mov ecx, [rbx + EngramTable.sdim]
+    test ecx, ecx
+    jz .era_scn_nxt
+    mov rdi, [rbx + ET_ASYNC_DST_S]
+    test rdi, rdi
+    jz .era_scn_nxt
+    mov rax, r8
+    imul rax, rcx
+    add rdi, rax
+    mov rsi, r9
+    shl rsi, 14
+    add rsi, 8192
+    add rsi, [rbx + EngramTable.bounce_buf]
+    mov eax, [r12 + AC_S_PADS + r9*4]
+    add rsi, rax
+    ENGRAM_COPY_QWORDS
+.era_scn_nxt:
+    inc r13d
+    jmp .era_scn_lp
+
+.era_insert:
+    mov rdi, [rbx + EngramTable.cache]
+    test rdi, rdi
+    jz .era_ok
+    lea rsi, [r12 + AC_ROW_IDS]
+    lea rdx, [r12 + AC_MISSED]
+    mov ecx, [rbx + ET_ASYNC_NMISS]
+    mov r8, [rbx + ET_ASYNC_DST_W]
+    mov r9, [rbx + ET_ASYNC_DST_S]
+    call engram_cache_insert
+
+.era_ok:
+    xor eax, eax
+    jmp .era_ret
+.era_err_param:
+    mov eax, DSV41_ERR_PARAM
+    jmp .era_ret
+.era_err_read:
+    mov eax, DSV41_ERR_READ
+.era_ret:
+    add rsp, 24
     pop r15
     pop r14
     pop r13

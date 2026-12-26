@@ -1009,6 +1009,165 @@ static void test_odirect_aligned_and_bounce(int use_uring) {
     printf("PASS: test_odirect_aligned_and_bounce (use_uring=%d)\n", use_uring);
 }
 
+/* ============================================================================
+ * Test 7: Non-blocking async H2D promotion under WS_FLAG_ALLOW_DIRECT_GTT
+ * Proves ws_wait_batch returns Pool B GTT VA immediately without spinning on
+ * an uncompleted H2D ticket, keeps Pool B pinned for BOTH compute and H2D,
+ * and swaps live_va cleanly to Pool A VRAM once the ticket completes.
+ * ============================================================================ */
+typedef struct {
+    CopyJob  jobs[64];
+    uint32_t head, tail;
+    uint64_t next_ticket;
+    uint64_t done_ticket;
+    uint32_t flushes;
+    uint32_t done_polls;
+} ManualAsyncCopyQ;
+
+static uint64_t manual_copy_submit(void *ctx, uint64_t src_va, uint64_t dst_va, uint64_t bytes) {
+    ManualAsyncCopyQ *q = (ManualAsyncCopyQ *)ctx;
+    uint32_t nt = (q->tail + 1u) & 63u;
+    if (nt == q->head) return 0;
+    uint64_t t = ++q->next_ticket;
+    q->jobs[q->tail] = (CopyJob){src_va, dst_va, bytes, t};
+    q->tail = nt;
+    return t; /* intentionally NOT completed yet */
+}
+
+static uint64_t manual_copy_done(void *ctx) {
+    ManualAsyncCopyQ *q = (ManualAsyncCopyQ *)ctx;
+    q->done_polls++;
+    return q->done_ticket;
+}
+
+static void manual_copy_flush(void *ctx) {
+    ManualAsyncCopyQ *q = (ManualAsyncCopyQ *)ctx;
+    q->flushes++; /* doorbell only: GPU copy stays in flight */
+}
+
+static void manual_copy_complete_all(ManualAsyncCopyQ *q) {
+    while (q->head != q->tail) {
+        CopyJob *j = &q->jobs[q->head];
+        memcpy((void *)(uintptr_t)j->dst, (const void *)(uintptr_t)j->src, j->bytes);
+        q->done_ticket = j->ticket;
+        q->head = (q->head + 1u) & 63u;
+    }
+}
+
+static void test_async_direct_gtt_no_stall(void) {
+    const uint32_t N_REC = 8, N_HOST = 8, N_VRAM = 4;
+    const uint64_t SLOT_B = 4096;
+    uint8_t *host_arena = aligned_alloc(4096, N_HOST * SLOT_B);
+    uint8_t *vram_arena = aligned_alloc(4096, N_VRAM * SLOT_B);
+    uint64_t ptr_tbl[8] = {0};
+    uint64_t meta_sz = ws_meta_size(N_REC, N_HOST, N_VRAM);
+    void *meta = calloc(1, meta_sz);
+    ManualAsyncCopyQ cq = {0};
+
+    WsConfig cfg = {
+        .mode = WS_MODE_RAM_TO_VRAM,
+        .n_records = N_REC,
+        .promote_thresh = 1, /* trigger H2D on very first touch */
+        .ssd_fd = -1,
+        .slot_bytes = SLOT_B,
+        .host_arena_cpu = (uint64_t)(uintptr_t)host_arena,
+        .host_arena_gpu = (uint64_t)(uintptr_t)host_arena,
+        .n_host_slots = N_HOST,
+        .n_vram_slots = N_VRAM,
+        .vram_arena_gpu = (uint64_t)(uintptr_t)vram_arena,
+        .meta_mem = meta,
+        .meta_bytes = meta_sz,
+        .ptr_table_gpu = ptr_tbl,
+        .copy_ctx = &cq,
+        .copy_submit = manual_copy_submit,
+        .copy_done = manual_copy_done,
+        .copy_flush = manual_copy_flush,
+        .use_uring = 0,
+    };
+
+    WsEngine ws;
+    assert(ws_init(&ws, &cfg) == 0);
+    for (uint32_t r = 0; r < N_REC; r++) {
+        WsRecDesc d = { .seg_off = {0}, .seg_len = {(uint32_t)SLOT_B}, .seg_dst_off = {0} };
+        assert(ws_set_rec(&ws, r, &d) == 0);
+        fill_pattern(host_arena + r * SLOT_B, r + 300u, (uint32_t)SLOT_B);
+        assert(ws_preload_host(&ws, r, r) == 0);
+    }
+
+    /* Prefetch + wait with ALLOW_DIRECT_GTT while H2D ticket stays UNCOMPLETED:
+     * must return Pool B GTT VAs immediately (zero spin!). */
+    uint32_t b0[2] = { 0, 1 };
+    uint64_t vas[2] = {0};
+    assert(ws_prefetch_batch(&ws, b0, 2, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+    assert(cq.next_ticket == 2 && cq.done_ticket == 0);
+    assert(ws.pool_vram.loading_cnt == 2);
+    /* Pool B slots must have pin_cnt == 2 (1 compute pin + 1 H2D source pin) */
+    assert(ws.pool_host.slots[0].pin_cnt == 2 && ws.pool_host.slots[1].pin_cnt == 2);
+
+    uint32_t polls_before = cq.done_polls;
+    assert(ws_wait_batch(&ws, b0, 2, WS_FLAG_ALLOW_DIRECT_GTT, vas) == 0);
+    /* At most 2 non-blocking polls inside ws_wait_batch (Phase 1 + Phase 3, zero spin-wait!) */
+    assert(cq.done_polls <= polls_before + 2u);
+    assert(vas[0] == (uint64_t)(uintptr_t)(host_arena + 0 * SLOT_B));
+    assert(vas[1] == (uint64_t)(uintptr_t)(host_arena + 1 * SLOT_B));
+    verify_pattern((const uint8_t *)(uintptr_t)vas[0], 300u, (uint32_t)SLOT_B);
+    verify_pattern((const uint8_t *)(uintptr_t)vas[1], 301u, (uint32_t)SLOT_B);
+
+    /* Now complete H2D while compute batch is STILL active (before ws_unpin_batch):
+     * ws_poll must retire both Pool A slots, swap live_va -> Pool A VRAM, and leave
+     * Pool B pin_cnt == 1 (compute pin still held!). */
+    manual_copy_complete_all(&cq);
+    assert(ws_poll(&ws) == 2u);
+    assert(ws.pool_vram.loading_cnt == 0 && ws.pool_vram.ready_cnt == 2);
+    assert(ws.pool_vram.arena_cpu == 0);
+    assert(ws.pool_host.slots[0].pin_cnt == 1 && ws.pool_host.slots[1].pin_cnt == 1);
+    assert(ws.recs[0].live_va >= (uint64_t)(uintptr_t)vram_arena &&
+           ws.recs[0].live_va < (uint64_t)(uintptr_t)(vram_arena + N_VRAM * SLOT_B));
+    assert(ptr_tbl[0] == ws.recs[0].live_va && ptr_tbl[1] == ws.recs[1].live_va);
+    verify_pattern((const uint8_t *)(uintptr_t)ws.recs[0].live_va, 300u, (uint32_t)SLOT_B);
+    verify_pattern((const uint8_t *)(uintptr_t)ws.recs[1].live_va, 301u, (uint32_t)SLOT_B);
+
+    /* Unpin compute batch -> drops Pool B compute pins cleanly to 0, zero leaked pins */
+    ws_unpin_batch(&ws, b0, 2);
+    assert(ws.pool_host.slots[0].pin_cnt == 0 && ws.pool_host.slots[1].pin_cnt == 0);
+    assert(ws.pool_vram.slots[0].pin_cnt == 0 && ws.pool_vram.slots[1].pin_cnt == 0);
+
+    /* Next touch hits Pool A VRAM directly with 0 new H2D copies */
+    assert(ws_prefetch_batch(&ws, b0, 2, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+    assert(ws_wait_batch(&ws, b0, 2, WS_FLAG_ALLOW_DIRECT_GTT, vas) == 0);
+    assert(vas[0] >= (uint64_t)(uintptr_t)vram_arena &&
+           vas[0] < (uint64_t)(uintptr_t)(vram_arena + N_VRAM * SLOT_B));
+    assert(vas[1] >= (uint64_t)(uintptr_t)vram_arena &&
+           vas[1] < (uint64_t)(uintptr_t)(vram_arena + N_VRAM * SLOT_B));
+    ws_unpin_batch(&ws, b0, 2);
+    for (uint32_t s = 0; s < N_HOST; s++) assert(ws.pool_host.slots[s].pin_cnt == 0);
+    for (uint32_t s = 0; s < N_VRAM; s++) assert(ws.pool_vram.slots[s].pin_cnt == 0);
+
+    /* Also test second batch touching an already-LOADING Pool A record under ALLOW_DIRECT_GTT */
+    uint32_t b2[1] = { 2 };
+    uint64_t va2[1] = {0};
+    assert(ws_prefetch_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+    assert(ws_wait_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT, va2) == 0);
+    assert(va2[0] == (uint64_t)(uintptr_t)(host_arena + 2 * SLOT_B));
+    ws_unpin_batch(&ws, b2, 1);
+    assert(ws.pool_host.slots[2].pin_cnt == 1); /* H2D src pin still held */
+    assert(ws_prefetch_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT) == 0);
+    assert(ws_wait_batch(&ws, b2, 1, WS_FLAG_ALLOW_DIRECT_GTT, va2) == 0);
+    assert(va2[0] == (uint64_t)(uintptr_t)(host_arena + 2 * SLOT_B));
+    ws_unpin_batch(&ws, b2, 1);
+    manual_copy_complete_all(&cq);
+    assert(ws_poll(&ws) == 1u);
+    assert(ws.pool_vram.loading_cnt == 0 && ws.pool_vram.arena_cpu == 0);
+    for (uint32_t s = 0; s < N_HOST; s++) assert(ws.pool_host.slots[s].pin_cnt == 0);
+    for (uint32_t s = 0; s < N_VRAM; s++) assert(ws.pool_vram.slots[s].pin_cnt == 0);
+
+    ws_destroy(&ws);
+    free(meta);
+    free(vram_arena);
+    free(host_arena);
+    printf("PASS: test_async_direct_gtt_no_stall (zero-spin Pool B fallback + O(inflight) Pool A promote)\n");
+}
+
 int main(void) {
     test_mode1_ram_to_vram();
     run_mode2(1, 1); /* 1-seg packed O_DIRECT bank */
@@ -1021,6 +1180,7 @@ int main(void) {
     test_variable_record_sizes();
     test_odirect_aligned_and_bounce(1);
     test_odirect_aligned_and_bounce(0);
+    test_async_direct_gtt_no_stall();
     printf("ALL WEIGHT STREAM TESTS PASSED!\n");
     return 0;
 }

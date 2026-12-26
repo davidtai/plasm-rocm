@@ -49,9 +49,9 @@ default rel
 %define WL_IDX_MMAP_BYTES       ((Dsv41PackIndex_size + 4095) & ~4095)
 %define WL_STAGE_BYTES          (1024 * 1024)
 %define WL_ALIGN_TENSOR         256
-%define WL_DEFAULT_POOL_A       (6 * 1024 * 1024 * 1024)
+%define WL_DEFAULT_POOL_A       (20 * 1024 * 1024 * 1024)
 %define WL_DEFAULT_POOL_B       (8 * 1024 * 1024 * 1024)
-%define WL_DEFAULT_ENGRAM_ROWS  16384
+%define WL_DEFAULT_ENGRAM_ROWS  262144
 %define WL_GIB_CHUNK            0x40000000
 %define WL_BATCH_CHUNK          64
 
@@ -284,6 +284,42 @@ wl_join_layer_path:
     inc r8
     jmp .ext
 .done:
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: wl_join_1digit_path(dst [rdi], dir [rsi], pfx [rdx], idx [ecx])
+; ============================================================================
+wl_join_1digit_path:
+    push rbx
+    push r12
+    mov rbx, rdi
+    mov r12d, ecx
+    call wl_join_path
+    mov rdi, rbx
+    xor ecx, ecx
+.w1_end:
+    cmp byte [rdi + rcx], 0
+    je .w1_dig
+    inc ecx
+    jmp .w1_end
+.w1_dig:
+    mov al, r12b
+    add al, '0'
+    mov [rdi + rcx], al
+    inc ecx
+    lea rsi, [s_wl_dot_st]
+    xor r8d, r8d
+.w1_ext:
+    mov al, [rsi + r8]
+    mov [rdi + rcx], al
+    test al, al
+    jz .w1_done
+    inc ecx
+    inc r8d
+    jmp .w1_ext
+.w1_done:
     pop r12
     pop rbx
     ret
@@ -1603,7 +1639,7 @@ dsv41_weights_load:
 
 .ms_alloc:
     test r14, r14
-    jz .step_ws
+    jz .step_mtp
     mov rdi, r14
     mov esi, [rsp + 832]
     call wl_alloc_contig
@@ -1617,7 +1653,7 @@ dsv41_weights_load:
     xor r15d, r15d                  ; L = 0..39
 .us_lp:
     cmp r15d, DSV41_N_LAYERS
-    jae .step_ws
+    jae .step_mtp
     mov rax, [rsp + 848]
     bt rax, r15
     jnc .us_nx
@@ -1693,6 +1729,330 @@ dsv41_weights_load:
     mov edi, [rsp + 864]
     syscall
     jmp .err_read
+
+    ; 5b. Upload resident DSpark MTP stages (model-mtp-trunk-0..2 + model-mtp-0..2)
+    ;     Skipped when DSV41_LOAD_NO_MTP is set or MTP shards are absent.
+.step_mtp:
+    test qword [rsp + 880], DSV41_LOAD_NO_MTP
+    jnz .step_ws
+    cmp dword [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.loaded_mtp_trunk_mask], 7
+    jne .step_ws
+    cmp dword [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.loaded_mtp_expert_mask], 7
+    jne .step_ws
+
+    ; Measure total MTP trunk + head/markov/conf bytes
+    xor r14d, r14d
+    lea rdi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.main_proj]
+    call wl_measure_lin
+    add r14, rax
+    mov rdi, r14
+    mov rsi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.main_norm + Dsv41DenseRef.byte_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov rsi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.final_norm + Dsv41DenseRef.byte_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov rsi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.markov_embed + Dsv41DenseRef.byte_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov rsi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.markov_head + Dsv41DenseRef.byte_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov rsi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.conf_proj + Dsv41DenseRef.byte_len]
+    call wl_add_aligned
+    mov r14, rax
+
+    xor r15d, r15d                  ; S = 0..2
+.mmt_lp:
+    cmp r15d, DSV41_N_MTP
+    jae .mmt_alloc
+    mov rax, r15
+    imul rax, rax, Dsv41Layer_size
+    lea r8, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.stages + rax]
+    mov [rsp + 856], r8
+    mov qword [rsp + 896], 0
+.mmt_lin:
+    mov rcx, [rsp + 896]
+    cmp ecx, 14
+    jae .mmt_den
+    mov r8, [rsp + 856]
+    mov rax, rcx
+    imul rax, rax, Dsv41StqLin_size
+    lea rdi, [r8 + Dsv41Layer.wq_a + rax]
+    call wl_measure_lin
+    add r14, rax
+    inc qword [rsp + 896]
+    jmp .mmt_lin
+.mmt_den:
+    xor ecx, ecx
+.mmt_dlp:
+    cmp ecx, 18
+    jae .mmt_nx
+    mov r8, [rsp + 856]
+    mov rax, rcx
+    imul rax, rax, Dsv41DenseRef_size
+    lea r9, [r8 + Dsv41Layer.attn_norm + rax]
+    test byte [r9 + Dsv41DenseRef.flags], ST_TF_PRESENT
+    jz .mmt_dnx
+    mov rax, [r9 + Dsv41DenseRef.byte_len]
+    test rax, rax
+    jz .mmt_dnx
+    add rax, WL_ALIGN_TENSOR - 1
+    and rax, -WL_ALIGN_TENSOR
+    add r14, rax
+.mmt_dnx:
+    inc ecx
+    jmp .mmt_dlp
+.mmt_nx:
+    inc r15d
+    jmp .mmt_lp
+
+.mmt_alloc:
+    test r14, r14
+    jz .step_ws
+    mov rdi, r14
+    mov esi, [rsp + 832]
+    call wl_alloc_contig
+    test rax, rax
+    jz .err_kfd
+    mov [rbx + Dsv41Weights.resident_mtp_trunk_va], rax
+    mov [rbx + Dsv41Weights.resident_mtp_trunk_bytes], r14
+    mov [rsp + 840], rax            ; cursor
+
+    ; Upload model-mtp-trunk-0..2.safetensors
+    xor r15d, r15d                  ; S = 0..2
+.umt_lp:
+    cmp r15d, DSV41_N_MTP
+    jae .mme_measure
+    lea rdi, [rsp]
+    mov rsi, [r12 + Dsv41LoadCfg.pack_dir]
+    lea rdx, [s_wl_pfx_mtp_trunk]
+    mov ecx, r15d
+    call wl_join_1digit_path
+    mov eax, DSV41_SYS_open
+    lea rdi, [rsp]
+    mov esi, DSV41_O_RDONLY
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .err_open
+    mov [rsp + 864], rax            ; mtp trunk fd
+
+    mov rax, r15
+    imul rax, rax, Dsv41Layer_size
+    lea r8, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.stages + rax]
+    mov [rsp + 856], r8
+
+    ; Stage 0 special tensors: main_proj, main_norm
+    test r15d, r15d
+    jnz .umt_chk_s2
+    lea rdi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.main_proj]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_lin
+    test eax, eax
+    js .close_t_err
+    lea rdi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.main_norm]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+    jmp .umt_lin_go
+
+.umt_chk_s2:
+    cmp r15d, 2
+    jne .umt_lin_go
+    lea rdi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.final_norm]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+    lea rdi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.markov_embed]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+    lea rdi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.markov_head]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+    lea rdi, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.conf_proj]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+
+.umt_lin_go:
+    xor r14d, r14d
+.umt_lin:
+    cmp r14d, 14
+    jae .umt_den
+    mov r8, [rsp + 856]
+    mov rax, r14
+    imul rax, rax, Dsv41StqLin_size
+    lea rdi, [r8 + Dsv41Layer.wq_a + rax]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_lin
+    test eax, eax
+    js .close_t_err
+    inc r14d
+    jmp .umt_lin
+.umt_den:
+    xor r14d, r14d
+.umt_dlp:
+    cmp r14d, 18
+    jae .umt_close
+    mov r8, [rsp + 856]
+    mov rax, r14
+    imul rax, rax, Dsv41DenseRef_size
+    lea rdi, [r8 + Dsv41Layer.attn_norm + rax]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+    inc r14d
+    jmp .umt_dlp
+.umt_close:
+    mov eax, DSV41_SYS_close
+    mov edi, [rsp + 864]
+    syscall
+    inc r15d
+    jmp .umt_lp
+
+    ; Measure & upload resident MTP routed experts (model-mtp-0..2.safetensors).
+    ; Allocate one small buffer for all 18 scale vectors (~17 MiB) and one
+    ; independent kfd_alloc (~360 MiB) per trellis projection so we never need
+    ; a 3.2 GiB multi-chunk contiguous VA span.
+.mme_measure:
+    xor r14d, r14d                  ; total scale bytes across 3 stages
+    xor r15d, r15d
+.mme_mlp:
+    cmp r15d, DSV41_N_MTP
+    jae .mme_alloc
+    mov rax, r15
+    imul rax, rax, Dsv41Layer_size
+    lea r9, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.stages + rax + Dsv41Layer.rate_groups]
+    mov rdi, r14
+    mov esi, [r9 + Dsv41RateGroup.gate_suh_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov esi, [r9 + Dsv41RateGroup.gate_svh_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov esi, [r9 + Dsv41RateGroup.up_suh_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov esi, [r9 + Dsv41RateGroup.up_svh_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov esi, [r9 + Dsv41RateGroup.dn_suh_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov esi, [r9 + Dsv41RateGroup.dn_svh_len]
+    call wl_add_aligned
+    mov r14, rax
+    inc r15d
+    jmp .mme_mlp
+
+.mme_alloc:
+    test r14, r14
+    jz .step_ws
+    mov rdi, r14
+    add rdi, 0xFFFF
+    and rdi, -0x10000
+    mov r14, rdi
+    mov esi, [rsp + 832]
+    call kfd_alloc
+    test rax, rax
+    jz .err_kfd
+    mov [rbx + Dsv41Weights.resident_mtp_experts_va], rax
+    mov [rbx + Dsv41Weights.resident_mtp_experts_bytes], r14
+    mov [rsp + 840], rax            ; scale cursor
+
+    xor r15d, r15d                  ; S = 0..2
+.ume_lp:
+    cmp r15d, DSV41_N_MTP
+    jae .mtp_done
+    lea rdi, [rsp]
+    mov rsi, [r12 + Dsv41LoadCfg.pack_dir]
+    lea rdx, [s_wl_pfx_mtp_exp]
+    mov ecx, r15d
+    call wl_join_1digit_path
+    mov eax, DSV41_SYS_open
+    lea rdi, [rsp]
+    mov esi, DSV41_O_RDONLY
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .err_open
+    mov [rsp + 864], rax            ; mtp expert fd
+
+    mov rax, r15
+    imul rax, rax, Dsv41Layer_size
+    lea r14, [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.stages + rax + Dsv41Layer.rate_groups]
+
+    ; Allocate & upload each gate/up/dn trellis_pm independently (~360 MiB each)
+    %macro UPLOAD_MTP_TR 3          ; off_field, len_field, idx_va_arr
+        mov rdi, [r14 + Dsv41RateGroup.%2]
+        test rdi, rdi
+        jz %%skip_tr
+        add rdi, 0xFFFF
+        and rdi, -0x10000
+        mov [rsp + 896], rdi
+        mov esi, [rsp + 832]
+        call kfd_alloc
+        test rax, rax
+        jz .close_s_err
+        mov [r13 + Dsv41PackIndex.dspark + Dsv41DsparkIndex.%3 + r15*8], rax
+        mov rcx, [rsp + 896]
+        add [rbx + Dsv41Weights.resident_mtp_experts_bytes], rcx
+        mov rcx, rax
+        mov edi, [rsp + 864]
+        mov rsi, [r14 + Dsv41RateGroup.%1]
+        mov rdx, [r14 + Dsv41RateGroup.%2]
+        mov r8, [rsp + 808]
+        call wl_upload_span
+        test eax, eax
+        js .close_s_err
+    %%skip_tr:
+    %endmacro
+
+    UPLOAD_MTP_TR gate_tr_off, gate_tr_len, mtp_expert_gate_tr_va
+    UPLOAD_MTP_TR up_tr_off,   up_tr_len,   mtp_expert_up_tr_va
+    UPLOAD_MTP_TR dn_tr_off,   dn_tr_len,   mtp_expert_dn_tr_va
+
+    ; Upload 6 scale vectors (reusing UPLOAD_SCALE macro)
+    UPLOAD_SCALE gate_suh_off, gate_suh_len, gate_suh_va
+    UPLOAD_SCALE gate_svh_off, gate_svh_len, gate_svh_va
+    UPLOAD_SCALE up_suh_off,   up_suh_len,   up_suh_va
+    UPLOAD_SCALE up_svh_off,   up_svh_len,   up_svh_va
+    UPLOAD_SCALE dn_suh_off,   dn_suh_len,   dn_suh_va
+    UPLOAD_SCALE dn_svh_off,   dn_svh_len,   dn_svh_va
+
+    mov eax, DSV41_SYS_close
+    mov edi, [rsp + 864]
+    syscall
+    inc r15d
+    jmp .ume_lp
+
+.mtp_done:
+    mov dword [rbx + Dsv41Weights.mtp_loaded], 1
 
     ; 6. Open model-layer-00..39.safetensors with O_RDONLY | O_DIRECT and init WsEngine
 .step_ws:
@@ -1874,7 +2234,7 @@ dsv41_weights_load:
     xor r8d, r8d
 .slice_pb:
     cmp r8d, DSV41_N_BUCKETS
-    jae .alloc_pa
+    jae .od_probe
     mov rdx, [rbx + Dsv41Weights.bucket_pool_b_bytes + r8*8]
     test rdx, rdx
     jz .spb_nx
@@ -1883,6 +2243,58 @@ dsv41_weights_load:
 .spb_nx:
     inc r8d
     jmp .slice_pb
+
+.od_probe:
+    ; Probe whether O_DIRECT can DMA directly into KFD Pool B VMA.
+    ; On discrete GPUs / kernels where KFD GTT is VM_PFNMAP, O_DIRECT fails with
+    ; -EFAULT; detect once here and reopen layer FDs buffered so io_uring works.
+    cmp dword [rbx + Dsv41Weights.odirect_active], 0
+    je .alloc_pa
+    xor ecx, ecx
+.od_find_fd:
+    cmp ecx, DSV41_N_LAYERS
+    jae .alloc_pa
+    mov edi, [rbx + Dsv41Weights.layer_fds + rcx*4]
+    test edi, edi
+    jns .od_probe_go
+    inc ecx
+    jmp .od_find_fd
+.od_probe_go:
+    mov eax, DSV41_SYS_pread64
+    mov rsi, [rbx + Dsv41Weights.pool_b_va]
+    mov edx, 4096
+    xor r10d, r10d
+    syscall
+    cmp rax, 4096
+    je .alloc_pa
+
+    ; O_DIRECT into Pool B failed: reopen all open layer FDs without O_DIRECT
+    mov dword [rbx + Dsv41Weights.odirect_active], 0
+    xor r15d, r15d
+.od_reopen_lp:
+    cmp r15d, DSV41_N_LAYERS
+    jae .alloc_pa
+    mov edi, [rbx + Dsv41Weights.layer_fds + r15*4]
+    test edi, edi
+    js .od_reopen_nx
+    mov eax, DSV41_SYS_close
+    syscall
+    lea rdi, [rsp]
+    mov rsi, [r12 + Dsv41LoadCfg.pack_dir]
+    lea rdx, [s_wl_pfx_layer]
+    mov ecx, r15d
+    call wl_join_layer_path
+    mov eax, DSV41_SYS_open
+    lea rdi, [rsp]
+    mov esi, DSV41_O_RDONLY
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .err_open
+    mov [rbx + Dsv41Weights.layer_fds + r15*4], eax
+.od_reopen_nx:
+    inc r15d
+    jmp .od_reopen_lp
 
 .alloc_pa:
     cmp qword [rbx + Dsv41Weights.pool_a_bytes], 0
@@ -2672,6 +3084,20 @@ dsv41_weights_print_summary:
 
     ; Line 4: Engram status + load time
 .sum_eng_line:
+    cmp dword [rbx + Dsv41Weights.mtp_loaded], 0
+    je .sum_eng_go
+    lea rdi, [s_sum_mtp]
+    call wl_print_str
+    mov rax, [rbx + Dsv41Weights.resident_mtp_trunk_bytes]
+    add rax, [rbx + Dsv41Weights.resident_mtp_experts_bytes]
+    imul rax, rax, 100
+    add rax, (1 << 29)
+    shr rax, 30
+    mov rdi, rax
+    call wl_print_fixed2
+    lea rdi, [s_sum_mtp_end]
+    call wl_print_str
+.sum_eng_go:
     lea rdi, [s_sum_eng]
     call wl_print_str
     mov eax, [rbx + Dsv41Weights.engram_open_mask]
@@ -3117,6 +3543,10 @@ s_wl_pfx_layer:     db "model-layer-", 0
 s_wl_dot_st:        db ".safetensors", 0
 s_wl_engram0:       db "engram-model-00047-of-00048.safetensors", 0
 s_wl_engram1:       db "engram-model-00048-of-00048.safetensors", 0
+s_wl_pfx_mtp_trunk: db "model-mtp-trunk-", 0
+s_wl_pfx_mtp_exp:   db "model-mtp-", 0
+s_sum_mtp:          db "[DSV41-LOAD] dspark=resident (", 0
+s_sum_mtp_end:      db " GiB, 3 stages)", 10, 0
 
 s_sum_hdr:          db "[DSV41-LOAD] mode=", 0
 s_sum_m1:           db "RAM->VRAM", 0

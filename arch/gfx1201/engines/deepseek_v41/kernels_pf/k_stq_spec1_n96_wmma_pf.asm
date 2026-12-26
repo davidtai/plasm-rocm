@@ -60,9 +60,8 @@ times (256 - 64) db 0
     R4_V_LSHL_ADD_U32    79, R_VSRC(81), R_IMM(16), R_VSRC(79)
     R4_V_AND_B32_E32     80, 34, 78
     R4_V_AND_B32_E32     81, 34, 79
-    R4_V_PERM_B32        78, R_VSRC(81), R_VSRC(80), R_VSRC(64)
-    R4_V_PERM_B32        79, R_VSRC(81), R_VSRC(80), R_VSRC(65)
-    PF_V_PK_ADD_F16      %1, R_VSRC(78), R_VSRC(79)
+    R4_V_ADD_F16_LO_E32  %1, 80
+    R4_V_ADD_F16_HI_E32  %1, 81
     PF_V_PK_MUL_F16      %1, R_VSRC(%1), R_VSRC(66)
 %endmacro
 

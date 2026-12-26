@@ -333,12 +333,9 @@ static double now_sec(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
-static void *load_kernel_bin(const char *path) {
+static void *load_kernel_bin_opt(const char *path) {
     FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "ERROR: cannot open kernel %s: %s\n", path, strerror(errno));
-        exit(2);
-    }
+    if (!f) return NULL;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -357,12 +354,22 @@ static void *load_kernel_bin(const char *path) {
     return va;
 }
 
+static void *load_kernel_bin(const char *path) {
+    void *va = load_kernel_bin_opt(path);
+    if (!va) {
+        fprintf(stderr, "ERROR: cannot open kernel %s: %s\n", path, strerror(errno));
+        exit(2);
+    }
+    return va;
+}
+
 typedef struct {
     void *k_pair1_deq;
     void *k_spec1_deq;
     void *k_moe_gu;
     void *k_moe_dn;
     void *k_spec1_gemv;
+    void *k_spec1_n64_fast;
     void *k_spec1_n96_fast;
     void *k_split_reduce;
     void *k_build_head_2bit;
@@ -1160,172 +1167,388 @@ static void test_spec1_n96_fast_and_grouped(GpuCtx *ctx) {
 }
 
 // ============================================================================
-// Test 6: PAIR1 MoE B=1 Single-Token Fast Paths (n=24,26,28,30,32,48)
+// Test 5b: k_stq_spec1_n64_fast (when built alongside Makefile kernels)
+// ============================================================================
+static void test_spec1_n64_fast(GpuCtx *ctx) {
+    if (!ctx->k_spec1_n64_fast) return;
+    const uint32_t K = 640, N = 256, n = 64;
+    const uint32_t IT = K / 16, OT = N / 16;
+    const size_t tr_bytes = (size_t)IT * OT * n * 2;
+    uint16_t *t_pack = (uint16_t *)malloc(tr_bytes);
+    uint16_t *t_pm   = (uint16_t *)malloc(tr_bytes);
+    uint32_t rng = 0x64646464u;
+    for (size_t i = 0; i < (size_t)IT * OT * n; i++) t_pack[i] = (uint16_t)(xorshift32(&rng) & 0xFFFFu);
+    pack_to_pair_major(t_pm, t_pack, IT, OT, n);
+
+    float x_host[8 * 640];
+    uint16_t suh_h[640], svh_h[256];
+    for (uint32_t i = 0; i < 8 * K; i++) x_host[i] = ((int32_t)(xorshift32(&rng) % 2001u) - 1000) * 0.0005f;
+    for (uint32_t i = 0; i < K; i++) suh_h[i] = (xorshift32(&rng) & 1u) ? 0x3C00u : 0xBC00u;
+    for (uint32_t i = 0; i < N; i++) svh_h[i] = f32_to_f16(((int32_t)(xorshift32(&rng) % 1001u) - 500) * 0.002f);
+
+    uint8_t *g = ctx->gtt_scratch;
+    float *y_ref  = (float *)g; g += 256u << 10;
+    float *y_part = (float *)g; g += 512u << 10;
+    float *y_out  = (float *)g; g += 256u << 10;
+    float *x_gpu  = (float *)g; g += 256u << 10;
+    uint16_t *suh_gpu = (uint16_t *)g; g += 4096;
+    uint16_t *svh_gpu = (uint16_t *)g; g += 4096;
+    uint16_t *tr_gpu  = (uint16_t *)g;
+    memcpy(x_gpu, x_host, sizeof(x_host));
+    memcpy(suh_gpu, suh_h, sizeof(suh_h));
+    memcpy(svh_gpu, svh_h, sizeof(svh_h));
+
+    const uint32_t batches[3] = {1u, 4u, 8u};
+    const uint32_t splits[4]  = {1u, 2u, 3u, 5u};
+    float worst_vs_ref = 0.0f;
+    int cases = 0;
+    for (uint32_t w16 = 0; w16 <= 1; w16++) {
+        const Spec1Row *row = w16 ? &SPEC1_W16_TABLE[(n - 16) / 2] : &SPEC1_W15_TABLE[(n - 16) / 2];
+        uint32_t win_mask = w16 ? 0xFFFFu : 0x7FFFu;
+        for (uint32_t order = 0; order <= 1; order++) {
+            memcpy(tr_gpu, order ? t_pm : t_pack, tr_bytes);
+            for (int bi = 0; bi < 3; bi++) {
+                uint32_t B = batches[bi];
+                uint32_t *ka = (uint32_t *)ctx->kernarg;
+                memset(ka, 0, 112);
+                *(uint64_t *)(ka + 0) = (uint64_t)(uintptr_t)y_ref;
+                *(uint64_t *)(ka + 2) = (uint64_t)(uintptr_t)tr_gpu;
+                *(uint64_t *)(ka + 4) = (uint64_t)(uintptr_t)x_gpu;
+                *(uint64_t *)(ka + 6) = (uint64_t)(uintptr_t)suh_gpu;
+                *(uint64_t *)(ka + 8) = (uint64_t)(uintptr_t)svh_gpu;
+                ka[10] = N; ka[11] = K; ka[12] = N * 4u; ka[13] = B;
+                ka[14] = n; ka[15] = row->mult; ka[16] = row->mask; ka[17] = win_mask;
+                ka[18] = order; ka[19] = 1u; ka[20] = 0u;
+                check_dispatch(kfd_dispatch(ctx->k_spec1_gemv, ka, (N / 128u) * 256u, 256u, 4096u), "ref64_spec1_gemv");
+
+                for (int si = 0; si < 4; si++) {
+                    uint32_t sk = splits[si];
+                    uint32_t sp_stride = B * N * 4u;
+                    memset(ka, 0, 112);
+                    *(uint64_t *)(ka + 0) = (uint64_t)(uintptr_t)(sk == 1u ? y_out : y_part);
+                    *(uint64_t *)(ka + 2) = (uint64_t)(uintptr_t)tr_gpu;
+                    *(uint64_t *)(ka + 4) = (uint64_t)(uintptr_t)x_gpu;
+                    *(uint64_t *)(ka + 6) = (uint64_t)(uintptr_t)suh_gpu;
+                    *(uint64_t *)(ka + 8) = (uint64_t)(uintptr_t)svh_gpu;
+                    ka[10] = N; ka[11] = K; ka[12] = N * 4u; ka[13] = B;
+                    ka[14] = n; ka[15] = row->mult; ka[16] = row->mask; ka[17] = win_mask;
+                    ka[18] = order; ka[19] = sk; ka[20] = sp_stride; ka[21] = 1u;
+                    check_dispatch(kfd_dispatch(ctx->k_spec1_n64_fast, ka, sk * (N / 128u) * 256u, 256u, 4096u),
+                                   "spec1_n64_fast");
+                    if (sk > 1u) {
+                        uint32_t *kr = (uint32_t *)ctx->kernarg;
+                        memset(kr, 0, 40);
+                        *(uint64_t *)(kr + 0) = (uint64_t)(uintptr_t)y_out;
+                        *(uint64_t *)(kr + 2) = (uint64_t)(uintptr_t)y_part;
+                        kr[4] = B * N; kr[5] = sk; kr[6] = sp_stride; kr[7] = 0u;
+                        uint32_t rgrid = ((B * N + 1023u) / 1024u) * 256u;
+                        check_dispatch(kfd_dispatch(ctx->k_split_reduce, kr, rgrid, 256u, 0), "split_reduce_64");
+                    }
+                    float max_e = 0.0f;
+                    for (uint32_t i = 0; i < B * N; i++) {
+                        float e = fabsf(y_out[i] - y_ref[i]);
+                        if (e > max_e) max_e = e;
+                    }
+                    float tol = (sk == 1u) ? 1e-5f : 5e-5f;
+                    if (!(max_e < tol)) {
+                        fprintf(stderr, "FAIL SPEC1_N64_FAST w16=%u order=%u B=%u sk=%u max_err=%.6g\n",
+                                w16, order, B, sk, max_e);
+                        exit(4);
+                    }
+                    if (max_e > worst_vs_ref) worst_vs_ref = max_e;
+                    cases++;
+                }
+            }
+        }
+    }
+    printf("PASS SPEC1_N64_FAST: %d configs (w15/w16 x pack/pm x B=1,4,8 x sk=1,2,3,5), worst_vs_ref=%.2e\n",
+           cases, worst_vs_ref);
+    free(t_pack);
+    free(t_pm);
+}
+
+// ============================================================================
+// Test 6: PAIR1 MoE B=1 Single-Token Fast Paths (ALL even rates 24..64)
 // ============================================================================
 static void test_pair1_fast_b1(GpuCtx *ctx) {
     const uint32_t K = 384, N = 256, B = 1, TOPK = 6, U = 6;
-    const uint32_t rates[6] = {24u, 26u, 28u, 30u, 32u, 48u};
+    const uint32_t rate_sets[2][6] = {
+        {24u, 26u, 28u, 30u, 32u, 48u},
+        {34u, 36u, 40u, 44u, 56u, 64u},
+    };
     uint32_t rng = 0x51A2B3C4u;
 
-    uint16_t *g_pack[6], *u_pack[6], *d_pack[6];
-    uint16_t *g_suh[6], *g_svh[6], *u_suh[6], *u_svh[6], *d_suh[6], *d_svh[6];
-    float x_host[384], tw_host[6];
-    for (uint32_t i = 0; i < K; i++) x_host[i] = ((int32_t)(xorshift32(&rng) % 2001u) - 1000) * 0.0005f;
-    for (uint32_t u = 0; u < U; u++) {
-        tw_host[u] = 0.1f + 0.05f * (float)u;
-        size_t sz = (size_t)(K / 16) * (N / 16) * rates[u] * 2;
-        g_pack[u] = (uint16_t *)malloc(sz);
-        u_pack[u] = (uint16_t *)malloc(sz);
-        d_pack[u] = (uint16_t *)malloc(sz);
-        for (size_t i = 0; i < sz / 2; i++) {
-            g_pack[u][i] = (uint16_t)(xorshift32(&rng) & 0xFFFFu);
-            u_pack[u][i] = (uint16_t)(xorshift32(&rng) & 0xFFFFu);
-            d_pack[u][i] = (uint16_t)(xorshift32(&rng) & 0xFFFFu);
-        }
-        g_suh[u] = (uint16_t *)malloc(K * 2); g_svh[u] = (uint16_t *)malloc(N * 2);
-        u_suh[u] = (uint16_t *)malloc(K * 2); u_svh[u] = (uint16_t *)malloc(N * 2);
-        d_suh[u] = (uint16_t *)malloc(N * 2); d_svh[u] = (uint16_t *)malloc(K * 2);
-        for (uint32_t i = 0; i < K; i++) {
-            g_suh[u][i] = (xorshift32(&rng) & 1u) ? 0x3C00u : 0xBC00u;
-            u_suh[u][i] = (xorshift32(&rng) & 1u) ? 0x3C00u : 0xBC00u;
-            d_svh[u][i] = f32_to_f16(((int32_t)(xorshift32(&rng) % 1001u) - 500) * 0.002f);
-        }
-        for (uint32_t i = 0; i < N; i++) {
-            g_svh[u][i] = f32_to_f16(((int32_t)(xorshift32(&rng) % 1001u) - 500) * 0.002f);
-            u_svh[u][i] = f32_to_f16(((int32_t)(xorshift32(&rng) % 1001u) - 500) * 0.002f);
-            d_suh[u][i] = (xorshift32(&rng) & 1u) ? 0x3C00u : 0xBC00u;
-        }
-    }
-
     float worst_gu = 0.0f, worst_dn = 0.0f;
-    for (uint32_t order = 0; order <= 1; order++) {
-        for (uint32_t win_mode = 0; win_mode <= 2; win_mode += 2) { // w16 and w16_18
-            uint8_t *g = ctx->gtt_scratch;
-            float *out_gu = (float *)g; g += 65536;
-            float *out_dn_part = (float *)g; g += 65536;
-            float *out_dn = (float *)g; g += 65536;
-            float *x_gpu  = (float *)g; g += 4096;
-            float *tw_gpu = (float *)g; g += 4096;
-            uint64_t *gp = (uint64_t *)g; g += 512;
-            uint64_t *up = (uint64_t *)g; g += 512;
-            uint64_t *dp = (uint64_t *)g; g += 512;
-            uint64_t *gsp = (uint64_t *)g; g += 512;
-            uint64_t *gvp = (uint64_t *)g; g += 512;
-            uint64_t *usp = (uint64_t *)g; g += 512;
-            uint64_t *uvp = (uint64_t *)g; g += 512;
-            uint64_t *dsp = (uint64_t *)g; g += 512;
-            uint64_t *dvp = (uint64_t *)g; g += 512;
-            uint32_t *narr = (uint32_t *)g; g += 256;
-            uint32_t *marr = (uint32_t *)g; g += 256;
-            uint32_t *sarr = (uint32_t *)g; g += 256;
-            memset(gp, 0, 512); memset(up, 0, 512); memset(dp, 0, 512);
-            memset(marr, 0, 256); memset(sarr, 0, 256);
-            memcpy(x_gpu, x_host, sizeof(x_host));
-            memcpy(tw_gpu, tw_host, sizeof(tw_host));
-
-            for (uint32_t u = 0; u < U; u++) {
-                size_t sz = (size_t)(K / 16) * (N / 16) * rates[u] * 2;
-                marr[u] = 1u; sarr[u] = u; narr[u] = rates[u];
-                gp[u] = (uint64_t)(uintptr_t)g;
-                if (order) pack_to_pair_major((uint16_t *)g, g_pack[u], K / 16, N / 16, rates[u]);
-                else memcpy(g, g_pack[u], sz);
-                g += (sz + 255u) & ~255u;
-                up[u] = (uint64_t)(uintptr_t)g;
-                if (order) pack_to_pair_major((uint16_t *)g, u_pack[u], K / 16, N / 16, rates[u]);
-                else memcpy(g, u_pack[u], sz);
-                g += (sz + 255u) & ~255u;
-                dp[u] = (uint64_t)(uintptr_t)g;
-                if (order) pack_to_pair_major((uint16_t *)g, d_pack[u], N / 16, K / 16, rates[u]);
-                else memcpy(g, d_pack[u], sz);
-                g += (sz + 255u) & ~255u;
-                gsp[u] = (uint64_t)(uintptr_t)g; memcpy(g, g_suh[u], K * 2); g += 1024;
-                gvp[u] = (uint64_t)(uintptr_t)g; memcpy(g, g_svh[u], N * 2); g += 1024;
-                usp[u] = (uint64_t)(uintptr_t)g; memcpy(g, u_suh[u], K * 2); g += 1024;
-                uvp[u] = (uint64_t)(uintptr_t)g; memcpy(g, u_svh[u], N * 2); g += 1024;
-                dsp[u] = (uint64_t)(uintptr_t)g; memcpy(g, d_suh[u], N * 2); g += 1024;
-                dvp[u] = (uint64_t)(uintptr_t)g; memcpy(g, d_svh[u], K * 2); g += 1024;
+    for (int set_i = 0; set_i < 2; set_i++) {
+        const uint32_t *rates = rate_sets[set_i];
+        uint16_t *g_pack[6], *u_pack[6], *d_pack[6];
+        uint16_t *g_suh[6], *g_svh[6], *u_suh[6], *u_svh[6], *d_suh[6], *d_svh[6];
+        float x_host[384], tw_host[6];
+        for (uint32_t i = 0; i < K; i++) x_host[i] = ((int32_t)(xorshift32(&rng) % 2001u) - 1000) * 0.0005f;
+        for (uint32_t u = 0; u < U; u++) {
+            tw_host[u] = 0.1f + 0.05f * (float)u;
+            size_t sz = (size_t)(K / 16) * (N / 16) * rates[u] * 2;
+            g_pack[u] = (uint16_t *)malloc(sz);
+            u_pack[u] = (uint16_t *)malloc(sz);
+            d_pack[u] = (uint16_t *)malloc(sz);
+            for (size_t i = 0; i < sz / 2; i++) {
+                g_pack[u][i] = (uint16_t)(xorshift32(&rng) & 0xFFFFu);
+                u_pack[u][i] = (uint16_t)(xorshift32(&rng) & 0xFFFFu);
+                d_pack[u][i] = (uint16_t)(xorshift32(&rng) & 0xFFFFu);
             }
-
-            uint32_t *ka = (uint32_t *)ctx->kernarg;
-            memset(ka, 0, 128);
-            *(uint64_t *)(ka + 0)  = (uint64_t)(uintptr_t)out_gu;
-            *(uint64_t *)(ka + 2)  = (uint64_t)(uintptr_t)x_gpu;
-            *(uint64_t *)(ka + 4)  = (uint64_t)(uintptr_t)gp;
-            *(uint64_t *)(ka + 6)  = (uint64_t)(uintptr_t)up;
-            *(uint64_t *)(ka + 8)  = (uint64_t)(uintptr_t)gsp;
-            *(uint64_t *)(ka + 10) = (uint64_t)(uintptr_t)gvp;
-            *(uint64_t *)(ka + 12) = (uint64_t)(uintptr_t)usp;
-            *(uint64_t *)(ka + 14) = (uint64_t)(uintptr_t)uvp;
-            *(uint64_t *)(ka + 16) = (uint64_t)(uintptr_t)narr;
-            *(uint64_t *)(ka + 18) = (uint64_t)(uintptr_t)narr;
-            *(uint64_t *)(ka + 20) = (uint64_t)(uintptr_t)marr;
-            *(uint64_t *)(ka + 22) = (uint64_t)(uintptr_t)sarr;
-            *(uint64_t *)(ka + 24) = (uint64_t)(uintptr_t)ctx->pair1_tbl_gpu;
-            ka[26] = K; ka[27] = N; ka[28] = TOPK; ka[29] = order | (win_mode << 1);
-            check_dispatch(kfd_dispatch(ctx->k_moe_gu, ka, U * (N / 128u) * 256u, 256u, 4096u), "b1_moe_gu");
-
-            float want_gu[6 * 256], want_dn[384];
-            memset(want_dn, 0, sizeof(want_dn));
-            for (uint32_t u = 0; u < U; u++) {
-                uint32_t wm = (win_mode == 2 && rates[u] >= 48u) ? 0x3FFFFu : 0xFFFFu;
-                float go[256], uo[256];
-                matvec_stq_cpu(x_host, g_pack[u], g_suh[u], g_svh[u], 1, K, N, rates[u], 1, 0, 0, wm, go);
-                matvec_stq_cpu(x_host, u_pack[u], u_suh[u], u_svh[u], 1, K, N, rates[u], 1, 0, 0, wm, uo);
-                for (uint32_t j = 0; j < N; j++) {
-                    double sg = (double)go[j] / (1.0 + exp(-(double)go[j]));
-                    want_gu[u * N + j] = (float)(sg * (double)uo[j]);
-                    float e = fabsf(out_gu[u * N + j] - want_gu[u * N + j]);
-                    if (e > worst_gu) worst_gu = e;
-                }
-                float d_out[384];
-                matvec_stq_cpu(out_gu + u * N, d_pack[u], d_suh[u], d_svh[u], 1, N, K, rates[u], 1, 0, 0, wm, d_out);
-                for (uint32_t j = 0; j < K; j++) want_dn[j] += d_out[j] * tw_host[u];
+            g_suh[u] = (uint16_t *)malloc(K * 2); g_svh[u] = (uint16_t *)malloc(N * 2);
+            u_suh[u] = (uint16_t *)malloc(K * 2); u_svh[u] = (uint16_t *)malloc(N * 2);
+            d_suh[u] = (uint16_t *)malloc(N * 2); d_svh[u] = (uint16_t *)malloc(K * 2);
+            for (uint32_t i = 0; i < K; i++) {
+                g_suh[u][i] = (xorshift32(&rng) & 1u) ? 0x3C00u : 0xBC00u;
+                u_suh[u][i] = (xorshift32(&rng) & 1u) ? 0x3C00u : 0xBC00u;
+                d_svh[u][i] = f32_to_f16(((int32_t)(xorshift32(&rng) % 1001u) - 500) * 0.002f);
             }
-            if (!(worst_gu < 5e-3f)) {
-                fprintf(stderr, "FAIL PAIR1_FAST_B1 GU order=%u wm=%u err=%.6g\n", order, win_mode, worst_gu);
-                exit(4);
-            }
-
-            // Down with split_u = 6 + k_stq_split_reduce
-            uint32_t split_u = 6u;
-            memset(ka, 0, 128);
-            *(uint64_t *)(ka + 0)  = (uint64_t)(uintptr_t)out_dn_part;
-            *(uint64_t *)(ka + 2)  = (uint64_t)(uintptr_t)out_gu;
-            *(uint64_t *)(ka + 4)  = (uint64_t)(uintptr_t)tw_gpu;
-            *(uint64_t *)(ka + 6)  = (uint64_t)(uintptr_t)dp;
-            *(uint64_t *)(ka + 8)  = (uint64_t)(uintptr_t)dsp;
-            *(uint64_t *)(ka + 10) = (uint64_t)(uintptr_t)dvp;
-            *(uint64_t *)(ka + 12) = (uint64_t)(uintptr_t)narr;
-            *(uint64_t *)(ka + 14) = (uint64_t)(uintptr_t)marr;
-            *(uint64_t *)(ka + 16) = (uint64_t)(uintptr_t)sarr;
-            *(uint64_t *)(ka + 18) = (uint64_t)(uintptr_t)ctx->pair1_tbl_gpu;
-            ka[20] = N; ka[21] = K; ka[22] = B; ka[23] = TOPK;
-            ka[24] = split_u; ka[25] = order | (win_mode << 1); ka[26] = U;
-            check_dispatch(kfd_dispatch(ctx->k_moe_dn, ka, split_u * (K / 128u) * 256u, 256u, 4096u), "b1_moe_dn");
-
-            uint32_t *kr = (uint32_t *)ctx->kernarg;
-            memset(kr, 0, 40);
-            *(uint64_t *)(kr + 0) = (uint64_t)(uintptr_t)out_dn;
-            *(uint64_t *)(kr + 2) = (uint64_t)(uintptr_t)out_dn_part;
-            kr[4] = K; kr[5] = split_u; kr[6] = K * 4u; kr[7] = 0u;
-            check_dispatch(kfd_dispatch(ctx->k_split_reduce, kr, ((K + 1023u) / 1024u) * 256u, 256u, 0), "b1_dn_red");
-
-            for (uint32_t j = 0; j < K; j++) {
-                float e = fabsf(out_dn[j] - want_dn[j]);
-                if (e > worst_dn) worst_dn = e;
-            }
-            if (!(worst_dn < 5e-3f)) {
-                fprintf(stderr, "FAIL PAIR1_FAST_B1 DN order=%u wm=%u err=%.6g\n", order, win_mode, worst_dn);
-                exit(4);
+            for (uint32_t i = 0; i < N; i++) {
+                g_svh[u][i] = f32_to_f16(((int32_t)(xorshift32(&rng) % 1001u) - 500) * 0.002f);
+                u_svh[u][i] = f32_to_f16(((int32_t)(xorshift32(&rng) % 1001u) - 500) * 0.002f);
+                d_suh[u][i] = (xorshift32(&rng) & 1u) ? 0x3C00u : 0xBC00u;
             }
         }
+
+        for (uint32_t order = 0; order <= 1; order++) {
+            for (uint32_t win_mode = 0; win_mode <= 2; win_mode += 2) { // w16 and w16_18
+                uint8_t *g = ctx->gtt_scratch;
+                float *out_gu = (float *)g; g += 65536;
+                float *out_dn_part = (float *)g; g += 65536;
+                float *out_dn = (float *)g; g += 65536;
+                float *x_gpu  = (float *)g; g += 4096;
+                float *tw_gpu = (float *)g; g += 4096;
+                uint64_t *gp = (uint64_t *)g; g += 512;
+                uint64_t *up = (uint64_t *)g; g += 512;
+                uint64_t *dp = (uint64_t *)g; g += 512;
+                uint64_t *gsp = (uint64_t *)g; g += 512;
+                uint64_t *gvp = (uint64_t *)g; g += 512;
+                uint64_t *usp = (uint64_t *)g; g += 512;
+                uint64_t *uvp = (uint64_t *)g; g += 512;
+                uint64_t *dsp = (uint64_t *)g; g += 512;
+                uint64_t *dvp = (uint64_t *)g; g += 512;
+                uint32_t *narr = (uint32_t *)g; g += 256;
+                uint32_t *marr = (uint32_t *)g; g += 256;
+                uint32_t *sarr = (uint32_t *)g; g += 256;
+                memset(gp, 0, 512); memset(up, 0, 512); memset(dp, 0, 512);
+                memset(marr, 0, 256); memset(sarr, 0, 256);
+                memcpy(x_gpu, x_host, sizeof(x_host));
+                memcpy(tw_gpu, tw_host, sizeof(tw_host));
+
+                for (uint32_t u = 0; u < U; u++) {
+                    size_t sz = (size_t)(K / 16) * (N / 16) * rates[u] * 2;
+                    marr[u] = 1u; sarr[u] = u; narr[u] = rates[u];
+                    gp[u] = (uint64_t)(uintptr_t)g;
+                    if (order) pack_to_pair_major((uint16_t *)g, g_pack[u], K / 16, N / 16, rates[u]);
+                    else memcpy(g, g_pack[u], sz);
+                    g += (sz + 255u) & ~255u;
+                    up[u] = (uint64_t)(uintptr_t)g;
+                    if (order) pack_to_pair_major((uint16_t *)g, u_pack[u], K / 16, N / 16, rates[u]);
+                    else memcpy(g, u_pack[u], sz);
+                    g += (sz + 255u) & ~255u;
+                    dp[u] = (uint64_t)(uintptr_t)g;
+                    if (order) pack_to_pair_major((uint16_t *)g, d_pack[u], N / 16, K / 16, rates[u]);
+                    else memcpy(g, d_pack[u], sz);
+                    g += (sz + 255u) & ~255u;
+                    gsp[u] = (uint64_t)(uintptr_t)g; memcpy(g, g_suh[u], K * 2); g += 1024;
+                    gvp[u] = (uint64_t)(uintptr_t)g; memcpy(g, g_svh[u], N * 2); g += 1024;
+                    usp[u] = (uint64_t)(uintptr_t)g; memcpy(g, u_suh[u], K * 2); g += 1024;
+                    uvp[u] = (uint64_t)(uintptr_t)g; memcpy(g, u_svh[u], N * 2); g += 1024;
+                    dsp[u] = (uint64_t)(uintptr_t)g; memcpy(g, d_suh[u], N * 2); g += 1024;
+                    dvp[u] = (uint64_t)(uintptr_t)g; memcpy(g, d_svh[u], K * 2); g += 1024;
+                }
+
+                uint32_t *ka = (uint32_t *)ctx->kernarg;
+                memset(ka, 0, 128);
+                *(uint64_t *)(ka + 0)  = (uint64_t)(uintptr_t)out_gu;
+                *(uint64_t *)(ka + 2)  = (uint64_t)(uintptr_t)x_gpu;
+                *(uint64_t *)(ka + 4)  = (uint64_t)(uintptr_t)gp;
+                *(uint64_t *)(ka + 6)  = (uint64_t)(uintptr_t)up;
+                *(uint64_t *)(ka + 8)  = (uint64_t)(uintptr_t)gsp;
+                *(uint64_t *)(ka + 10) = (uint64_t)(uintptr_t)gvp;
+                *(uint64_t *)(ka + 12) = (uint64_t)(uintptr_t)usp;
+                *(uint64_t *)(ka + 14) = (uint64_t)(uintptr_t)uvp;
+                *(uint64_t *)(ka + 16) = (uint64_t)(uintptr_t)narr;
+                *(uint64_t *)(ka + 18) = (uint64_t)(uintptr_t)narr;
+                *(uint64_t *)(ka + 20) = (uint64_t)(uintptr_t)marr;
+                *(uint64_t *)(ka + 22) = (uint64_t)(uintptr_t)sarr;
+                *(uint64_t *)(ka + 24) = (uint64_t)(uintptr_t)ctx->pair1_tbl_gpu;
+                ka[26] = K; ka[27] = N; ka[28] = TOPK; ka[29] = order | (win_mode << 1);
+                check_dispatch(kfd_dispatch(ctx->k_moe_gu, ka, U * (N / 128u) * 256u, 256u, 4096u), "b1_moe_gu");
+
+                float want_gu[6 * 256], want_dn[384];
+                memset(want_dn, 0, sizeof(want_dn));
+                for (uint32_t u = 0; u < U; u++) {
+                    uint32_t wm = (win_mode == 2 && rates[u] >= 48u) ? 0x3FFFFu : 0xFFFFu;
+                    float go[256], uo[256];
+                    matvec_stq_cpu(x_host, g_pack[u], g_suh[u], g_svh[u], 1, K, N, rates[u], 1, 0, 0, wm, go);
+                    matvec_stq_cpu(x_host, u_pack[u], u_suh[u], u_svh[u], 1, K, N, rates[u], 1, 0, 0, wm, uo);
+                    for (uint32_t j = 0; j < N; j++) {
+                        double sg = (double)go[j] / (1.0 + exp(-(double)go[j]));
+                        want_gu[u * N + j] = (float)(sg * (double)uo[j]);
+                        float e = fabsf(out_gu[u * N + j] - want_gu[u * N + j]);
+                        if (e > worst_gu) worst_gu = e;
+                    }
+                    float d_out[384];
+                    matvec_stq_cpu(out_gu + u * N, d_pack[u], d_suh[u], d_svh[u], 1, N, K, rates[u], 1, 0, 0, wm, d_out);
+                    for (uint32_t j = 0; j < K; j++) want_dn[j] += d_out[j] * tw_host[u];
+                }
+                if (!(worst_gu < 5e-3f)) {
+                    fprintf(stderr, "FAIL PAIR1_FAST_B1 set=%d GU order=%u wm=%u err=%.6g\n",
+                            set_i, order, win_mode, worst_gu);
+                    exit(4);
+                }
+
+                // Down with split_u = 6 + k_stq_split_reduce
+                uint32_t split_u = 6u;
+                memset(ka, 0, 128);
+                *(uint64_t *)(ka + 0)  = (uint64_t)(uintptr_t)out_dn_part;
+                *(uint64_t *)(ka + 2)  = (uint64_t)(uintptr_t)out_gu;
+                *(uint64_t *)(ka + 4)  = (uint64_t)(uintptr_t)tw_gpu;
+                *(uint64_t *)(ka + 6)  = (uint64_t)(uintptr_t)dp;
+                *(uint64_t *)(ka + 8)  = (uint64_t)(uintptr_t)dsp;
+                *(uint64_t *)(ka + 10) = (uint64_t)(uintptr_t)dvp;
+                *(uint64_t *)(ka + 12) = (uint64_t)(uintptr_t)narr;
+                *(uint64_t *)(ka + 14) = (uint64_t)(uintptr_t)marr;
+                *(uint64_t *)(ka + 16) = (uint64_t)(uintptr_t)sarr;
+                *(uint64_t *)(ka + 18) = (uint64_t)(uintptr_t)ctx->pair1_tbl_gpu;
+                ka[20] = N; ka[21] = K; ka[22] = B; ka[23] = TOPK;
+                ka[24] = split_u; ka[25] = order | (win_mode << 1); ka[26] = U;
+                check_dispatch(kfd_dispatch(ctx->k_moe_dn, ka, split_u * (K / 128u) * 256u, 256u, 4096u), "b1_moe_dn");
+
+                uint32_t *kr = (uint32_t *)ctx->kernarg;
+                memset(kr, 0, 40);
+                *(uint64_t *)(kr + 0) = (uint64_t)(uintptr_t)out_dn;
+                *(uint64_t *)(kr + 2) = (uint64_t)(uintptr_t)out_dn_part;
+                kr[4] = K; kr[5] = split_u; kr[6] = K * 4u; kr[7] = 0u;
+                check_dispatch(kfd_dispatch(ctx->k_split_reduce, kr, ((K + 1023u) / 1024u) * 256u, 256u, 0), "b1_dn_red");
+
+                for (uint32_t j = 0; j < K; j++) {
+                    float e = fabsf(out_dn[j] - want_dn[j]);
+                    if (e > worst_dn) worst_dn = e;
+                }
+                if (!(worst_dn < 5e-3f)) {
+                    fprintf(stderr, "FAIL PAIR1_FAST_B1 set=%d DN order=%u wm=%u err=%.6g\n",
+                            set_i, order, win_mode, worst_dn);
+                    exit(4);
+                }
+            }
+        }
+        for (uint32_t u = 0; u < U; u++) {
+            free(g_pack[u]); free(u_pack[u]); free(d_pack[u]);
+            free(g_suh[u]); free(g_svh[u]); free(u_suh[u]); free(u_svh[u]); free(d_suh[u]); free(d_svh[u]);
+        }
     }
-    for (uint32_t u = 0; u < U; u++) {
-        free(g_pack[u]); free(u_pack[u]); free(d_pack[u]);
-        free(g_suh[u]); free(g_svh[u]); free(u_suh[u]); free(u_svh[u]); free(d_suh[u]); free(d_svh[u]);
-    }
-    printf("PASS PAIR1_FAST_B1 (n=24,26,28,30,32,48 x pack/pm x w16/w16_18): worst_gu=%.2e, worst_dn=%.2e\n",
+    printf("PASS PAIR1_FAST_B1 (n=24..64 widened fast path x pack/pm x w16/w16_18): worst_gu=%.2e, worst_dn=%.2e\n",
            worst_gu, worst_dn);
+}
+
+// ============================================================================
+// Test 6b: Deterministic Lowest-Index Tie-Breaking in LM Head Pipeline
+// ============================================================================
+static void test_lm_head_tie_breaking(GpuCtx *ctx) {
+    uint8_t *g = ctx->gtt_scratch;
+    // 1. k_stq_head_pick_toph Mode 1 (exact argmax): ties must select lowest in_idx
+    float    *in_val  = (float    *)g; g += 4096;
+    uint32_t *in_idx  = (uint32_t *)g; g += 4096;
+    uint32_t *out_id  = (uint32_t *)g; g += 4096;
+    float    *out_vl  = (float    *)g; g += 4096;
+    for (uint32_t i = 0; i < 64u; i++) {
+        in_val[i] = 1.0f;
+        in_idx[i] = 1000u + i;
+    }
+    // Four tied maxima at lanes 7, 19, 35, 63 with out-of-order row indices
+    in_val[7]  = 3.5f; in_idx[7]  = 900u;
+    in_val[19] = 3.5f; in_idx[19] = 42u;
+    in_val[35] = 3.5f; in_idx[35] = 500u;
+    in_val[63] = 3.5f; in_idx[63] = 17u;
+
+    uint32_t *ka = (uint32_t *)ctx->kernarg;
+    memset(ka, 0, 48);
+    *(uint64_t *)(ka + 0) = (uint64_t)(uintptr_t)out_id;
+    *(uint64_t *)(ka + 2) = (uint64_t)(uintptr_t)out_vl;
+    *(uint64_t *)(ka + 4) = (uint64_t)(uintptr_t)in_val;
+    *(uint64_t *)(ka + 6) = (uint64_t)(uintptr_t)in_idx;
+    ka[8] = 64u; ka[9] = 1u; ka[10] = 1u; ka[11] = 1u;
+    check_dispatch(kfd_dispatch(ctx->k_head_pick_toph, ka, 32u, 32u, 8192u), "tie_pick_m1");
+    if (out_id[0] != 17u || out_vl[0] != 3.5f) {
+        fprintf(stderr, "FAIL TIE_PICK_M1: got id=%u val=%.6g, want id=17 val=3.5\n", out_id[0], out_vl[0]);
+        exit(4);
+    }
+
+    // Mode 0 (top-H chunks): all chunks tied at 2.0f -> must return chunks 0, 1, 2, 3 in order
+    for (uint32_t i = 0; i < 64u; i++) { in_val[i] = 2.0f; in_idx[i] = i; }
+    memset(ka, 0, 48);
+    *(uint64_t *)(ka + 0) = (uint64_t)(uintptr_t)out_id;
+    *(uint64_t *)(ka + 2) = 0ULL;
+    *(uint64_t *)(ka + 4) = (uint64_t)(uintptr_t)in_val;
+    *(uint64_t *)(ka + 6) = (uint64_t)(uintptr_t)in_idx;
+    ka[8] = 64u; ka[9] = 4u; ka[10] = 1u; ka[11] = 0u;
+    check_dispatch(kfd_dispatch(ctx->k_head_pick_toph, ka, 32u, 32u, 8192u), "tie_pick_m0");
+    for (uint32_t h = 0; h < 4u; h++) {
+        if (out_id[h] != h) {
+            fprintf(stderr, "FAIL TIE_PICK_M0: hot[%u]=%u, want %u\n", h, out_id[h], h);
+            exit(4);
+        }
+    }
+
+    // 2. k_stq_head_screen_2bit: identical rows within each chunk -> must pick lowest row (0, 128)
+    uint8_t *w2 = g; g += 16384;
+    float   *xv = (float *)g; g += 4096;
+    memset(w2, 0, 2u * 4352u);
+    for (uint32_t c = 0; c < 2u; c++) {
+        uint8_t *gb = w2 + c * 4352u;
+        // All 128 row scales = +1.0 (0x3C00) for both halves
+        uint16_t *sc0 = (uint16_t *)(gb + 0);
+        uint16_t *sc1 = (uint16_t *)(gb + 2048u + 256u - 256u); // half 1 scales at +2048
+        for (uint32_t r = 0; r < 128u; r++) { sc0[r] = 0x3C00u; sc1[r] = 0x3C00u; }
+        // Make every row have code=3 (0xFF), and rows 5 & 97 in chunk 0 have scale +2.0 (0x4000)
+        memset(gb + 256u,  0xFF, 2048u);
+        memset(gb + 2304u, 0xFF, 2048u);
+        if (c == 0u) {
+            sc0[5] = 0x4000u; sc1[5] = 0x4000u;
+            sc0[97] = 0x4000u; sc1[97] = 0x4000u;
+        }
+    }
+    for (uint32_t i = 0; i < 128u; i++) xv[i] = 1.0f;
+    memset(ka, 0, 48);
+    *(uint64_t *)(ka + 0) = (uint64_t)(uintptr_t)out_vl;
+    *(uint64_t *)(ka + 2) = (uint64_t)(uintptr_t)out_id;
+    *(uint64_t *)(ka + 4) = (uint64_t)(uintptr_t)w2;
+    *(uint64_t *)(ka + 6) = (uint64_t)(uintptr_t)xv;
+    ka[8] = 256u; ka[9] = 128u; ka[10] = 1u;
+    check_dispatch(kfd_dispatch(ctx->k_head_screen_2bit, ka, 2u * 128u, 128u, 2048u), "tie_screen_2bit");
+    if (out_id[0] != 5u || out_id[1] != 128u) {
+        fprintf(stderr, "FAIL TIE_SCREEN_2BIT: got [%u, %u], want [5, 128]\n", out_id[0], out_id[1]);
+        exit(4);
+    }
+
+    // 3. k_stq_head_verify_n96: all-zero trellis -> all rows tie at 0.0f -> must pick lowest row (0, 128)
+    uint32_t *hot_c = (uint32_t *)g; g += 256;
+    uint16_t *suh   = (uint16_t *)g; g += 1024;
+    uint16_t *svh   = (uint16_t *)g; g += 1024;
+    uint16_t *tr    = (uint16_t *)g;
+    hot_c[0] = 0u; hot_c[1] = 1u;
+    for (uint32_t i = 0; i < 256u; i++) { suh[i] = 0x3C00u; svh[i] = 0x3C00u; xv[i] = 1.0f; }
+    memset(tr, 0, (size_t)(256u / 16u) * (256u / 16u) * 96u * 2u);
+    const Spec1Row *srow = &SPEC1_W15_TABLE[(96u - 16u) / 2u];
+    memset(ka, 0, 96);
+    *(uint64_t *)(ka + 0)  = (uint64_t)(uintptr_t)out_vl;
+    *(uint64_t *)(ka + 2)  = (uint64_t)(uintptr_t)out_id;
+    *(uint64_t *)(ka + 4)  = (uint64_t)(uintptr_t)hot_c;
+    *(uint64_t *)(ka + 6)  = (uint64_t)(uintptr_t)tr;
+    *(uint64_t *)(ka + 8)  = (uint64_t)(uintptr_t)xv;
+    *(uint64_t *)(ka + 10) = (uint64_t)(uintptr_t)suh;
+    *(uint64_t *)(ka + 12) = (uint64_t)(uintptr_t)svh;
+    ka[14] = 256u; ka[15] = 256u; ka[16] = 2u; ka[17] = 1u;
+    ka[18] = srow->mult; ka[19] = srow->mask; ka[20] = 0x7FFFu; ka[21] = 1u;
+    check_dispatch(kfd_dispatch(ctx->k_head_verify_n96, ka, 2u * 256u, 256u, 4096u), "tie_verify_n96");
+    if (out_id[0] != 0u || out_id[1] != 128u) {
+        fprintf(stderr, "FAIL TIE_VERIFY_N96: got [%u, %u], want [0, 128]\n", out_id[0], out_id[1]);
+        exit(4);
+    }
+    printf("PASS LM_HEAD_TIE_BREAKING (screen_2bit, pick_toph m0/m1, verify_n96 deterministic lowest-index)\n");
 }
 
 // ============================================================================
@@ -1486,7 +1709,7 @@ static void test_and_bench_lm_head(GpuCtx *ctx, int do_bench) {
         *(uint64_t *)(ka_argmax + 6) = (uint64_t)(uintptr_t)vidx;
         ka_argmax[8] = H; ka_argmax[9] = 1u; ka_argmax[10] = 1u; ka_argmax[11] = 1u;
 
-        kfd_enqueue(ctx->k_head_screen_2bit, ka_scr,    n_chunks * 128u, 128u, 2048u, 1u);
+        kfd_enqueue(ctx->k_head_screen_2bit, ka_scr,    n_chunks * 128u, 128u, 2048u, 3u);
         kfd_enqueue(ctx->k_head_pick_toph,   ka_pick,   32u,             32u,  8192u, 1u);
         kfd_enqueue(ctx->k_head_verify_n96,  ka_vfy,    H * 256u,        256u, 4096u, 1u);
         kfd_enqueue(ctx->k_head_pick_toph,   ka_argmax, 32u,             32u,  8192u, 1u);
@@ -1537,6 +1760,16 @@ static void test_and_bench_lm_head(GpuCtx *ctx, int do_bench) {
         kfd_kick(); kfd_sync();
         double dt_scr = (now_sec() - t0) / ITERS;
 
+        // Time verify alone
+        for (uint32_t i = 0; i < 4; i++)
+            kfd_enqueue(ctx->k_head_verify_n96, ka_vfy, cur_h * 256u, 256u, 4096u, 1u);
+        kfd_kick(); kfd_sync();
+        t0 = now_sec();
+        for (uint32_t i = 0; i < ITERS; i++)
+            kfd_enqueue(ctx->k_head_verify_n96, ka_vfy, cur_h * 256u, 256u, 4096u, 1u);
+        kfd_kick(); kfd_sync();
+        double dt_vfy = (now_sec() - t0) / ITERS;
+
         // Time full 4-stage pipeline end-to-end
         for (uint32_t i = 0; i < 4; i++) {
             kfd_enqueue(ctx->k_head_screen_2bit, ka_scr,    n_chunks * 128u, 128u, 2048u, 1u);
@@ -1554,9 +1787,9 @@ static void test_and_bench_lm_head(GpuCtx *ctx, int do_bench) {
         }
         kfd_kick(); kfd_sync();
         double dt_e2e = (now_sec() - t0) / ITERS;
-        printf("  2-Bit Screen + Verify (H=%2u, %4u rows, B=1): %7.1f us (screen=%6.1f us, %5.1f GB/s | verify+pick=%5.1f us | %.2fx vs full)\n",
+        printf("  2-Bit Screen + Verify (H=%2u, %4u rows, B=1): %7.1f us (screen=%6.1f us, %5.1f GB/s | verify_only=%5.1f us | verify+pick=%5.1f us | %.2fx vs full)\n",
                cur_h, cur_h * 128u, dt_e2e * 1e6, dt_scr * 1e6, (double)w2_bytes / dt_scr / 1e9,
-               (dt_e2e - dt_scr) * 1e6, dt_full / dt_e2e);
+               dt_vfy * 1e6, (dt_e2e - dt_scr) * 1e6, dt_full / dt_e2e);
     }
 }
 
@@ -1636,7 +1869,7 @@ static void bench_deepseek_v41_shapes(GpuCtx *ctx) {
         uint32_t grid = sk * (N / 128u) * 256u;
         uint32_t rgrid = ((N + 1023u) / 1024u) * 256u;
         for (uint32_t i = 0; i < 6; i++) {
-            kfd_enqueue(ctx->k_spec1_n96_fast, sets_ka + (i % NSETS) * 1024ULL, grid, 256u, 4096u, 1u);
+            kfd_enqueue(ctx->k_spec1_n96_fast, sets_ka + (i % NSETS) * 1024ULL, grid, 256u, 4096u, i == 0 ? 3u : 1u);
             if (sk > 1u) kfd_enqueue(ctx->k_split_reduce, sets_ka + (i % NSETS) * 1024ULL + 256, rgrid, 256u, 0u, 1u);
         }
         kfd_kick(); kfd_sync();
@@ -1734,16 +1967,71 @@ static void bench_deepseek_v41_shapes(GpuCtx *ctx) {
         }
     }
 
+    // --- Part A2: SPEC1 n=64 (spec1-w15) when k_stq_spec1_n64_fast.bin is present ---
+    if (ctx->k_spec1_n64_fast) {
+        printf("\n=== DeepSeek-V4.1 SPEC1 n=64 (pair_major, cold 512 MiB VRAM bank, B=1) ===\n");
+        const Spec1Row *srow64 = &SPEC1_W15_TABLE[(64u - 16u) / 2u];
+        const TrunkCase cases64[] = {
+            {"wo_b      5120x8192 (sk=4)", 5120u, 8192u, 4u},
+            {"wo_b      5120x8192 (sk=8)", 5120u, 8192u, 8u},
+            {"shexp_w1  2304x5120 (sk=8)", 2304u, 5120u, 8u},
+            {"shexp_w2  5120x2304 (sk=6)", 5120u, 2304u, 6u},
+        };
+        for (size_t ci = 0; ci < sizeof(cases64) / sizeof(cases64[0]); ci++) {
+            uint32_t N = cases64[ci].N, K = cases64[ci].K, sk = cases64[ci].sk;
+            size_t wbytes = (size_t)(K / 16u) * (N / 16u) * 64u * 2u;
+            size_t stride = (wbytes + (K + N) * 2u + 4095u) & ~4095ULL;
+            uint32_t recs = (uint32_t)(BANK_BYTES / stride);
+            if (recs == 0) recs = 1;
+            for (uint32_t si = 0; si < NSETS; si++) {
+                uint8_t *rp = vram_bank + (size_t)(si % recs) * stride;
+                uint32_t *ka = (uint32_t *)(sets_ka + si * 1024ULL);
+                memset(ka, 0, 112);
+                *(uint64_t *)(ka + 0) = (uint64_t)(uintptr_t)(sk == 1u ? out_gpu : part_gpu);
+                *(uint64_t *)(ka + 2) = (uint64_t)(uintptr_t)rp;
+                *(uint64_t *)(ka + 4) = (uint64_t)(uintptr_t)x_gpu;
+                *(uint64_t *)(ka + 6) = (uint64_t)(uintptr_t)(rp + wbytes);
+                *(uint64_t *)(ka + 8) = (uint64_t)(uintptr_t)(rp + wbytes + K * 2u);
+                ka[10] = N; ka[11] = K; ka[12] = N * 4u; ka[13] = 1u;
+                ka[14] = 64u; ka[15] = srow64->mult; ka[16] = srow64->mask; ka[17] = 0x7FFFu;
+                ka[18] = 1u; ka[19] = sk; ka[20] = N * 4u; ka[21] = 1u;
+                uint32_t *kr = (uint32_t *)(sets_ka + si * 1024ULL + 256);
+                memset(kr, 0, 40);
+                *(uint64_t *)(kr + 0) = (uint64_t)(uintptr_t)out_gpu;
+                *(uint64_t *)(kr + 2) = (uint64_t)(uintptr_t)part_gpu;
+                kr[4] = N; kr[5] = sk; kr[6] = N * 4u; kr[7] = 0u;
+            }
+            uint32_t grid = sk * (N / 128u) * 256u;
+            uint32_t rgrid = ((N + 1023u) / 1024u) * 256u;
+            for (uint32_t i = 0; i < 6; i++) {
+                kfd_enqueue(ctx->k_spec1_n64_fast, sets_ka + (i % NSETS) * 1024ULL, grid, 256u, 4096u, i == 0 ? 3u : 1u);
+                if (sk > 1u) kfd_enqueue(ctx->k_split_reduce, sets_ka + (i % NSETS) * 1024ULL + 256, rgrid, 256u, 0u, 1u);
+            }
+            kfd_kick(); kfd_sync();
+            double t0 = now_sec();
+            for (uint32_t i = 0; i < ITERS; i++) {
+                kfd_enqueue(ctx->k_spec1_n64_fast, sets_ka + (i % NSETS) * 1024ULL, grid, 256u, 4096u, 1u);
+                if (sk > 1u) kfd_enqueue(ctx->k_split_reduce, sets_ka + (i % NSETS) * 1024ULL + 256, rgrid, 256u, 0u, 1u);
+            }
+            kfd_kick(); kfd_sync();
+            double dt = (now_sec() - t0) / ITERS;
+            printf("  %-28s: %6.1f us (%5.1f GB/s | %.2f MiB)\n",
+                   cases64[ci].name, dt * 1e6, ((double)wbytes + (K + N) * 2.0) / dt / 1e9, (double)wbytes / (1024.0 * 1024.0));
+        }
+    }
+
     // --- Part B: PAIR1 MoE 5120x2304 top6 (pair_major, w16_18, B=1 and B=4) ---
     printf("\n=== DeepSeek-V4.1 PAIR1 MoE 5120x2304 top6 (pair_major, w16_18, cold 512 MiB VRAM bank) ===\n");
     const uint32_t MK = 5120u, MN = 2304u, TOPK = 6u;
     typedef struct { const char *name; uint32_t ng; uint32_t nu; uint32_t nd; } MoeRateSet;
-    const MoeRateSet rsets[2] = {
+    const MoeRateSet rsets[4] = {
         {"n=(24,24,28)", 24u, 24u, 28u},
+        {"n=(32,32,40)", 32u, 32u, 40u},
         {"n=(32,32,48)", 32u, 32u, 48u},
+        {"n=(36,36,44)", 36u, 36u, 44u},
     };
     const uint32_t batches[2] = {1u, 4u};
-    for (int ri = 0; ri < 2; ri++) {
+    for (int ri = 0; ri < 4; ri++) {
         uint32_t ng = rsets[ri].ng, nu = rsets[ri].nu, nd = rsets[ri].nd;
         size_t gb = (size_t)(MK / 16u) * (MN / 16u) * ng * 2u;
         size_t ub = (size_t)(MK / 16u) * (MN / 16u) * nu * 2u;
@@ -1848,7 +2136,7 @@ static void bench_deepseek_v41_shapes(GpuCtx *ctx) {
             uint32_t rgrid   = ((B * MK + 1023u) / 1024u) * 256u;
 
             for (uint32_t i = 0; i < 6; i++)
-                kfd_enqueue(ctx->k_moe_gu, sets_ka + (i % NSETS) * 1024ULL, gu_grid, 256u, 4096u, 1u);
+                kfd_enqueue(ctx->k_moe_gu, sets_ka + (i % NSETS) * 1024ULL, gu_grid, 256u, 4096u, i == 0 ? 3u : 1u);
             kfd_kick(); kfd_sync();
             double t0 = now_sec();
             for (uint32_t i = 0; i < ITERS; i++)
@@ -2025,7 +2313,7 @@ static void bench_bandwidth(GpuCtx *ctx) {
                 uint32_t dn_grid = split_u * (K / 128u) * 256u;
 
                 for (uint32_t i = 0; i < 8; i++) {
-                    kfd_enqueue(ctx->k_moe_gu, sets_ka + (i % NSETS) * 1024ULL + 0, gu_grid, 256u, 4096u, 1u);
+                    kfd_enqueue(ctx->k_moe_gu, sets_ka + (i % NSETS) * 1024ULL + 0, gu_grid, 256u, 4096u, i == 0 ? 3u : 1u);
                 }
                 kfd_kick(); kfd_sync();
 
@@ -2269,10 +2557,12 @@ int main(int argc, char **argv) {
     const char *kdir = "build/gfx1201";
     const char *oracle_dir = NULL;
     int do_bench = 1;
+    int bench_only = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--kdir") == 0 && i + 1 < argc) kdir = argv[++i];
         else if (strcmp(argv[i], "--oracle-dir") == 0 && i + 1 < argc) oracle_dir = argv[++i];
         else if (strcmp(argv[i], "--no-bench") == 0) do_bench = 0;
+        else if (strcmp(argv[i], "--bench-only") == 0) bench_only = 1;
     }
 
     init_tensor_perm();
@@ -2290,6 +2580,7 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof(path), "%s/k_stq_pair1_moe_gu.bin", kdir);       ctx.k_moe_gu    = load_kernel_bin(path);
     snprintf(path, sizeof(path), "%s/k_stq_pair1_moe_dn.bin", kdir);       ctx.k_moe_dn    = load_kernel_bin(path);
     snprintf(path, sizeof(path), "%s/k_stq_spec1_gemv.bin", kdir);         ctx.k_spec1_gemv = load_kernel_bin(path);
+    snprintf(path, sizeof(path), "%s/k_stq_spec1_n64_fast.bin", kdir);     ctx.k_spec1_n64_fast = load_kernel_bin_opt(path);
     snprintf(path, sizeof(path), "%s/k_stq_spec1_n96_fast.bin", kdir);     ctx.k_spec1_n96_fast = load_kernel_bin(path);
     snprintf(path, sizeof(path), "%s/k_stq_split_reduce.bin", kdir);       ctx.k_split_reduce = load_kernel_bin(path);
     snprintf(path, sizeof(path), "%s/k_stq_build_head_2bit.bin", kdir);    ctx.k_build_head_2bit = load_kernel_bin(path);
@@ -2311,13 +2602,19 @@ int main(int argc, char **argv) {
 
     if (oracle_dir) {
         run_oracle_dir(&ctx, oracle_dir);
+    } else if (bench_only) {
+        test_and_bench_lm_head(&ctx, 1);
+        bench_bandwidth(&ctx);
+        bench_deepseek_v41_shapes(&ctx);
     } else {
         test_pair1_exhaustive(&ctx);
         test_spec1_exhaustive(&ctx);
         test_moe_gu_and_dn(&ctx);
         test_spec1_gemv(&ctx);
         test_spec1_n96_fast_and_grouped(&ctx);
+        test_spec1_n64_fast(&ctx);
         test_pair1_fast_b1(&ctx);
+        test_lm_head_tie_breaking(&ctx);
         test_and_bench_lm_head(&ctx, do_bench);
         if (do_bench) {
             bench_bandwidth(&ctx);

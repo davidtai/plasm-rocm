@@ -21,7 +21,7 @@
 bits 64
 %include "rdna4_gfx12.inc"
 
-RDNA4_KERNEL_DESC 256, 16, 0, 16, 0, 0x80
+RDNA4_KERNEL_DESC 256, 16, 0, 32, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = wg_id
@@ -53,27 +53,35 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  1, 18, 0                   ; v1 = vec4_idx
     R4_S_LSHL_B32        19, 17, R_IMM(4)           ; s19 = stride_bytes
 
-    ; Fast 2x-unrolled pipelined main loop: processes 2 * stride_vec4 per iter
-    R4_S_LSHL_B32        20, 17, R_IMM(1)           ; s20 = 2 * stride_vec4
+    ; Fast 4x-unrolled pipelined main loop: processes 4 * stride_vec4 per iter (v4..v19)
+    R4_S_LSHL_B32        20, 17, R_IMM(2)           ; s20 = 4 * stride_vec4
     R4_S_MOV_B32         21, R_IMM(0)               ; s21 = base_vec4
-.loop2:
-    R4_S_ADD_CO_U32      22, 21, 20                 ; base + 2*stride
-    R4_S_CMP_LT_U32      16, 22                     ; n_vec4 < base + 2*stride?
+.loop4:
+    R4_S_ADD_CO_U32      22, 21, 20                 ; base + 4*stride
+    R4_S_CMP_LT_U32      16, 22                     ; n_vec4 < base + 4*stride?
     R4_S_CBRANCH_SCC1    .tail
 
-    R4_V_LSHLREV_B32_E32 2, R_IMM(4), 1             ; v2 = off0 (bytes)
-    R4_V_ADD_NC_U32_E32  3, 19, 2                   ; v3 = off1 = off0 + stride_bytes
+    R4_V_LSHLREV_B32_E32 2,  R_IMM(4), 1            ; v2  = off0 (bytes)
+    R4_V_ADD_NC_U32_E32  3,  19, 2                  ; v3  = off1 = off0 + stride_bytes
+    R4_V_ADD_NC_U32_E32  20, 19, 3                  ; v20 = off2 = off1 + stride_bytes
+    R4_V_ADD_NC_U32_E32  21, 19, 20                 ; v21 = off3 = off2 + stride_bytes
 
-    R4_GLOBAL_LOAD_B128  4, 2, 12, 0                ; v[4:7]  = src[off0]
-    R4_GLOBAL_LOAD_B128  8, 3, 12, 0                ; v[8:11] = src[off1]
+    R4_GLOBAL_LOAD_B128  4,  2,  12, 0              ; v[4:7]   = src[off0]
+    R4_GLOBAL_LOAD_B128  8,  3,  12, 0              ; v[8:11]  = src[off1]
+    R4_GLOBAL_LOAD_B128  12, 20, 12, 0              ; v[12:15] = src[off2]
+    R4_GLOBAL_LOAD_B128  16, 21, 12, 0              ; v[16:19] = src[off3]
+    R4_S_WAIT_LOADCNT    3
+    R4_COLL_GLOBAL_STORE_B128 2,  4,  14, 0         ; dst[off0] = v[4:7]
+    R4_S_WAIT_LOADCNT    2
+    R4_COLL_GLOBAL_STORE_B128 3,  8,  14, 0         ; dst[off1] = v[8:11]
     R4_S_WAIT_LOADCNT    1
-    R4_COLL_GLOBAL_STORE_B128 2, 4, 14, 0           ; dst[off0] = v[4:7]
+    R4_COLL_GLOBAL_STORE_B128 20, 12, 14, 0         ; dst[off2] = v[12:15]
     R4_S_WAIT_LOADCNT    0
-    R4_COLL_GLOBAL_STORE_B128 3, 8, 14, 0           ; dst[off1] = v[8:11]
+    R4_COLL_GLOBAL_STORE_B128 21, 16, 14, 0         ; dst[off3] = v[16:19]
 
-    R4_V_ADD_NC_U32_E32  1, 20, 1                   ; v1 += 2 * stride_vec4
+    R4_V_ADD_NC_U32_E32  1, 20, 1                   ; v1 += 4 * stride_vec4
     R4_S_MOV_B32         21, 22
-    R4_S_BRANCH          .loop2
+    R4_S_BRANCH          .loop4
 
 .tail:
     ; Remainder iterations (0, 1, or partial 2nd stride)

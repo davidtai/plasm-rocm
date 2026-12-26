@@ -119,9 +119,13 @@
                                      GCR_GLV_INV | GCR_GLK_INV | GCR_GLI_INV_ALL)
 ; System-scope acquire of this runtime: every bit of the above, plus the two bits its barriers
 ; have always carried on this hardware (forward sequencing and the scalar-cache write-back), so
-; that it is a superset of both. Used at the start of every batch, for the SYS barrier class and
-; by kfd_cache_flush after kernel code changed. 0x0001C3F1.
+; that it is a superset of both. Used for the SYS barrier class (barrier == 2) and by
+; kfd_cache_flush / kfd_cache_flush_next after kernel code changed. 0x0001C3F1.
 %define PM4_GCR_SYS_GFX12           (PM4_GCR_MEM_SYNC_GFX12 | GCR_SEQ_FORWARD | GCR_GLK_WB)
+; Data-only GL2+metadata+L1+vector+scalar acquire without I$ invalidation (barrier == 3),
+; e.g. after CPU writes to cached GTT (Pool B SSD miss) without flushing the instruction cache.
+; 0x0001C3F0.
+%define PM4_GCR_GL2_ONLY            (PM4_GCR_SYS_GFX12 & ~GCR_GLI_INV_ALL)
 ; Agent-scope barrier between dispatches of one batch: the data caches a kernel writes. 0x000101C0.
 %define PM4_GCR_BAR_GFX12           (GCR_SEQ_FORWARD | GCR_GLV_INV | GCR_GLK_INV | GCR_GLK_WB)
 
@@ -137,7 +141,7 @@
                                      RELEASE_MEM_EVENT_INDEX_EOP | RELEASE_MEM_EVENT_CACHE_FLUSH_AND_INV_TS)
 %define PM4_RELEASE_MEM_DW2         0x40000000  ; DATA_SEL = 2: write the 64-bit value; no interrupt
 
-%if PM4_GCR_MEM_SYNC_GFX12 != 0x0000C3B1 || PM4_GCR_SYS_GFX12 != 0x0001C3F1 || PM4_GCR_BAR_GFX12 != 0x000101C0
+%if PM4_GCR_MEM_SYNC_GFX12 != 0x0000C3B1 || PM4_GCR_SYS_GFX12 != 0x0001C3F1 || PM4_GCR_GL2_ONLY != 0x0001C3F0 || PM4_GCR_BAR_GFX12 != 0x000101C0
 %error "kfd_consts.inc: a GCR_CNTL mask is not the reviewed value"
 %endif
 %if PM4_RELEASE_MEM_DW1 != 0x06600514

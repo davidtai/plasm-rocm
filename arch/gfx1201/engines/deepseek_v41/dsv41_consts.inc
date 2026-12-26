@@ -151,6 +151,8 @@
 %define DSV41_SHARD_EXPERT          2
 %define DSV41_SHARD_ENGRAM          3
 %define DSV41_SHARD_AUTO            4
+%define DSV41_SHARD_MTP_TRUNK       5
+%define DSV41_SHARD_MTP_EXPERT      6
 
 ; --- StTensorRef flags ---
 %define ST_TF_PRESENT               1
@@ -393,7 +395,28 @@ struc Dsv41Globals
 endstruc                            ; 512 bytes (0x200)
 
 ; ============================================================================
-; Dsv41PackIndex (0x64300 bytes) - full catalog of a DeepSeek-V4.1 STQ pack
+; Dsv41DsparkIndex (0x7A00 bytes) - 3-stage DSpark MTP trunk + resident experts
+; ============================================================================
+struc Dsv41DsparkIndex
+    .loaded_mtp_trunk_mask:  resd 1                  ; +0x000 bits 0..2
+    .loaded_mtp_expert_mask: resd 1                  ; +0x004 bits 0..2
+    .total_mtp_trunk_bytes:  resq 1                  ; +0x008
+    .total_mtp_expert_bytes: resq 1                  ; +0x010
+    .main_proj:              resb Dsv41StqLin_size   ; +0x018 (80 B)
+    .main_norm:              resb Dsv41DenseRef_size ; +0x068 (40 B)
+    .final_norm:             resb Dsv41DenseRef_size ; +0x090 (40 B)
+    .markov_embed:           resb Dsv41DenseRef_size ; +0x0B8 (40 B)
+    .markov_head:            resb Dsv41DenseRef_size ; +0x0E0 (40 B)
+    .conf_proj:              resb Dsv41DenseRef_size ; +0x108 (40 B)
+    .mtp_expert_gate_tr_va:  resq DSV41_N_MTP        ; +0x130 (24 B)
+    .mtp_expert_up_tr_va:    resq DSV41_N_MTP        ; +0x148 (24 B)
+    .mtp_expert_dn_tr_va:    resq DSV41_N_MTP        ; +0x160 (24 B)
+    ._pad_ds:                resb 136                ; +0x178..+0x1FF
+    .stages:                 resb DSV41_N_MTP * Dsv41Layer_size ; +0x200
+endstruc                            ; 0x7A00 bytes
+
+; ============================================================================
+; Dsv41PackIndex (0x6BD00 bytes) - full catalog of a DeepSeek-V4.1 STQ pack
 ; ============================================================================
 struc Dsv41PackIndex
     .globals:               resb Dsv41Globals_size  ; +0x000 (512 B)
@@ -415,7 +438,8 @@ struc Dsv41PackIndex
     .last_err:              resd 1                  ; +0x268
     ._pad:                  resb 148                ; +0x26C..+0x2FF
     .layers:                resb DSV41_N_LAYERS * Dsv41Layer_size ; +0x300
-endstruc                            ; 0x64300 bytes
+    .dspark:                resb Dsv41DsparkIndex_size            ; +0x64300
+endstruc                            ; 0x6BD00 bytes
 
 ; ============================================================================
 ; EngramHash (1280 bytes = 0x500) - 4-gram hash tables for layers 1 and 14
@@ -514,6 +538,7 @@ endstruc                            ; 64 bytes (0x40)
 ; --- Loader config flags ---
 %define DSV41_LOAD_QUIET            1
 %define DSV41_LOAD_ALLOW_PARTIAL    2
+%define DSV41_LOAD_NO_MTP           4
 
 ; --- Multi-bucket size-class streaming constants ---
 %define DSV41_N_BUCKETS             3
@@ -607,6 +632,13 @@ struc Dsv41Weights
     .ws_buckets:            resb DSV41_N_BUCKETS * WsEngine_size ; +0x710..+0xC7F (1392 B)
     .rec_bucket:            resb DSV41_TOTAL_RECS    ; +0xC80..+0x487F (15360 B)
     .rec_local_id:          resw DSV41_TOTAL_RECS    ; +0x4880..+0xC07F (30720 B)
-endstruc                            ; 49280 bytes (0xC080)
+    ; Appended DSpark MTP resident weight state (zero offset changes above)
+    .resident_mtp_trunk_va:     resq 1               ; +0xC080
+    .resident_mtp_trunk_bytes:  resq 1               ; +0xC088
+    .resident_mtp_experts_va:   resq 1               ; +0xC090
+    .resident_mtp_experts_bytes:resq 1               ; +0xC098
+    .mtp_loaded:                resd 1               ; +0xC0A0
+    ._pad_mtp:                  resd 1               ; +0xC0A4
+endstruc                            ; 49320 bytes (0xC0A8)
 
 %endif

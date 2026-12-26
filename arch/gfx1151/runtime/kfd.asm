@@ -157,6 +157,7 @@ last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA
 last_lds_bytes: resd 1          ; SH reg cache: last dynamic LDS bytes
 last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
+flush_next:     resd 1          ; 1 = a system-scope acquire is owed to the next dispatch
 q_state:        resd 1          ; 0 = no queue yet, 1 = created (not verified), 2 = started (first fence seen)
 q_starting:     resd 1          ; 1 while kfd_queue_start waits for the start fence
 
@@ -927,6 +928,7 @@ kfd_queue_create:
     mov dword [last_lds_bytes],0xFFFFFFFF
     mov dword [last_block_x],0
     mov dword [queued_disps],0
+    mov dword [flush_next],1    ; startup: one full SYS acquire (incl. I$) on first dispatch
 
     ; 10. Create Direct PM4 compute queue (KFD_QUEUE_TYPE_COMPUTE = 0)
     lea rdi,[ioc_buf]
@@ -1132,9 +1134,10 @@ kfd_dispatch:
 ;             edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier_flag)
 ; Direct PM4 compute dispatch into 512 KiB ring with SH register caching.
 ;   barrier_flag:
-;     0 = NOBAR (zero flush/acquire)
-;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM GLV|GLK|LOWER_WB)
-;     2 = SYS   (ACQUIRE_MEM +GL2_WB|GL2_INV|GLI_INV; also used on queued_disps==0)
+;     0 = NOBAR    (zero flush/acquire)
+;     1 = BAR      (CS_PARTIAL_FLUSH if queued_disps > 0 + ACQUIRE_MEM PM4_GCR_BAR_GFX12)
+;     2 = SYS      (CS_PARTIAL_FLUSH if queued_disps > 0 + ACQUIRE_MEM PM4_GCR_SYS_GFX12)
+;     3 = GL2_ONLY (CS_PARTIAL_FLUSH if queued_disps > 0 + ACQUIRE_MEM PM4_GCR_GL2_ONLY, no I$ flush)
 ; Preserves rbx, rbp, r12..r15.
 ; ----------------------------------------------------------------------------
 kfd_enqueue:
@@ -1168,28 +1171,47 @@ kfd_enqueue:
     xor ebp,ebp                 ; ebp = dwords emitted
     KPROF_MARK_BATCH
 
-    ; Barrier / Acquire logic
-    cmp dword [queued_disps],0
-    je .emit_sys_acq
-    cmp r9d,2
-    je .emit_sys_bar_acq
+    ; Barrier / Acquire logic: honor flush_next first, then caller's barrier flag directly
+    cmp dword [flush_next],0
+    jne .emit_sys_chk_cs
     test r9d,r9d
     jz .no_bar
+    cmp r9d,2
+    je .emit_sys_chk_cs
+    cmp r9d,3
+    je .emit_gl2_chk_cs
 
-    ; barrier_flag == 1: CS_PARTIAL_FLUSH + ACQUIRE_MEM(BAR)
+    ; barrier_flag == 1: agent-scope data barrier (skip CS_PARTIAL_FLUSH if queued_disps == 0)
+    cmp dword [queued_disps],0
+    je .emit_bar_acq
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
     mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
     add ebp,2
+.emit_bar_acq:
     mov eax,PM4_GCR_BAR_GFX12
     jmp .emit_acq_common
 
-.emit_sys_bar_acq:
-    ; barrier_flag == 2 mid-batch: CS_PARTIAL_FLUSH + ACQUIRE_MEM(SYS)
+.emit_gl2_chk_cs:
+    ; barrier_flag == 3: GL2+L1+GLV+GLK data acquire (no I$ flush)
+    cmp dword [queued_disps],0
+    je .emit_gl2_acq
+    mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
+    mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
+    add ebp,2
+.emit_gl2_acq:
+    mov eax,PM4_GCR_GL2_ONLY
+    jmp .emit_acq_common
+
+.emit_sys_chk_cs:
+    ; barrier_flag == 2 or flush_next != 0: full system-scope acquire (includes GLI_INV)
+    cmp dword [queued_disps],0
+    je .emit_sys_acq
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
     mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
     add ebp,2
 .emit_sys_acq:
     mov eax,PM4_GCR_SYS_GFX12
+    mov dword [flush_next],0
 .emit_acq_common:
     mov dword [rbx + rbp*4 +  0], PM4_ACQUIRE_MEM_HDR
     mov dword [rbx + rbp*4 +  4], 0
