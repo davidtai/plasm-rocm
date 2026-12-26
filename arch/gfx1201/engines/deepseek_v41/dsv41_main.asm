@@ -17,6 +17,9 @@ default rel
 %define MAIN_DEFAULT_MAX_TOKS   64
 
 extern kfd_init
+%ifndef GFX1151
+extern kfd_mgpu2_init
+%endif
 extern kfd_fini
 extern ws_parse_env
 extern ws_parse_arg
@@ -38,10 +41,12 @@ extern dsv41_ctx_fini
 extern dsv41_step_token
 extern dsv41_prefill_chunk
 extern dsv41_prefill_layer_major
+extern dsv41_prefill_warmup
 extern dsv41_dspark_draft
 extern dsv41_step_verify
 extern dsv41_dspark_finish_verify
 extern dsv41_dspark_choose_width
+extern g_dsv41_prof
 
 section .rodata
 
@@ -60,6 +65,8 @@ s_opt_pf_chunk:     db '--pf-chunk',0
 s_opt_layer_major:  db '--layer-major',0
 s_opt_pf_lm:        db '--pf-layer-major',0
 s_opt_no_lm:        db '--no-layer-major',0
+s_opt_no_ced:       db '--no-ced',0
+s_opt_pf_fp16:      db '--pf-fp16',0
 s_opt_no_head_scr:  db '--no-head-screen',0
 s_opt_smoke_layers: db '--smoke-layers',0
 s_opt_no_engram:    db '--no-engram',0
@@ -69,20 +76,26 @@ s_opt_mtp_depth:    db '--mtp-depth',0
 s_opt_mtp_fixed_r:  db '--mtp-fixed-r',0
 s_opt_chat:         db '--chat',0
 s_opt_debug:        db '--debug-stats',0
+s_opt_profile:      db '--profile',0
+s_opt_pp2:          db '--pp2',0
+s_opt_pp2_split:    db '--pp2-split',0
+s_opt_vram1_gb:     db '--stream-vram1-gb',0
 s_opt_help:         db '--help',0
 s_opt_h:            db '-h',0
 
 s_usage:
     db 'Usage: plasm-dsv41 [--model <dir>] [--prompt <text>|--prompt-file <path>]',10
     db '                   [--max-tokens <N>] [--max-seq <N>] [--pf-chunk <N>]',10
-    db '                   [--layer-major|--pf-layer-major|--no-layer-major]',10
+    db '                   [--layer-major|--pf-layer-major|--no-layer-major] [--no-ced] [--pf-fp16]',10
     db '                   [--mtp|--no-mtp] [--mtp-depth <1..5>] [--mtp-fixed-r <1..6>]',10
     db '                   [--no-head-screen] [--smoke-layers <N>] [--chat] [--no-engram]',10
-    db '                   [--debug-stats] [--stream-mode <ram|ssd|unified>]',10
-    db '                   [--stream-vram-gb <G>] [--stream-ram-gb <G>]',10
-    db '                   [--stream-odirect] [--stream-promote <N>] [prompt] [max_tokens]',10,0
+    db '                   [--debug-stats] [--profile] [--pp2] [--stream-vram1-gb <G>]',10
+    db '                   [--stream-mode <ram|ssd|unified>] [--stream-vram-gb <G>]',10
+    db '                   [--stream-ram-gb <G>] [--stream-odirect] [--stream-promote <N>]',10
+    db '                   [prompt] [max_tokens]',10,0
 
 s_err_kfd:          db 'ERROR: kfd_init failed: ',0
+s_err_pp2_gpus:     db 'ERROR: --pp2 requires 2 gfx1201 GPUs, kfd_mgpu2_init returned: ',0
 s_err_tok:          db 'ERROR: dsv41_tok_init failed: ',0
 s_err_ctx:          db 'ERROR: dsv41_ctx_init failed: ',0
 s_err_enc:          db 'ERROR: dsv41_tok_encode failed',10,0
@@ -97,6 +110,7 @@ s_hdr_pfc:          db ' pf_chunk=',0
 s_hdr_lm:           db ' layer_major=',0
 s_hdr_hscr:         db ' head_screen=',0
 s_hdr_mtp:          db ' mtp=',0
+s_hdr_pp2:          db ' pp2=',0
 s_hdr_layers:       db ' layers=',0
 s_hdr_out:          db '--- OUTPUT ---',10,0
 s_hdr_end:          db 10,'--- BENCHMARK ---',10,0
@@ -142,6 +156,106 @@ s_st_warm_s:        db ' s',10,0
 s_dot:              db '.',0
 s_neg:              db '-',0
 s_nl:               db 10,0
+
+; [PROFILE] output strings
+s_pr_hdr_pf:        db 10,'[PROFILE] === Prefill Layer-Major (N=',0
+s_pr_l019:          db ', L0..19=',0
+s_pr_l2039:         db ', L20..39=',0
+s_pr_wall:          db ', wall=',0
+s_pr_ms_end:        db ' ms) ===',10,0
+s_pr_pfx:           db '[PROFILE] ',0
+s_pr_tot:           db ' tot=',0
+s_pr_ms_lp:         db ' ms (',0
+s_pr_pct_end:       db '%)',10,0
+s_pr_pct_sep1:      db '%) | L0..19=',0
+s_pr_ms_per_l:      db ' ms/L) | L20..39=',0
+s_pr_ms_per_l_end:  db ' ms/L)',10,0
+s_pr_moe_st1:       db '[PROFILE] MoE L0..19:  waves=',0
+s_pr_moe_st2:       db '[PROFILE] MoE L20..39: waves=',0
+s_pr_wcnt:          db ' w_cnt=',0
+s_pr_assign:        db ' assign=',0
+s_pr_hits:          db ' hits=',0
+s_pr_misses:        db ' misses=',0
+s_pr_hdr_dec:       db 10,'[PROFILE] === Decode (steps=',0
+s_pr_dec_tot:       db ', total=',0
+s_pr_dec_mspt:      db ' ms, ',0
+s_pr_dec_mspt_end:  db ' ms/tok) ===',10,0
+s_pr_dec_sep:       db ' ms | ',0
+s_pr_dec_mspt_lp:   db ' ms/tok (',0
+
+; 24-char aligned phase labels
+s_pl_pf_setup:      db 'pf_setup                ',0
+s_pl_pf_embed:      db 'pf_embed                ',0
+s_pl_pf_eng_io:     db 'pf_engram_io            ',0
+s_pl_pf_eng_gpu:    db 'pf_engram_gpu           ',0
+s_pl_pf_attn_hc:    db 'pf_attn_hc_proj         ',0
+s_pl_pf_idx_proj:   db 'pf_indexer_proj         ',0
+s_pl_pf_idx_st:     db 'pf_indexer_score_topk   ',0
+s_pl_pf_csa:        db 'pf_csa_attn             ',0
+s_pl_pf_attn_out:   db 'pf_attn_out             ',0
+s_pl_pf_ffn_rtr:    db 'pf_ffn_hc_router        ',0
+s_pl_pf_shexp:      db 'pf_shexp                ',0
+s_pl_pf_moe_csr:    db 'pf_moe_host_csr         ',0
+s_pl_pf_moe_io:     db 'pf_moe_io_wait          ',0
+s_pl_pf_moe_bnc:    db 'pf_moe_bounce           ',0
+s_pl_pf_moe_gpu:    db 'pf_moe_gpu (gu+dn+scat) ',0
+s_pl_pf_moe_gu:     db '  - pf_moe_gu           ',0
+s_pl_pf_moe_dn:     db '  - pf_moe_dn           ',0
+s_pl_pf_moe_scat:   db '  - pf_moe_scatter      ',0
+s_pl_pf_ffn_post:   db 'pf_ffn_post             ',0
+s_pl_pf_head:       db 'pf_final_head           ',0
+s_pl_pf_sum:        db 'SUM(prefill phases)     ',0
+
+s_pl_dec_embed:     db 'dec_embed               ',0
+s_pl_dec_eng_io:    db 'dec_engram_io           ',0
+s_pl_dec_eng_gpu:   db 'dec_engram_gpu          ',0
+s_pl_dec_attn_hc:   db 'dec_attn_hc_proj        ',0
+s_pl_dec_idx:       db 'dec_indexer             ',0
+s_pl_dec_csa:       db 'dec_csa_attn            ',0
+s_pl_dec_attn_out:  db 'dec_attn_out            ',0
+s_pl_dec_ffn_rtr:   db 'dec_ffn_hc_router_sync  ',0
+s_pl_dec_shexp:     db 'dec_shexp               ',0
+s_pl_dec_moe_io:    db 'dec_moe_resolve_io      ',0
+s_pl_dec_moe_gu:    db 'dec_moe_gu              ',0
+s_pl_dec_moe_dn:    db 'dec_moe_dn              ',0
+s_pl_dec_ffn_post:  db 'dec_ffn_post            ',0
+s_pl_dec_head:      db 'dec_final_head          ',0
+s_pl_dec_sum:       db 'SUM(decode phases)      ',0
+
+align 8
+pf_phase_labels:
+    dq s_pl_pf_eng_io
+    dq s_pl_pf_eng_gpu
+    dq s_pl_pf_attn_hc
+    dq s_pl_pf_idx_proj
+    dq s_pl_pf_idx_st
+    dq s_pl_pf_csa
+    dq s_pl_pf_attn_out
+    dq s_pl_pf_ffn_rtr
+    dq s_pl_pf_shexp
+    dq s_pl_pf_moe_csr
+    dq s_pl_pf_moe_io
+    dq s_pl_pf_moe_bnc
+    dq s_pl_pf_moe_gu
+    dq s_pl_pf_moe_dn
+    dq s_pl_pf_moe_scat
+    dq s_pl_pf_ffn_post
+
+dec_phase_labels:
+    dq s_pl_dec_embed
+    dq s_pl_dec_eng_io
+    dq s_pl_dec_eng_gpu
+    dq s_pl_dec_attn_hc
+    dq s_pl_dec_idx
+    dq s_pl_dec_csa
+    dq s_pl_dec_attn_out
+    dq s_pl_dec_ffn_rtr
+    dq s_pl_dec_shexp
+    dq s_pl_dec_moe_io
+    dq s_pl_dec_moe_gu
+    dq s_pl_dec_moe_dn
+    dq s_pl_dec_ffn_post
+    dq s_pl_dec_head
 
 align 8
 f64_1e9:            dq 1000000000.0
@@ -504,7 +618,7 @@ _start:
     mov r12, [rsp]                  ; argc
     lea r13, [rsp + 8]              ; argv
     and rsp, -16
-    sub rsp, 192
+    sub rsp, 224
     ; Stack locals:
     ;   [rsp + 0x00]: const char *model_dir
     ;   [rsp + 0x08]: const char *prompt_str
@@ -554,6 +668,11 @@ _start:
     mov dword [rsp + 0x98], 0
     mov dword [rsp + 0xB0], 0       ; layer_major_opt (0=auto >=512, 1=on, -1=off)
     mov dword [rsp + 0xB4], 0       ; use_layer_major resolved (0 or 1)
+    mov dword [rsp + 0xB8], 0       ; no_ced (0=CED on at L20, 1=disabled)
+    mov dword [rsp + 0xBC], 0       ; pf_fp16 (0=INT8 prefill on >=192, 1=FP16)
+    mov dword [rsp + 0xC0], 0       ; pp2 (0=1-GPU, 1=2-GPU pipeline split)
+    mov dword [rsp + 0xC4], 0       ; stream_vram1_gb (0=default 27 when --pp2)
+    mov dword [rsp + 0xC8], 0       ; pp2_split (0=default DSV41_PP2_SPLIT_LAYER)
 
     ; Initialize streaming options from env
     lea rdi, [g_ws_opts]
@@ -693,8 +812,26 @@ _start:
     lea rsi, [s_opt_no_lm]
     call m_streq
     test eax, eax
-    jz .chk_no_hscr
+    jz .chk_no_ced
     mov dword [rsp + 0xB0], -1
+    jmp .arg_inc1
+
+.chk_no_ced:
+    mov rdi, r15
+    lea rsi, [s_opt_no_ced]
+    call m_streq
+    test eax, eax
+    jz .chk_pf_fp16
+    mov dword [rsp + 0xB8], 1
+    jmp .arg_inc1
+
+.chk_pf_fp16:
+    mov rdi, r15
+    lea rsi, [s_opt_pf_fp16]
+    call m_streq
+    test eax, eax
+    jz .chk_no_hscr
+    mov dword [rsp + 0xBC], 1
     jmp .arg_inc1
 
 .chk_no_hscr:
@@ -789,9 +926,63 @@ _start:
     lea rsi, [s_opt_debug]
     call m_streq
     test eax, eax
-    jz .chk_help
+    jz .chk_prof
     mov dword [rsp + 0x20], 1
     jmp .arg_inc1
+
+.chk_prof:
+    mov rdi, r15
+    lea rsi, [s_opt_profile]
+    call m_streq
+    test eax, eax
+    jz .chk_pp2
+    mov dword [g_dsv41_prof + Dsv41Prof.enabled], 1
+    jmp .arg_inc1
+
+.chk_pp2:
+    mov rdi, r15
+    lea rsi, [s_opt_pp2]
+    call m_streq
+    test eax, eax
+    jz .chk_pp2_split
+    mov dword [rsp + 0xC0], 1
+    jmp .arg_inc1
+
+.chk_pp2_split:
+    mov rdi, r15
+    lea rsi, [s_opt_pp2_split]
+    call m_streq
+    test eax, eax
+    jz .chk_vram1
+    test rbx, rbx
+    jz .arg_inc1
+    mov rdi, rbx
+    call m_parse_u32
+    cmp eax, 20
+    jb .pp2s_skip
+    cmp eax, 37
+    ja .pp2s_skip
+    mov [rsp + 0xC8], eax
+.pp2s_skip:
+    add r14, 2
+    jmp .arg_lp
+
+.chk_vram1:
+    mov rdi, r15
+    lea rsi, [s_opt_vram1_gb]
+    call m_streq
+    test eax, eax
+    jz .chk_help
+    test rbx, rbx
+    jz .arg_inc1
+    mov rdi, rbx
+    call m_parse_u32
+    test eax, eax
+    jz .v1_skip
+    mov [rsp + 0xC4], eax
+.v1_skip:
+    add r14, 2
+    jmp .arg_lp
 
 .chk_help:
     mov rdi, r15
@@ -886,8 +1077,21 @@ _start:
 .ws_res:
 %ifndef GFX1151
     cmp dword [g_ws_opts + WsCliOpts.vram_gb], 0
+    jne .ws_v1_def
+    mov eax, 20
+    cmp dword [rsp + 0xC0], 0
+    je .ws_v0_set
+    cmp dword [rsp + 0x90], 0       ; no_mtp != 0?
+    je .ws_v0_set
+    mov eax, 24
+.ws_v0_set:
+    mov [g_ws_opts + WsCliOpts.vram_gb], eax
+.ws_v1_def:
+    cmp dword [rsp + 0xC0], 0
+    je .ws_res_go
+    cmp dword [rsp + 0xC4], 0
     jne .ws_res_go
-    mov dword [g_ws_opts + WsCliOpts.vram_gb], 20
+    mov dword [rsp + 0xC4], 29
 .ws_res_go:
 %endif
     lea rdi, [g_ws_opts]
@@ -898,11 +1102,23 @@ _start:
     mov dword [g_ws_opts + WsCliOpts.use_odirect], 1
 .od_ok:
 
-    ; 1. Initialize KFD runtime
+    ; 1. Initialize KFD runtime (1-GPU or 2-GPU --pp2)
+%ifndef GFX1151
+    cmp dword [rsp + 0xC0], 0
+    je .kfd_single
+    mov edi, 2
+    call kfd_mgpu2_init
+    cmp rax, 2
+    jl .fail_pp2_gpus
+    mov dword [rsp + 0x58], 1
+    jmp .kfd_ok
+.kfd_single:
+%endif
     call kfd_init
     test rax, rax
     js .fail_kfd
     mov dword [rsp + 0x58], 1
+.kfd_ok:
 
     ; 2. Load tokenizer from pack directory
     mov rdi, [rsp + 0x00]
@@ -949,6 +1165,23 @@ _start:
     mov [g_init_cfg + Dsv41InitCfg.mtp_max_draft], eax
     mov eax, [rsp + 0x98]
     mov [g_init_cfg + Dsv41InitCfg.mtp_fixed_r], eax
+    mov eax, [rsp + 0xB8]
+    mov [g_init_cfg + Dsv41InitCfg.no_ced], eax
+    mov eax, [rsp + 0xBC]
+    mov [g_init_cfg + Dsv41InitCfg.pf_fp16], eax
+%ifndef GFX1151
+    mov eax, [rsp + 0xC0]
+    mov [g_init_cfg + Dsv41InitCfg.pp2], eax
+    mov eax, [rsp + 0xC8]
+    test eax, eax
+    jnz .pp2_sp_set
+    mov eax, DSV41_PP2_SPLIT_LAYER
+.pp2_sp_set:
+    mov [g_init_cfg + Dsv41InitCfg.split_layer], eax
+    mov eax, [rsp + 0xC4]
+    shl rax, 30
+    mov [g_init_cfg + Dsv41InitCfg.pool_a1_bytes], rax
+%endif
 
     lea rdi, [g_ctx]
     lea rsi, [g_init_cfg]
@@ -1031,7 +1264,7 @@ _start:
 .tok_ready:
     mov [rsp + 0x28], r14           ; n_prompt
 
-    ; Resolve Layer-Major Prefill decision (default ON for n_prompt >= 512)
+    ; Resolve Layer-Major Prefill decision (default ON for n_prompt >= 512, or any >=2 under --pp2)
     xor eax, eax
     mov ecx, [rsp + 0xB0]
     cmp ecx, -1
@@ -1040,6 +1273,10 @@ _start:
     jb .lm_dec_done
     cmp ecx, 1
     je .lm_dec_yes
+%ifndef GFX1151
+    cmp dword [rsp + 0xC0], 0
+    jne .lm_dec_yes
+%endif
     cmp r14, 512
     jb .lm_dec_done
 .lm_dec_yes:
@@ -1080,6 +1317,15 @@ _start:
     call m_eprint
     mov edi, [g_ctx + Dsv41Ctx.ds_active]
     call m_eprint_u64
+%ifndef GFX1151
+    cmp dword [g_ctx + Dsv41Ctx.pp2], 0
+    je .hdr_ly
+    lea rdi, [s_hdr_pp2]
+    call m_eprint
+    mov edi, [g_ctx + Dsv41Ctx.pp2]
+    call m_eprint_u64
+.hdr_ly:
+%endif
     lea rdi, [s_hdr_layers]
     call m_eprint
     mov edi, [g_ctx + Dsv41Ctx.n_layers]
@@ -1089,6 +1335,17 @@ _start:
     lea rdi, [s_hdr_out]
     call m_eprint
 
+    ; Pre-allocate Layer-Major prefill arenas BEFORE stamping t_start so TTFT never
+    ; pays cold KFD page-table allocation (~564-657 ms on Halo)!
+    cmp dword [rsp + 0xB4], 0
+    je .pf_stamp_start
+    lea rdi, [g_ctx]
+    mov esi, [rsp + 0x28]
+    call dsv41_prefill_warmup
+    test eax, eax
+    js .fail_step
+
+.pf_stamp_start:
     ; 5. Prefill prompt tokens 0 .. n_prompt - 1 (Layer-Major or batched WMMA chunks)
     call m_now_ns
     mov [rsp + 0x30], rax           ; t_start
@@ -1732,6 +1989,10 @@ _start:
     call m_eprint
 
 .exit_ok:
+    cmp dword [g_dsv41_prof + Dsv41Prof.enabled], 0
+    je .exit_ok_go
+    call m_print_profile
+.exit_ok_go:
     xor ebx, ebx
     jmp .cleanup
 
@@ -1745,6 +2006,19 @@ _start:
     call m_eprint
     mov ebx, 1
     jmp .cleanup
+
+%ifndef GFX1151
+.fail_pp2_gpus:
+    mov rbx, rax
+    lea rdi, [s_err_pp2_gpus]
+    call m_eprint
+    mov rdi, rbx
+    call m_eprint_i64
+    lea rdi, [s_nl]
+    call m_eprint
+    mov ebx, 1
+    jmp .cleanup
+%endif
 
 .fail_tok:
     movsxd rbx, eax
@@ -1807,5 +2081,365 @@ _start:
     mov edi, ebx
     mov eax, SYS_exit
     syscall
+
+; ============================================================================
+; Internal: m_print_pf_glob(rdi = label, rsi = ns, xmm0 = total_ms)
+; ============================================================================
+m_print_pf_glob:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi                    ; label
+    mov r12, rsi                    ; ns
+    movsd [rsp + 0], xmm0           ; total_ms
+
+    lea rdi, [s_pr_pfx]
+    call m_eprint
+    mov rdi, rbx
+    call m_eprint
+    lea rdi, [s_pr_tot]
+    call m_eprint
+    cvtsi2sd xmm0, r12
+    divsd xmm0, [f64_1e6]
+    movsd [rsp + 8], xmm0           ; ms
+    call m_eprint_f64_2
+    lea rdi, [s_pr_ms_lp]
+    call m_eprint
+    movsd xmm0, [rsp + 8]
+    mulsd xmm0, [f64_100]
+    divsd xmm0, [rsp + 0]
+    call m_eprint_f64_2
+    lea rdi, [s_pr_pct_end]
+    call m_eprint
+
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: m_print_pf_row(rdi = label, rsi = lo_ns, rdx = hi_ns, xmm0 = total_ms)
+; ============================================================================
+m_print_pf_row:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 32
+    mov rbx, rdi                    ; label
+    mov r12, rsi                    ; lo_ns
+    mov r13, rdx                    ; hi_ns
+    movsd [rsp + 0], xmm0           ; total_ms
+
+    lea rdi, [s_pr_pfx]
+    call m_eprint
+    mov rdi, rbx
+    call m_eprint
+    lea rdi, [s_pr_tot]
+    call m_eprint
+
+    lea rax, [r12 + r13]
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e6]
+    movsd [rsp + 8], xmm0           ; tot_ms
+    call m_eprint_f64_2
+
+    lea rdi, [s_pr_ms_lp]
+    call m_eprint
+    movsd xmm0, [rsp + 8]
+    mulsd xmm0, [f64_100]
+    divsd xmm0, [rsp + 0]
+    call m_eprint_f64_2
+
+    lea rdi, [s_pr_pct_sep1]
+    call m_eprint
+    cvtsi2sd xmm0, r12
+    divsd xmm0, [f64_1e6]
+    movsd [rsp + 16], xmm0          ; lo_ms
+    call m_eprint_f64_2
+
+    lea rdi, [s_pr_ms_lp]
+    call m_eprint
+    mov eax, [g_dsv41_prof + Dsv41Prof.pf_layers_lo]
+    test eax, eax
+    jz .lo_z
+    movsd xmm0, [rsp + 16]
+    cvtsi2sd xmm1, rax
+    divsd xmm0, xmm1
+    jmp .lo_pr
+.lo_z:
+    xorpd xmm0, xmm0
+.lo_pr:
+    call m_eprint_f64_2
+
+    lea rdi, [s_pr_ms_per_l]
+    call m_eprint
+    cvtsi2sd xmm0, r13
+    divsd xmm0, [f64_1e6]
+    movsd [rsp + 24], xmm0          ; hi_ms
+    call m_eprint_f64_2
+
+    lea rdi, [s_pr_ms_lp]
+    call m_eprint
+    mov eax, [g_dsv41_prof + Dsv41Prof.pf_layers_hi]
+    test eax, eax
+    jz .hi_z
+    movsd xmm0, [rsp + 24]
+    cvtsi2sd xmm1, rax
+    divsd xmm0, xmm1
+    jmp .hi_pr
+.hi_z:
+    xorpd xmm0, xmm0
+.hi_pr:
+    call m_eprint_f64_2
+
+    lea rdi, [s_pr_ms_per_l_end]
+    call m_eprint
+
+    add rsp, 32
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: m_print_dec_row(rdi = label, rsi = ns, xmm0 = total_ms, xmm1 = steps_f64)
+; ============================================================================
+m_print_dec_row:
+    push rbx
+    push r12
+    sub rsp, 24
+    mov rbx, rdi
+    mov r12, rsi
+    movsd [rsp + 0], xmm0           ; total_ms
+    movsd [rsp + 8], xmm1           ; steps_f64
+
+    lea rdi, [s_pr_pfx]
+    call m_eprint
+    mov rdi, rbx
+    call m_eprint
+    lea rdi, [s_pr_tot]
+    call m_eprint
+    cvtsi2sd xmm0, r12
+    divsd xmm0, [f64_1e6]
+    movsd [rsp + 16], xmm0          ; ms
+    call m_eprint_f64_2
+
+    lea rdi, [s_pr_dec_sep]
+    call m_eprint
+    movsd xmm0, [rsp + 16]
+    divsd xmm0, [rsp + 8]
+    call m_eprint_f64_3
+
+    lea rdi, [s_pr_dec_mspt_lp]
+    call m_eprint
+    movsd xmm0, [rsp + 16]
+    mulsd xmm0, [f64_100]
+    divsd xmm0, [rsp + 0]
+    call m_eprint_f64_2
+    lea rdi, [s_pr_pct_end]
+    call m_eprint
+
+    add rsp, 24
+    pop r12
+    pop rbx
+    ret
+
+; ============================================================================
+; Internal: m_print_profile() - prints [PROFILE] prefill & decode tables
+; ============================================================================
+m_print_profile:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 32
+
+    ; --- 1. Prefill Layer-Major Table ---
+    mov rax, [g_dsv41_prof + Dsv41Prof.pf_total_ns]
+    test rax, rax
+    jz .chk_dec
+
+    cvtsi2sd xmm0, rax
+    divsd xmm0, [f64_1e6]
+    movsd [rsp + 0], xmm0           ; pf_total_ms
+
+    lea rdi, [s_pr_hdr_pf]
+    call m_eprint
+    mov edi, [g_dsv41_prof + Dsv41Prof.pf_n_tok]
+    call m_eprint_u64
+    lea rdi, [s_pr_l019]
+    call m_eprint
+    mov edi, [g_dsv41_prof + Dsv41Prof.pf_layers_lo]
+    call m_eprint_u64
+    lea rdi, [s_pr_l2039]
+    call m_eprint
+    mov edi, [g_dsv41_prof + Dsv41Prof.pf_layers_hi]
+    call m_eprint_u64
+    lea rdi, [s_pr_wall]
+    call m_eprint
+    movsd xmm0, [rsp + 0]
+    call m_eprint_f64_2
+    lea rdi, [s_pr_ms_end]
+    call m_eprint
+
+    ; Global prefill setup & embed
+    xor r14d, r14d                  ; sum_ns
+    mov rsi, [g_dsv41_prof + Dsv41Prof.pf_setup_ns]
+    add r14, rsi
+    lea rdi, [s_pl_pf_setup]
+    movsd xmm0, [rsp + 0]
+    call m_print_pf_glob
+
+    mov rsi, [g_dsv41_prof + Dsv41Prof.pf_embed_ns]
+    add r14, rsi
+    lea rdi, [s_pl_pf_embed]
+    movsd xmm0, [rsp + 0]
+    call m_print_pf_glob
+
+    ; Per-layer phases 0..PROF_PF_N_LAYER_PHASES-1 (insert pf_moe_gpu total before pf_moe_gu)
+    xor r12d, r12d
+.pf_row_lp:
+    cmp r12d, PROF_PF_N_LAYER_PHASES
+    jae .pf_rows_done
+
+    cmp r12d, PROF_PF_MOE_GU
+    jne .pf_do_row
+    ; Print combined pf_moe_gpu (gu + dn + scatter)
+    lea rbx, [g_dsv41_prof + Dsv41Prof.pf_ns]
+    mov rsi, [rbx + (PROF_PF_MOE_GU*2 + 0)*8]
+    add rsi, [rbx + (PROF_PF_MOE_DN*2 + 0)*8]
+    add rsi, [rbx + (PROF_PF_MOE_SCAT*2 + 0)*8]
+    mov rdx, [rbx + (PROF_PF_MOE_GU*2 + 1)*8]
+    add rdx, [rbx + (PROF_PF_MOE_DN*2 + 1)*8]
+    add rdx, [rbx + (PROF_PF_MOE_SCAT*2 + 1)*8]
+    lea rdi, [s_pl_pf_moe_gpu]
+    movsd xmm0, [rsp + 0]
+    call m_print_pf_row
+
+.pf_do_row:
+    lea rbx, [g_dsv41_prof + Dsv41Prof.pf_ns]
+    mov rax, r12
+    shl rax, 1
+    mov rsi, [rbx + rax*8]          ; lo_ns
+    mov rdx, [rbx + rax*8 + 8]      ; hi_ns
+    add r14, rsi
+    add r14, rdx
+    lea r13, [pf_phase_labels]
+    mov rdi, [r13 + r12*8]
+    movsd xmm0, [rsp + 0]
+    call m_print_pf_row
+
+    inc r12d
+    jmp .pf_row_lp
+
+.pf_rows_done:
+    mov rsi, [g_dsv41_prof + Dsv41Prof.pf_final_head_ns]
+    add r14, rsi
+    lea rdi, [s_pl_pf_head]
+    movsd xmm0, [rsp + 0]
+    call m_print_pf_glob
+
+    lea rdi, [s_pl_pf_sum]
+    mov rsi, r14
+    movsd xmm0, [rsp + 0]
+    call m_print_pf_glob
+
+    ; Print MoE wave/w_cnt/assign/hits/misses summary for L0..19 and L20..39
+    xor r12d, r12d                  ; half = 0, 1
+.moe_st_lp:
+    cmp r12d, 2
+    jae .chk_dec
+    lea rdi, [s_pr_moe_st1]
+    test r12d, r12d
+    jz .ms_lbl
+    lea rdi, [s_pr_moe_st2]
+.ms_lbl:
+    call m_eprint
+    mov rdi, [g_dsv41_prof + Dsv41Prof.pf_moe_waves + r12*8]
+    call m_eprint_u64
+    lea rdi, [s_pr_wcnt]
+    call m_eprint
+    mov rdi, [g_dsv41_prof + Dsv41Prof.pf_moe_w_cnt + r12*8]
+    call m_eprint_u64
+    lea rdi, [s_pr_assign]
+    call m_eprint
+    mov rdi, [g_dsv41_prof + Dsv41Prof.pf_moe_assign + r12*8]
+    call m_eprint_u64
+    lea rdi, [s_pr_hits]
+    call m_eprint
+    mov rdi, [g_dsv41_prof + Dsv41Prof.pf_moe_hits + r12*8]
+    call m_eprint_u64
+    lea rdi, [s_pr_misses]
+    call m_eprint
+    mov rdi, [g_dsv41_prof + Dsv41Prof.pf_moe_misses + r12*8]
+    call m_eprint_u64
+    lea rdi, [s_nl]
+    call m_eprint
+    inc r12d
+    jmp .moe_st_lp
+
+    ; --- 2. Decode Table ---
+.chk_dec:
+    mov rax, [g_dsv41_prof + Dsv41Prof.dec_steps]
+    test rax, rax
+    jz .done
+    mov rdx, [g_dsv41_prof + Dsv41Prof.dec_total_ns]
+    test rdx, rdx
+    jz .done
+
+    cvtsi2sd xmm1, rax
+    movsd [rsp + 8], xmm1           ; steps_f64
+    cvtsi2sd xmm0, rdx
+    divsd xmm0, [f64_1e6]
+    movsd [rsp + 0], xmm0           ; dec_total_ms
+
+    lea rdi, [s_pr_hdr_dec]
+    call m_eprint
+    mov rdi, [g_dsv41_prof + Dsv41Prof.dec_steps]
+    call m_eprint_u64
+    lea rdi, [s_pr_dec_tot]
+    call m_eprint
+    movsd xmm0, [rsp + 0]
+    call m_eprint_f64_2
+    lea rdi, [s_pr_dec_mspt]
+    call m_eprint
+    movsd xmm0, [rsp + 0]
+    divsd xmm0, [rsp + 8]
+    call m_eprint_f64_2
+    lea rdi, [s_pr_dec_mspt_end]
+    call m_eprint
+
+    xor r12d, r12d
+    xor r14d, r14d                  ; sum_ns
+.dec_row_lp:
+    cmp r12d, PROF_DEC_N_PHASES
+    jae .dec_rows_done
+    lea rbx, [g_dsv41_prof + Dsv41Prof.dec_ns]
+    mov rsi, [rbx + r12*8]
+    add r14, rsi
+    lea r13, [dec_phase_labels]
+    mov rdi, [r13 + r12*8]
+    movsd xmm0, [rsp + 0]
+    movsd xmm1, [rsp + 8]
+    call m_print_dec_row
+    inc r12d
+    jmp .dec_row_lp
+
+.dec_rows_done:
+    lea rdi, [s_pl_dec_sum]
+    mov rsi, r14
+    movsd xmm0, [rsp + 0]
+    movsd xmm1, [rsp + 8]
+    call m_print_dec_row
+
+.done:
+    add rsp, 32
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits

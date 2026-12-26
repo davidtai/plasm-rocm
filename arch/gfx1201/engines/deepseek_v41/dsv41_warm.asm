@@ -826,25 +826,19 @@ dsv41_warm_from_usage:
     jmp .collect_keys
 
 .tgt_ssd:
-    test ecx, ecx
-    jz .b_nx
-    mov eax, ecx
-    imul rax, r8
-    xor edx, edx
-    mov r9d, 100
-    div r9
-    test eax, eax
-    jnz .sb_nz
-    mov eax, 1
-.sb_nz:
-    cmp eax, r15d
-    cmova eax, r15d
-    mov [rsp + 576], rax            ; warm_b_tgt
-
+    ; Exclusive Pool A + Pool B warm targets:
+    ;   warm_a_tgt = hottest experts that fit in Pool A VRAM (0 in Unified mode)
+    ;   warm_b_tgt = NEXT hottest experts that fit in Pool B RAM (zero overlap with Pool A!)
     xor eax, eax
     mov ecx, [rbx + Dsv41Weights.bucket_pool_a_slots + r14*4]
     test ecx, ecx
     jz .sa_set
+    ; If Pool A has enough slots for ALL experts in this bucket, warm 100%!
+    cmp ecx, r15d
+    jb .sa_pct
+    mov eax, r15d
+    jmp .sa_set
+.sa_pct:
     mov eax, ecx
     imul rax, r8
     xor edx, edx
@@ -854,10 +848,39 @@ dsv41_warm_from_usage:
     jnz .sa_nz
     mov eax, 1
 .sa_nz:
-    cmp rax, [rsp + 576]
-    cmova rax, [rsp + 576]
+    cmp eax, r15d
+    cmova eax, r15d
 .sa_set:
     mov [rsp + 584], rax            ; warm_a_tgt
+
+    xor eax, eax
+    mov ecx, [rbx + Dsv41Weights.bucket_pool_b_slots + r14*4]
+    test ecx, ecx
+    jz .sb_set
+    mov r10d, r15d
+    sub r10d, [rsp + 584]           ; remaining experts not in Pool A
+    jbe .sb_set
+    ; If Pool B has enough slots for ALL remaining experts in this bucket, warm 100%!
+    cmp ecx, r10d
+    jb .sb_pct
+    mov eax, r10d
+    jmp .sb_set
+.sb_pct:
+    mov eax, ecx
+    imul rax, r8
+    xor edx, edx
+    mov r9d, 100
+    div r9
+    test eax, eax
+    jnz .sb_nz
+    mov eax, 1
+.sb_nz:
+    cmp eax, r10d
+    cmova eax, r10d
+.sb_set:
+    mov [rsp + 576], rax            ; warm_b_tgt (exclusive of Pool A)
+    or rax, [rsp + 584]
+    jz .b_nx
 
 .collect_keys:
     ; Gather all loaded global_rec_ids belonging to bucket r14d
@@ -895,41 +918,21 @@ dsv41_warm_from_usage:
     mov [rsp + 584], rcx
 .tga_clamped:
 
-    ; Sort bucket keys ascending so [cnt - warm_tgt .. cnt - 1] is coolest -> hottest
+    ; Sort bucket keys ascending so [cnt - warm_a_tgt .. cnt - 1] is coolest -> hottest for Pool A,
+    ; and [cnt - warm_a_tgt - warm_b_tgt .. cnt - warm_a_tgt) is coolest -> hottest for Pool B.
     mov rdi, r13
     mov rsi, rcx
     call wm_heapsort_u64
 
-    ; Phase A: Pool B only range [cnt - warm_b_tgt .. cnt - warm_a_tgt)
-    cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_RAM_TO_VRAM
-    je .phase_a_vram
-    mov rcx, [rsp + 568]
-    sub rcx, [rsp + 576]            ; start_idx
-    mov r8, [rsp + 568]
-    sub r8, [rsp + 584]             ; end_idx
-    cmp rcx, r8
-    jae .phase_a_vram
-
-    mov r9d, [rbx + Dsv41Weights.bucket_pool_b_slots + r14*4]
-    sub rsp, 16
-    mov qword [rsp + 0], WS_FLAG_NO_PROMOTE
-    mov rdi, rbx
-    mov rsi, [rsp + 592 + 16]
-    mov rdx, r13
-    call wm_run_range
-    add rsp, 16
-    test eax, eax
-    js .b_nx
-    add [rsp + 544], rax
-
-.phase_a_vram:
-    ; Phase B: Pool A + Pool B range [cnt - warm_a_tgt .. cnt)
+    ; Phase A (VRAM FIRST): load hottest [cnt - warm_a_tgt .. cnt) directly into Pool A.
+    ; In Mode 2, ws_release_host_slot frees each wave's Pool B staging slots immediately
+    ; after H2D completes so 100% of Pool B remains free for Phase B!
     mov rax, [rsp + 584]
     test rax, rax
-    jz .b_nx
+    jz .phase_b_ram
     mov rcx, [rsp + 568]
-    sub rcx, rax                    ; start_idx
-    mov r8, [rsp + 568]             ; end_idx
+    sub rcx, rax                    ; start_idx = cnt - warm_a_tgt
+    mov r8, [rsp + 568]             ; end_idx = cnt
 
     mov r9d, [rbx + Dsv41Weights.bucket_pool_a_slots + r14*4]
     mov eax, [rbx + Dsv41Weights.bucket_pool_b_slots + r14*4]
@@ -945,8 +948,32 @@ dsv41_warm_from_usage:
     test eax, eax
     js .b_nx
     add [rsp + 552], rax
+
+.phase_b_ram:
+    ; Phase B (RAM EXCLUSIVE): load NEXT hottest [cnt - warm_a_tgt - warm_b_tgt .. cnt - warm_a_tgt)
+    ; into Pool B ONLY (zero duplicates of Pool A!).
     cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_RAM_TO_VRAM
     je .b_nx
+    mov rax, [rsp + 576]
+    test rax, rax
+    jz .b_nx
+    mov r8, [rsp + 568]
+    sub r8, [rsp + 584]             ; end_idx = cnt - warm_a_tgt
+    mov rcx, r8
+    sub rcx, rax                    ; start_idx = end_idx - warm_b_tgt
+    cmp rcx, r8
+    jae .b_nx
+
+    mov r9d, [rbx + Dsv41Weights.bucket_pool_b_slots + r14*4]
+    sub rsp, 16
+    mov qword [rsp + 0], WS_FLAG_NO_PROMOTE
+    mov rdi, rbx
+    mov rsi, [rsp + 592 + 16]
+    mov rdx, r13
+    call wm_run_range
+    add rsp, 16
+    test eax, eax
+    js .b_nx
     add [rsp + 544], rax
 
 .b_nx:
@@ -1019,6 +1046,11 @@ dsv41_warm_from_usage:
 
     mov [rsp + 600], r14
     mov eax, [rsp + 544]
+    cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jne .chk_m1_cnt
+    add eax, [rsp + 552]            ; Mode 2 exclusive: total unique resident = Pool B + Pool A
+    jmp .save_cnts
+.chk_m1_cnt:
     cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_RAM_TO_VRAM
     jne .save_cnts
     mov eax, [rsp + 552]
@@ -1046,6 +1078,11 @@ dsv41_warm_from_usage:
     lea rdi, [s_wm_slash]
     call wm_print_str
     mov edi, [rbx + Dsv41Weights.pool_b_slots]
+    cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jne .chk_m1_tot
+    add edi, [rbx + Dsv41Weights.pool_a_slots]
+    jmp .pr_tot
+.chk_m1_tot:
     cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_RAM_TO_VRAM
     jne .pr_tot
     mov edi, [rbx + Dsv41Weights.pool_a_slots]
@@ -1092,6 +1129,10 @@ dsv41_warm_from_usage:
     call wm_print_str
     mov edi, [rbx + Dsv41Weights.warm_vram_loaded]
     call wm_print_u64
+    lea rdi, [s_wm_ram]
+    call wm_print_str
+    mov edi, [rsp + 544]
+    call wm_print_u64
     lea rdi, [s_wm_vram_end]
     call wm_print_str
 .pr_nl:
@@ -1127,6 +1168,7 @@ s_wm_gib_in:        db " GiB) in ", 0
 s_wm_s_bw:          db " s (", 0
 s_wm_gbs:           db " GB/s)", 0
 s_wm_vram:          db " [vram=", 0
+s_wm_ram:           db ", ram=", 0
 s_wm_vram_end:      db "]", 0
 s_wm_nl:            db 10, 0
 

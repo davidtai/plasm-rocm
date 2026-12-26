@@ -30,6 +30,10 @@ extern engram_hash_rows
 extern engram_table_submit_async
 extern engram_table_reap_async
 extern eng_alloc_karg
+%ifndef GFX1151
+extern eng_pp2_set_dev
+extern eng_pp2_copy
+%endif
 
 section .rodata
 
@@ -62,9 +66,17 @@ global dsv41_dspark_choose_width
 ; Internal: ds_agg_ssd_reads(ctx [rdi]) -> rax
 ; ============================================================================
 ds_agg_ssd_reads:
-    mov rax, [rdi + Dsv41Ctx.weights + Dsv41Weights.ws_buckets + 0*WsEngine_size + WsEngine.stats + WsStats.ssd_reads]
-    add rax, [rdi + Dsv41Ctx.weights + Dsv41Weights.ws_buckets + 1*WsEngine_size + WsEngine.stats + WsStats.ssd_reads]
-    add rax, [rdi + Dsv41Ctx.weights + Dsv41Weights.ws_buckets + 2*WsEngine_size + WsEngine.stats + WsStats.ssd_reads]
+    xor eax, eax
+    xor ecx, ecx
+    lea rdx, [rdi + Dsv41Ctx.weights + Dsv41Weights.ws_buckets + WsEngine.stats + WsStats.ssd_reads]
+.lp:
+    cmp ecx, DSV41_N_BUCKETS
+    jae .done
+    add rax, [rdx]
+    add rdx, WsEngine_size
+    inc ecx
+    jmp .lp
+.done:
     ret
 
 ; ============================================================================
@@ -1622,6 +1634,103 @@ dsv41_step_verify:
     cmp r14d, [rbx + Dsv41Ctx.n_layers]
     jae .vfy_final_head
 
+%ifndef GFX1151
+    ; --pp2 cross-card hop at split_layer (Card 0 -> shared GTT -> Card 1)
+    cmp dword [rbx + Dsv41Ctx.pp2], 0
+    je .vfy_pp2_l20_done
+    cmp r14d, [rbx + Dsv41Ctx.split_layer]
+    jne .vfy_pp2_l20_done
+    mov ecx, [rsp + 0x000]          ; B
+    imul rcx, rcx, 81920
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.ds_vfy_x_hc_va]
+    mov rdx, [rbx + Dsv41Ctx.hop_x_hc_va]
+    mov r8d, 1
+    call eng_pp2_copy
+    mov ecx, [rsp + 0x000]
+    shl rcx, 4
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.ds_vfy_cpre_a_va]
+    mov rdx, [rbx + Dsv41Ctx.hop_cpre_a_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+    cmp dword [rbx + Dsv41Ctx.split_layer], DSV41_CED_SPLIT_LAYER
+    jbe .vfy_pp2_sync0
+    mov eax, [rsp + 0x004]          ; pos0
+    shl rax, 10
+    mov rsi, [rbx + Dsv41Ctx.comp_kv_va + 3*8]
+    add rsi, rax
+    mov ecx, [rsp + 0x000]          ; B
+    shl rcx, 10
+    mov rdi, rbx
+    mov rdx, [rbx + Dsv41Ctx.hop_comp_kv3_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+    mov eax, [rsp + 0x004]
+    shl rax, 8
+    mov rsi, [rbx + Dsv41Ctx.idx_k_va + 3*8]
+    add rsi, rax
+    mov ecx, [rsp + 0x000]
+    shl rcx, 8
+    mov rdi, rbx
+    mov rdx, [rbx + Dsv41Ctx.hop_idx_k3_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+.vfy_pp2_sync0:
+    call kfd_kick
+    call kfd_sync
+    mov dword [rbx + Dsv41Ctx.karg_cursor], 0
+
+    mov edx, [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt]
+    test edx, edx
+    jz .vfy_pp2_sw_c1
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rbx + Dsv41Ctx.ds_vfy_prev_pins]
+    call dsv41_weights_unpin_batch
+    mov dword [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt], 0
+.vfy_pp2_sw_c1:
+    mov rdi, rbx
+    mov esi, 1
+    call eng_pp2_set_dev
+    mov ecx, [rsp + 0x000]
+    imul rcx, rcx, 81920
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_x_hc_va]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_x_hc_va]
+    mov r8d, 3                      ; GL2_ONLY INV so Card 1 reads fresh hop data
+    call eng_pp2_copy
+    mov ecx, [rsp + 0x000]
+    shl rcx, 4
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_cpre_a_va]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_cpre_a_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+    cmp dword [rbx + Dsv41Ctx.split_layer], DSV41_CED_SPLIT_LAYER
+    jbe .vfy_pp2_l20_done
+    mov eax, [rsp + 0x004]          ; pos0
+    shl rax, 10
+    mov rdx, [rbx + Dsv41Ctx.comp_kv_va + 3*8]
+    add rdx, rax
+    mov ecx, [rsp + 0x000]          ; B
+    shl rcx, 10
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_comp_kv3_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+    mov eax, [rsp + 0x004]
+    shl rax, 8
+    mov rdx, [rbx + Dsv41Ctx.idx_k_va + 3*8]
+    add rdx, rax
+    mov ecx, [rsp + 0x000]
+    shl rcx, 8
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_idx_k3_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+.vfy_pp2_l20_done:
+%endif
+
     mov rbp, [rsp + 0x010]
     mov rax, r14
     imul rax, rax, Dsv41Layer_size
@@ -2316,12 +2425,23 @@ dsv41_step_verify:
     inc dword [rsp + 0x02C]
     jmp .vfy_it_lp
 
-    ; 3f. Batched CSA/MLA Attention + wo_a + wo_b + mHC Post-Attn
+    ; 3f. Batched BF16 WMMA CSA/MLA Attention (Split-K=2 for B<=6 using ds_vfy_split_buf_va!) + wo_a + wo_b + mHC Post-Attn
 .vfy_csa:
     mov rdi, rbx
     call eng_alloc_karg
+    mov ecx, [rsp + 0x000]          ; B
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_attn_out_va]
+    cmp ecx, 6
+    ja .vfy_csa_nosk
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_split_buf_va]
     mov [rax + 0x00], rdx
+    add rdx, 1572864                ; partial_md at +1.5 MiB (< 2 MiB ds_vfy_split_buf_va!)
+    mov [rax + 0x38], rdx
+    mov dword [rax + 0x74], 1       ; split_k_shift = 1 (split_k = 2 -> B*4 WGs!)
+    jmp .vfy_csa_fill
+.vfy_csa_nosk:
+    mov [rax + 0x00], rdx
+.vfy_csa_fill:
     mov rdx, [rbx + Dsv41Ctx.ds_vfy_q_buf_va]
     mov [rax + 0x08], rdx
     mov rcx, r14
@@ -2332,15 +2452,16 @@ dsv41_step_verify:
     mov [rax + 0x28], rdx
     mov rdx, [rsp + 0x030]
     mov [rax + 0x30], rdx
-    mov edx, [rsp + 0x004]
-    mov [rax + 0x38], edx
     mov ecx, [rsp + 0x000]
-    mov [rax + 0x3C], ecx           ; n_tok = B
-    mov dword [rax + 0x40], DSV41_SLIDING_WIN
-    mov dword [rax + 0x44], DSV41_WIN_RING_CAP
-    mov dword [rax + 0x54], 0
-    mov dword [rax + 0x58], 1       ; out_grouped = 1
-    mov dword [rax + 0x5C], DSV41_ATTN_SCALE_F32
+    mov [rax + 0x50], ecx           ; B = n_tok
+    mov edx, [rsp + 0x004]
+    mov [rax + 0x54], edx           ; D = pos0
+    mov dword [rax + 0x58], (DSV41_WIN_RING_CAP << 16) | DSV41_SLIDING_WIN
+    mov dword [rax + 0x5C], 6
+    mov dword [rax + 0x60], 0
+    mov dword [rax + 0x64], 1       ; (floor_pos=0 << 1) | out_grouped=1
+    mov dword [rax + 0x68], DSV41_ATTN_SCALE_F32
+    mov dword [rax + 0x70], 0
 
     mov edx, [rsp + 0x020]          ; max_seen
     test edx, edx
@@ -2350,19 +2471,56 @@ dsv41_step_verify:
     mov [rax + 0x18], r9
     mov r9, [rbx + Dsv41Ctx.ds_vfy_topk_idx_va]
     mov [rax + 0x20], r9
-    mov [rax + 0x48], edx
-    mov dword [rax + 0x4C], DSV41_INDEX_TOPK
-    mov edx, [rsp + 0x01C]
-    mov [rax + 0x50], edx
+    mov [rax + 0x70], edx           ; n_comp
+    mov edx, [rsp + 0x01C]          ; ratio
+    shl edx, 16
+    or edx, DSV41_INDEX_TOPK
+    mov [rax + 0x60], edx
 .vfy_csa_disp:
     mov edx, [rsp + 0x000]
-    shl edx, 13                     ; B * 64 * 128
-    mov rdi, [rbx + Dsv41Ctx.k_csa_attn]
+    cmp edx, 6
+    ja .vfy_csa_gx_nosk
+    shl edx, 10                     ; (B * 2 * 2) * 256
+    jmp .vfy_csa_enq
+.vfy_csa_gx_nosk:
+    shl edx, 9                      ; (B * 2) * 256
+.vfy_csa_enq:
+    mov rdi, [rbx + Dsv41Ctx.k_csa_attn_wmma]
     mov rsi, rax
-    mov ecx, 128
-    mov r8d, 8256
+    mov ecx, 256
+    mov r8d, 34304
     mov r9d, 1
     call kfd_enqueue
+
+    cmp dword [rsp + 0x000], 6
+    ja .vfy_csa_done
+    mov rdi, rbx
+    call eng_alloc_karg
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_attn_out_va]
+    mov [rax + 0x00], rdx
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_split_buf_va]
+    mov [rax + 0x08], rdx
+    add rdx, 1572864
+    mov [rax + 0x10], rdx
+    mov rdx, [r15 + Dsv41Layer.attn_sink + Dsv41DenseRef.gpu_va]
+    mov [rax + 0x18], rdx
+    mov rdx, [rsp + 0x030]
+    mov [rax + 0x20], rdx
+    mov edx, [rsp + 0x004]
+    mov [rax + 0x28], edx           ; pos0
+    mov ecx, [rsp + 0x000]
+    mov [rax + 0x2C], ecx           ; n_tok = B
+    mov dword [rax + 0x30], 2       ; split_k = 2
+    mov dword [rax + 0x34], 1       ; out_grouped = 1
+    mov edx, ecx
+    shl edx, 14                     ; (B * 64) * 256
+    mov rdi, [rbx + Dsv41Ctx.k_csa_split_merge]
+    mov rsi, rax
+    mov ecx, 256
+    xor r8d, r8d
+    mov r9d, 1
+    call kfd_enqueue
+.vfy_csa_done:
 
     mov rdi, rbx
     lea rsi, [r15 + Dsv41Layer.wo_a]
@@ -2913,6 +3071,77 @@ dsv41_step_verify:
     ; 4. Batched Final Head (all B rows in ONE 2-bit screen + verify pass!)
     ; ========================================================================
 .vfy_final_head:
+%ifndef GFX1151
+    ; --pp2 cross-card return hop after L39 (Card 1 -> shared GTT -> Card 0)
+    cmp dword [rbx + Dsv41Ctx.pp2], 0
+    je .vfy_pp2_ret_done
+    cmp dword [rbx + Dsv41Ctx.pp2_cur_dev], 0
+    je .vfy_pp2_ret_done
+    mov ecx, [rsp + 0x000]
+    imul rcx, rcx, 81920
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.ds_vfy_x_hc_va]
+    mov rdx, [rbx + Dsv41Ctx.hop_x_hc_va]
+    mov r8d, 1
+    call eng_pp2_copy
+    mov ecx, [rsp + 0x000]
+    shl rcx, 4
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.ds_vfy_cpre_a_va]
+    mov rdx, [rbx + Dsv41Ctx.hop_cpre_a_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+    cmp dword [rbx + Dsv41Ctx.ds_active], 0
+    je .vfy_pp2_ret_sync
+    mov ecx, [rsp + 0x000]
+    imul rcx, rcx, 15360 * 4
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.ds_targets_va]
+    mov rdx, [rbx + Dsv41Ctx.hop_ds_targets_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+.vfy_pp2_ret_sync:
+    call kfd_kick
+    call kfd_sync
+    mov dword [rbx + Dsv41Ctx.karg_cursor], 0
+
+    mov edx, [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt]
+    test edx, edx
+    jz .vfy_pp2_sw_c0
+    lea rdi, [rbx + Dsv41Ctx.weights]
+    lea rsi, [rbx + Dsv41Ctx.ds_vfy_prev_pins]
+    call dsv41_weights_unpin_batch
+    mov dword [rbx + Dsv41Ctx.ds_vfy_prev_pin_cnt], 0
+.vfy_pp2_sw_c0:
+    mov rdi, rbx
+    xor esi, esi
+    call eng_pp2_set_dev
+    mov ecx, [rsp + 0x000]
+    imul rcx, rcx, 81920
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_x_hc_va]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_x_hc_va]
+    mov r8d, 3                      ; GL2_ONLY INV so Card 0 reads fresh hop data
+    call eng_pp2_copy
+    mov ecx, [rsp + 0x000]
+    shl rcx, 4
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_cpre_a_va]
+    mov rdx, [rbx + Dsv41Ctx.ds_vfy_cpre_a_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+    cmp dword [rbx + Dsv41Ctx.ds_active], 0
+    je .vfy_pp2_ret_done
+    mov ecx, [rsp + 0x000]
+    imul rcx, rcx, 15360 * 4
+    mov rdi, rbx
+    mov rsi, [rbx + Dsv41Ctx.hop_ds_targets_va]
+    mov rdx, [rbx + Dsv41Ctx.ds_targets_va]
+    xor r8d, r8d
+    call eng_pp2_copy
+.vfy_pp2_ret_done:
+%endif
+
     cmp qword [rsp + 0x008], 0      ; out_next_toks == NULL?
     je .vfy_sync_unpin
 
@@ -3156,6 +3385,11 @@ dsv41_step_verify:
     mov eax, DSV41_ENG_ERR_SEQ
     jmp .vfy_ret
 .vfy_err_dispatch:
+%ifndef GFX1151
+    mov rdi, rbx
+    xor esi, esi
+    call eng_pp2_set_dev
+%endif
     test dword [rbx + Dsv41Ctx.engram_async_mask], 1
     jz .vfy_err_reap1
     and dword [rbx + Dsv41Ctx.engram_async_mask], ~1

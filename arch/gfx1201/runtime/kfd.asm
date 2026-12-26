@@ -66,6 +66,9 @@ default rel
 %define KFD_CWSR_SIZE       0x1d47000
 %define KFD_CTL_STACK_SZ    0x7000
 %define KFD_HDP_VA_OFF      0x02200000          ; HDP flush page VA: free range below the user cursor
+%define KFD_MEM_USERPTR     0x00000004          ; KFD_IOC_ALLOC_MEM_FLAGS_USERPTR (1 << 2)
+%define MAP_PRIVATE         0x02
+%define MAP_ANONYMOUS       0x20
 
 ; KSYS is `syscall`. A -DKFD_SIM build (CPU-only tests, see arch/gfx1201/tests/hotswap) routes
 ; system calls and a few events to a device model instead, and checks the stack alignment at
@@ -470,6 +473,52 @@ kfd_alloc_at:
     mov ecx,16
     rep stosq
 
+    ; USERPTR path: back VA directly with anonymous RAM (zero-copy O_DIRECT DMA + GPU access)
+    test r14d,KFD_MEM_USERPTR
+    jz .alloc_normal
+
+    mov rdi,r12                 ; addr = va
+    mov rsi,r13                 ; length = size
+    mov edx,PROT_READ | PROT_WRITE
+    mov r10d,MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED
+    mov r8,-1
+    xor r9d,r9d
+    mov eax,SYS_mmap
+    KSYS
+    cmp rax,r12
+    jne .mmap_err
+
+    lea rdx,[ioc_buf]
+    mov [rdx+0],r12             ; va_addr
+    mov [rdx+8],r13             ; size
+    mov [rdx+24],r12            ; mmap_offset = cpu_va for USERPTR
+    mov eax,[gpu_id]
+    mov [rdx+32],eax            ; gpu_id
+    mov [rdx+36],r14d           ; flags
+
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    KSYS
+    test rax,rax
+    jns .userptr_allocated
+
+    ; Roll back anonymous mapping on KFD alloc failure
+    push rax
+    mov rdi,r12
+    mov rsi,r13
+    mov eax,SYS_munmap
+    KSYS
+    pop rax
+    jmp .err
+
+.userptr_allocated:
+    lea rdx,[ioc_buf]
+    mov rax,[rdx+16]            ; handle
+    mov [r15],rax
+    jmp .map_gpu
+
+.alloc_normal:
     lea rdx,[ioc_buf]
     mov [rdx+0],r12             ; va_addr
     mov [rdx+8],r13             ; size

@@ -209,10 +209,28 @@ ws_pool_alloc_slot:
     ; Fast bump allocation for never-used slots
     mov eax, [r12 + WsPool.free_next]
     cmp eax, [r12 + WsPool.num_slots]
-    jae .try_evict
+    jae .chk_reuse_empty
     lea ecx, [eax + 1]
     mov [r12 + WsPool.free_next], ecx
     jmp .alloc_ok
+
+.chk_reuse_empty:
+    ; Exclusive promotion release may leave EMPTY slots below free_next: reuse before evicting!
+    mov ecx, [r12 + WsPool.ready_cnt]
+    add ecx, [r12 + WsPool.loading_cnt]
+    cmp ecx, eax
+    jae .try_evict
+    mov r8, [r12 + WsPool.slots]
+    xor ecx, ecx
+.reuse_lp:
+    cmp ecx, eax
+    jae .try_evict
+    mov edx, ecx
+    shl rdx, 5
+    cmp dword [r8 + rdx + WsSlot.state], WS_SLOT_EMPTY
+    je .alloc_empty_found
+    inc ecx
+    jmp .reuse_lp
 
 .try_evict:
     ; Walk from LRU tail towards head for first unpinned READY slot
@@ -849,8 +867,13 @@ ws_resolve_rec_fd:
 
 ; ============================================================================
 ; Internal: ws_ensure_bounce(WsEngine *ws [rdi]) -> void* (0 on mmap failure)
-; Lazily allocates a 4 KiB-aligned anonymous bounce buffer of slot_bytes + 8192.
+; Lazily allocates a 4 KiB-aligned anonymous bounce buffer:
+;   - Normal / unaligned fallback: slot_bytes + 8192
+;   - WS_CFG_ODIRECT_BOUNCE + io_uring: 4096-byte header (u32 used_mask @ +0)
+;     + 32 * slot_bytes for parallel batched async io_uring O_DIRECT reads!
 ; ============================================================================
+%define WS_ASYNC_BOUNCE_SLOTS   32
+
 ws_ensure_bounce:
     mov rax, [rdi + WsEngine.bounce_buf]
     test rax, rax
@@ -858,7 +881,16 @@ ws_ensure_bounce:
     push rbx
     mov rbx, rdi
     mov rsi, [rbx + WsEngine.slot_bytes]
+    test dword [rbx + WsEngine.cfg_flags], WS_CFG_ODIRECT_BOUNCE
+    jz .eb_single
+    cmp dword [rbx + WsEngine.uring_fd], 0
+    jl .eb_single
+    imul rsi, rsi, WS_ASYNC_BOUNCE_SLOTS
+    add rsi, WS_PAGE_SIZE           ; +4096 header page (u32 used_mask at +0)
+    jmp .eb_do_mmap
+.eb_single:
     add rsi, WS_BOUNCE_PAD
+.eb_do_mmap:
     mov [rbx + WsEngine.bounce_sz], rsi
     xor edi, edi
     mov edx, WS_PROT_READ | WS_PROT_WRITE
@@ -870,6 +902,7 @@ ws_ensure_bounce:
     cmp rax, -4095
     jae .eb_fail
     mov [rbx + WsEngine.bounce_buf], rax
+    mov qword [rax], 0              ; clear used_mask
     pop rbx
     ret
 .eb_fail:
@@ -978,7 +1011,15 @@ ws_ssd_queue_seg:
     cmp dword [rbx + WsEngine.odirect], 0
     je .direct_io
     test dword [rbx + WsEngine.cfg_flags], WS_CFG_ODIRECT_BOUNCE
-    jnz .odirect_bounce
+    jz .chk_4k_align
+    ; If host_slot has an assigned async anonymous bounce slot (ticket != 0),
+    ; dst_cpu is ALREADY in anonymous RAM -> allow zero-copy async io_uring!
+    mov r8, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, r12d
+    shl rax, 5
+    cmp qword [r8 + rax + WsSlot.ticket], 0
+    je .odirect_bounce
+.chk_4k_align:
     ; Zero-copy iff (file_off & 4095) == 0 && (len & 4095) == 0 && (dst_cpu & 4095) == 0
     mov rax, r13
     or rax, r14
@@ -1083,6 +1124,13 @@ ws_ssd_queue_seg:
     call ws_ensure_bounce
     test rax, rax
     jz .pr_err
+    ; Skip 4 KiB header page if bounce_buf is multi-slot async bounce pool
+    mov rcx, [rbx + WsEngine.slot_bytes]
+    add rcx, WS_BOUNCE_PAD
+    cmp [rbx + WsEngine.bounce_sz], rcx
+    jbe .ob_base_ok
+    add rax, WS_PAGE_SIZE
+.ob_base_ok:
     mov [rsp + 0], rax              ; bounce_buf
 
     mov r10, r13
@@ -1168,6 +1216,54 @@ ws_host_slot_complete:
     jnz .hsc_done
 
     ; Transition LOADING -> READY
+    ; If async O_DIRECT bounce slot was used (ticket = b_idx + 1), copy to Pool B GTT and free it!
+    mov rax, [r9 + WsSlot.ticket]
+    test rax, rax
+    jz .hsc_no_bounce
+    dec eax                         ; b_idx (0..31)
+    mov qword [r9 + WsSlot.ticket], 0
+    push rcx
+    push rsi
+    push rdi
+    push r9
+    mov r10, [rbx + WsEngine.bounce_buf]
+    mov ecx, eax
+    mov edx, 1
+    shl edx, cl
+    not edx
+    and [r10], edx                  ; free bit b_idx in used_mask
+
+    mov rdx, [rbx + WsEngine.pool_host + WsPool.slot_bytes]
+    mov esi, eax
+    imul rsi, rdx
+    lea rsi, [r10 + WS_PAGE_SIZE + rsi] ; src = bounce_buf + 4096 + b_idx * slot_bytes
+
+    mov edi, r12d
+    imul rdi, rdx
+    add rdi, [rbx + WsEngine.pool_host + WsPool.arena_cpu] ; dst = Pool B GTT slot
+
+    mov eax, [r9 + WsSlot.rec_id]
+    mov r11, [rbx + WsEngine.recs]
+    shl rax, 5
+    mov ecx, [r11 + rax + WsRecState.total_bytes]
+    test ecx, ecx
+    jnz .hsc_cp_go
+    mov rcx, rdx
+.hsc_cp_go:
+    cld
+    mov eax, ecx
+    shr ecx, 3
+    rep movsq
+    mov ecx, eax
+    and ecx, 7
+    rep movsb
+    sfence
+    pop r9
+    pop rdi
+    pop rsi
+    pop rcx
+
+.hsc_no_bounce:
     mov dword [r9 + WsSlot.state], WS_SLOT_READY
     dec dword [rbx + WsEngine.pool_host + WsPool.loading_cnt]
     inc dword [rbx + WsEngine.pool_host + WsPool.ready_cnt]
@@ -1190,6 +1286,70 @@ ws_host_slot_complete:
 .hsc_done:
     pop r12
     pop rbx
+    ret
+
+; ============================================================================
+; Internal: ws_release_host_slot(WsEngine *ws [rdi], u32 rec_id [esi])
+; Exclusive Pool A / Pool B hierarchy (Mode 2 SSD->RAM->VRAM only):
+; Once rec_id is READY in Pool A VRAM and its Pool B slot has pin_cnt == 0
+; (and is not permanent), immediately free the Pool B slot back to EMPTY so
+; Pool B never wastes RAM holding duplicates of VRAM-resident experts.
+; ============================================================================
+ws_release_host_slot:
+    cmp dword [rdi + WsEngine.mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jne .rhs_done
+    mov r8, [rdi + WsEngine.recs]
+    mov eax, esi
+    shl rax, 5
+    lea r9, [r8 + rax]
+    test dword [r9 + WsRecState.flags], WS_REC_HOST_PERMANENT
+    jnz .rhs_done
+    mov ecx, [r9 + WsRecState.vram_slot]
+    cmp ecx, WS_NONE
+    je .rhs_done
+    mov r10, [rdi + WsEngine.pool_vram + WsPool.slots]
+    mov eax, ecx
+    shl rax, 5
+    cmp dword [r10 + rax + WsSlot.state], WS_SLOT_READY
+    jne .rhs_done
+    mov edx, [r9 + WsRecState.host_slot]
+    cmp edx, WS_NONE
+    je .rhs_done
+    mov r11, [rdi + WsEngine.pool_host + WsPool.slots]
+    mov eax, edx
+    shl rax, 5
+    lea r10, [r11 + rax]
+    cmp dword [r10 + WsSlot.state], WS_SLOT_READY
+    jne .rhs_done
+    cmp dword [r10 + WsSlot.pin_cnt], 0
+    jne .rhs_done
+
+    push rbx
+    push r12
+    push r13
+    mov rbx, rdi                    ; ws
+    mov r12d, edx                   ; host_slot
+    mov r13, r9                     ; &recs[rec_id]
+
+    lea rdi, [rbx + WsEngine.pool_host]
+    mov esi, r12d
+    call ws_lru_remove
+
+    mov r11, [rbx + WsEngine.pool_host + WsPool.slots]
+    mov eax, r12d
+    shl rax, 5
+    lea r10, [r11 + rax]
+    mov dword [r10 + WsSlot.rec_id], WS_NONE
+    mov dword [r10 + WsSlot.state], WS_SLOT_EMPTY
+    mov dword [r10 + WsSlot.io_pending], 0
+    mov qword [r10 + WsSlot.ticket], 0
+    dec dword [rbx + WsEngine.pool_host + WsPool.ready_cnt]
+    mov dword [r13 + WsRecState.host_slot], WS_NONE
+
+    pop r13
+    pop r12
+    pop rbx
+.rhs_done:
     ret
 
 ; ============================================================================
@@ -1316,8 +1476,12 @@ ws_poll:
     shl rdx, 5
     dec dword [r11 + rdx + WsSlot.pin_cnt]
 .vr_upd:
+    push rsi
     mov rdi, rbx
     call ws_update_live_va
+    pop rsi
+    mov rdi, rbx
+    call ws_release_host_slot
 .vr_inc:
     inc r12d
     mov r14d, ebp                   ; cur = next (prev unchanged)
@@ -1689,10 +1853,48 @@ ws_prefetch_batch:
     mov [r9 + WsSlot.io_pending], edx
 
     ; Compute slot CPU base = host_arena_cpu + host_slot * slot_bytes
+    ; In WS_CFG_ODIRECT_BOUNCE + io_uring mode, allocate an async anonymous bounce
+    ; slot (0..31) so all segments of this batch read in parallel via io_uring!
+    mov qword [r9 + WsSlot.ticket], 0
     mov rax, [rbx + WsEngine.pool_host + WsPool.slot_bytes]
     mov edx, ecx
     imul rdx, rax
     add rdx, [rbx + WsEngine.pool_host + WsPool.arena_cpu]
+
+    test dword [rbx + WsEngine.cfg_flags], WS_CFG_ODIRECT_BOUNCE
+    jz .pb_dst_ready
+    cmp dword [rbx + WsEngine.uring_fd], 0
+    jl .pb_dst_ready
+    push rcx
+    push rdx
+    push r9
+    push r11
+    mov rdi, rbx
+    call ws_ensure_bounce
+    pop r11
+    pop r9
+    pop rdx
+    pop rcx
+    test rax, rax
+    jz .pb_dst_ready
+    mov edi, [rax]                  ; used_mask
+    not edi                         ; free_mask
+    test edi, edi
+    jz .pb_dst_ready                ; all 32 slots busy -> sync fallback
+    bsf edi, edi                    ; b_idx (0..31)
+    mov esi, 1
+    push rcx
+    mov ecx, edi
+    shl esi, cl
+    pop rcx
+    or [rax], esi                   ; mark b_idx used
+    lea esi, [edi + 1]
+    mov [r9 + WsSlot.ticket], rsi   ; store b_idx + 1 on Pool B slot
+    mov rdx, [rbx + WsEngine.pool_host + WsPool.slot_bytes]
+    imul rdx, rdi
+    lea rdx, [rax + WS_PAGE_SIZE + rdx] ; io_dst = bounce_buf + 4096 + b_idx * slot_bytes
+
+.pb_dst_ready:
     mov eax, [rsp + 24]             ; resolved fd
     sub rsp, 48                     ; [0]=desc, [8]=host_slot, [16]=slot_cpu, [24]=seg_idx, [32]=fd
     mov [rsp + 0], r11
@@ -1996,6 +2198,10 @@ ws_wait_batch:
     dec dword [r11 + rdx + WsSlot.pin_cnt]
 .wb_ps_clr:
     and dword [r10 + WsRecState.flags], ~WS_REC_PIN_HOST_BIT
+    mov esi, [r12 + r14*4]
+    mov rdi, rbx
+    call ws_release_host_slot
+    mov r8, [rbx + WsEngine.recs]
 .wb_ps_next:
     inc r14d
     jmp .wb_pin_sync
@@ -2074,6 +2280,19 @@ ws_unpin_batch:
     cmp dword [r11 + rax + WsSlot.pin_cnt], 0
     je .up_next
     dec dword [r11 + rax + WsSlot.pin_cnt]
+    jnz .up_next
+    ; If promoted to Pool A VRAM while direct-GTT pinned, release duplicate Pool B slot now
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    mov esi, [rsi + rcx*4]
+    call ws_release_host_slot
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    mov r8, [rdi + WsEngine.recs]
 
 .up_next:
     inc ecx

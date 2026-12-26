@@ -58,8 +58,14 @@ struc Dsv41InitCfg
     .no_mtp:            resd 1      ; +0x50 1 = disable DSpark MTP even if shards present
     .mtp_max_draft:     resd 1      ; +0x54 0 = default 5, else 1..5
     .mtp_fixed_r:       resd 1      ; +0x58 0 = adaptive confidence R, else fixed R in 1..6
-    ._pad_ds_cfg:       resd 1      ; +0x5C
-endstruc                            ; 96 bytes
+    .no_ced:            resd 1      ; +0x5C 1 = disable CED split at Layer 20 (full L20..39)
+    .pf_fp16:           resd 1      ; +0x60 1 = force FP16 WMMA prefill (disable INT8 prefill)
+    .pp2:               resd 1      ; +0x64 1 = 2-GPU Layer-20 pipeline split
+    .split_layer:       resd 1      ; +0x68 split layer (default 20)
+    ._pad2:             resd 1      ; +0x6C
+    .pool_a1_bytes:     resq 1      ; +0x70 Card 1 Pool A VRAM budget (bytes)
+    ._pad3:             resq 1      ; +0x78
+endstruc                            ; 128 bytes
 
 ; ============================================================================
 ; Dsv41Ctx - Complete zero-libc runtime state for DeepSeek-V4.1-Flash
@@ -392,7 +398,118 @@ struc Dsv41Ctx
     .ds_engram_raw_w1_va:   resq 1                  ; u8[8 * 6144] L14 verify staging
     .ds_engram_raw_s1_va:   resq 1                  ; u8[8 * 192]  L14 verify staging
     .engram_async_mask:     resd 1                  ; bit0=L1, bit1=L14 pending async
-    ._pad_eng_async:        resd 1
+    .no_ced:                resd 1                  ; 1 = disable CED split at Layer 20
+    .pf_fp16:               resd 1                  ; 1 = force FP16 WMMA prefill
+    ._pad_pf:               resd 1
+    ; Wave 2 Lane B+C GPU kernel descriptor VAs (5 kernels) & Split-K CSA scratch
+    .k_csa_attn_wmma:       resq 1
+    .k_csa_split_merge:     resq 1
+    .k_pf_had128_q8:        resq 1
+    .k_stq_dequant_i8:      resq 1
+    .k_pf_wmma_i8:          resq 1
+    .csa_split_o_va:        resq 1                  ; f32[8, 64, 512] = 1 MiB
+    .csa_split_md_va:       resq 1                  ; f32[8, 64, 2] = 4 KiB
+
+    ; Appended 2-GPU Layer-20 Pipeline Split (--pp2) state & arenas
+    .kfd_copy_c1:           resb 128                ; Card 1 async copy queue
+    .kfd_copy_c1_active:    resd 1
+    .pp2:                   resd 1                  ; 1 if --pp2 active
+    .split_layer:           resd 1                  ; 20
+    .pp2_cur_dev:           resd 1                  ; 0 or 1
+    .pp2_job_cursor:        resd 1                  ; ring cursor 0..15
+    ._pad_pp2_c:            resd 1
+
+    .pp2_copy_jobs_va:      resq 1                  ; 16 * 32 B = 512 B in shared gtt_hs_va
+    .pp2_hop_va:            resq 1                  ; shared GTT_NC cross-card hop arena
+    .pp2_hop_bytes:         resq 1
+    .hop_x_hc_va:           resq 1                  ; 128 * 81920 = 10 MiB
+    .hop_cpre_a_va:         resq 1                  ; 4096 B
+    .hop_ds_targets_va:     resq 1                  ; 128 * 15360 * 4 = 7.5 MiB
+    .hop_comp_kv3_va:       resq 1                  ; max_seq * 1024 B
+    .hop_idx_k3_va:         resq 1                  ; max_seq * 256 B
+
+    .kv_arena_c1_va:        resq 1                  ; Card 1 KV + indexer arena
+    .act_arena_c1_va:       resq 1                  ; Card 1 4 MiB decode activation arena
+    .ds_arena_c1_va:        resq 1                  ; Card 1 16 MiB DSpark verify arena
+
+    .c0_win_ring_va:        resq 1
+    .c0_comp_kv3_va:        resq 1
+    .c0_idx_k3_va:          resq 1
+    .c0_scores_va:          resq 1
+    .c0_bmax_va:            resq 1
+    .c0_cand_blocks_va:     resq 1
+    .c0_topk_idx_va:        resq 1
+
+    .c1_win_ring_va:        resq 1
+    .c1_comp_kv3_va:        resq 1
+    .c1_idx_k3_va:          resq 1
+    .c1_scores_va:          resq 1
+    .c1_bmax_va:            resq 1
+    .c1_cand_blocks_va:     resq 1
+    .c1_topk_idx_va:        resq 1
+endstruc
+
+; ============================================================================
+; Dsv41Prof - Zero-overhead-when-off --profile phase accumulators (.bss global)
+; ============================================================================
+; Prefill per-layer phase indices (each has [2]: idx 0 = L0..19, idx 1 = L20..39)
+%define PROF_PF_ENGRAM_IO           0
+%define PROF_PF_ENGRAM_GPU          1
+%define PROF_PF_ATTN_HC_PROJ        2
+%define PROF_PF_IDX_PROJ            3
+%define PROF_PF_IDX_SCORE_TOPK      4
+%define PROF_PF_CSA_ATTN            5
+%define PROF_PF_ATTN_OUT            6
+%define PROF_PF_FFN_HC_ROUTER       7
+%define PROF_PF_SHEXP               8
+%define PROF_PF_MOE_HOST_CSR        9
+%define PROF_PF_MOE_IO_WAIT         10
+%define PROF_PF_MOE_BOUNCE          11
+%define PROF_PF_MOE_GU              12
+%define PROF_PF_MOE_DN              13
+%define PROF_PF_MOE_SCAT            14
+%define PROF_PF_FFN_POST            15
+%define PROF_PF_N_LAYER_PHASES      16
+
+; Decode phase indices (accumulated across all dsv41_step_token calls)
+%define PROF_DEC_EMBED              0
+%define PROF_DEC_ENGRAM_IO          1
+%define PROF_DEC_ENGRAM_GPU         2
+%define PROF_DEC_ATTN_HC_PROJ       3
+%define PROF_DEC_INDEXER            4
+%define PROF_DEC_CSA_ATTN           5
+%define PROF_DEC_ATTN_OUT           6
+%define PROF_DEC_FFN_HC_ROUTER_SYNC 7
+%define PROF_DEC_SHEXP              8
+%define PROF_DEC_MOE_RESOLVE_IO     9
+%define PROF_DEC_MOE_GU             10
+%define PROF_DEC_MOE_DN             11
+%define PROF_DEC_FFN_POST           12
+%define PROF_DEC_FINAL_HEAD         13
+%define PROF_DEC_N_PHASES           14
+
+struc Dsv41Prof
+    .enabled:           resd 1          ; +0x00: 1 if --profile active
+    .pf_n_tok:          resd 1          ; +0x04: prompt tokens profiled in layer-major
+    .pf_layers_lo:      resd 1          ; +0x08: layers executed in 0..19
+    .pf_layers_hi:      resd 1          ; +0x0C: layers executed in 20..39
+    .dec_steps:         resq 1          ; +0x10: total dsv41_step_token calls
+    .pf_setup_ns:       resq 1          ; +0x18: lm_setup_buffers
+    .pf_embed_ns:       resq 1          ; +0x20: engram hash + embed
+    .pf_final_head_ns:  resq 1          ; +0x28: DSpark tail commit + final norm + lm_head
+    .pf_total_ns:       resq 1          ; +0x30: total dsv41_prefill_layer_major wall ns
+    .dec_total_ns:      resq 1          ; +0x38: total dsv41_step_token wall ns
+    .pf_ns:             resq (PROF_PF_N_LAYER_PHASES * 2)
+    .pf_moe_waves:      resq 2          ; wave count [L0..19, L20..39]
+    .pf_moe_w_cnt:      resq 2          ; total work items w_cnt [L0..19, L20..39]
+    .pf_moe_assign:     resq 2          ; total token-expert assignments [L0..19, L20..39]
+    .pf_moe_hits:       resq 2          ; total hit unique experts [L0..19, L20..39]
+    .pf_moe_misses:     resq 2          ; total cold miss unique experts [L0..19, L20..39]
+    .dec_ns:            resq PROF_DEC_N_PHASES
+    .cur_t0:            resq 1          ; active phase start timestamp
+    .fn_t0:             resq 1          ; active function start timestamp
+    .cur_half:          resd 1          ; current layer half (0 = L0..19, 1 = L20..39)
+    ._pad:              resd 1
 endstruc
 
 %endif

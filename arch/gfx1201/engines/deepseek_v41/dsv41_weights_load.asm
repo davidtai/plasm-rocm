@@ -44,6 +44,14 @@ default rel
 %define WL_KFD_VRAM             (WL_KFD_MEM_VRAM | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_NO_SUBST)
 %define WL_KFD_VRAM_PUBLIC      (WL_KFD_MEM_VRAM | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC | WL_KFD_MEM_NO_SUBST)
 %define WL_KFD_GTT_CACHED       (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC | WL_KFD_MEM_COHERENT)
+%ifdef GFX1151
+%define WL_KFD_GTT_POOL_B       WL_KFD_GTT_CACHED
+%else
+; On discrete RDNA4 (gfx1201), KFD_MEM_COHERENT forces MTYPE_UC (uncached ~2 GB/s PCIe!).
+; Pool B is read-only for GPU kernels after CPU/SSD fill + GL2_INV (barrier=3), so drop
+; COHERENT to get MTYPE_NC (full L2/MALL caching + coalesced PCIe Gen5 bursts!).
+%define WL_KFD_GTT_POOL_B       (WL_KFD_MEM_GTT | WL_KFD_MEM_WRITABLE | WL_KFD_MEM_PUBLIC)
+%endif
 
 ; --- Loader constants ---
 %define WL_IDX_MMAP_BYTES       ((Dsv41PackIndex_size + 4095) & ~4095)
@@ -68,6 +76,11 @@ default rel
 
 ; --- External Plasm zero-libc dependencies ---
 extern kfd_alloc
+%ifndef GFX1151
+extern kfd_alloc_shared
+extern kfd_set_device
+extern kfd_hdp_flush
+%endif
 extern dsv41_scan_pack_dir
 extern dsv41_index_shard
 extern engram_cache_meta_size
@@ -378,6 +391,65 @@ wl_alloc_contig:
     pop r12
     pop rbx
     ret
+
+; ============================================================================
+; Internal: wl_alloc_contig_shared(total_bytes [rdi], kfd_flags [esi]) -> rax
+; Allocates total_bytes in contiguous 1 GiB shared KFD chunks (mapped to ALL GPUs).
+; ============================================================================
+wl_alloc_contig_shared:
+%ifdef GFX1151
+    jmp wl_alloc_contig
+%else
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    add r12, 0xFFFF
+    and r12, -0x10000
+    test r12, r12
+    jz .sfail
+    mov r13d, esi                   ; kfd_flags
+    xor r14d, r14d                  ; base_va
+    xor r15d, r15d                  ; expected next_va
+.slp:
+    mov rdi, WL_GIB_CHUNK
+    cmp r12, rdi
+    cmovb rdi, r12
+    mov rbx, rdi                    ; chunk size
+    mov esi, r13d
+    call kfd_alloc_shared
+    test rax, rax
+    jz .sfail
+    test r14, r14
+    jnz .schk
+    mov r14, rax
+    mov r15, rax
+    jmp .snx
+.schk:
+    cmp rax, r15
+    jne .sfail
+.snx:
+    add r15, rbx
+    sub r12, rbx
+    jnz .slp
+    mov rax, r14
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.sfail:
+    xor eax, eax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+%endif
 
 ; ============================================================================
 ; Internal: wl_pread_exact(fd [edi], buf [rsi], len [rdx], off [rcx]) -> eax
@@ -905,9 +977,10 @@ wl_sync_agg_stats:
 
 ; ============================================================================
 ; Internal: wl_split_budget(w [rdi], budget [rsi], out_slots [rdx],
-;                           out_bytes [rcx], full_flag [r8d])
-; Splits budget across active size buckets proportionally to total expert
-; bytes, enforcing min_slots = min(16, bucket_n_recs[b]) per non-empty bucket.
+;                           out_bytes [rcx], full_flag [r8d], range [r9d])
+; range = (b_end << 16) | b_start (supports up to 16 buckets).
+; Splits budget across active size buckets in [b_start .. b_end) proportionally
+; to total expert bytes, enforcing min_slots = min(16, bucket_n_recs[b]).
 ; Returns rax = sum(out_bytes), edx = sum(out_slots).
 ; ============================================================================
 wl_split_budget:
@@ -917,34 +990,56 @@ wl_split_budget:
     push r13
     push r14
     push r15
-    sub rsp, 56
-    ; Stack: [0..11]=slots[3], [12..23]=min_s[3], [24..47]=full_b[3], [48]=out_bytes
+    sub rsp, 344
+    ; Stack: [0..63]=slots[16], [64..127]=min_s[16], [128..255]=full_b[16],
+    ;        [256]=out_bytes, [264]=b_start, [268]=b_end, [272..335]=cap_recs[16]
     mov rbx, rdi                    ; Dsv41Weights*
     mov r12, rsi                    ; budget
     mov r13, rdx                    ; u32* out_slots
-    mov [rsp + 48], rcx             ; u64* out_bytes
-    mov r14d, r8d                   ; full_flag
+    mov [rsp + 256], rcx            ; u64* out_bytes
+    mov r14d, r8d                   ; mode: 0=normal, 1=full, 2=Pool B excl Pool A
+    movzx eax, r9w
+    mov [rsp + 264], eax            ; b_start
+    mov eax, r9d
+    shr eax, 16
+    mov [rsp + 268], eax            ; b_end
 
-    ; Compute full_b[b] = bucket_n_recs[b] * bucket_slot_bytes[b] and sum
+    ; Compute cap_recs[b] and full_b[b] = cap_recs[b] * bucket_slot_bytes[b]
     xor r15d, r15d                  ; total_full_bytes
-    xor ecx, ecx
+    mov ecx, [rsp + 264]
 .fb_lp:
-    cmp ecx, DSV41_N_BUCKETS
+    cmp ecx, [rsp + 268]
     jae .fb_done
     mov dword [rsp + rcx*4], 0
-    mov dword [rsp + 12 + rcx*4], 0
-    mov qword [rsp + 24 + rcx*8], 0
+    mov dword [rsp + 64 + rcx*4], 0
+    mov qword [rsp + 128 + rcx*8], 0
+    mov dword [rsp + 272 + rcx*4], 0
     mov eax, [rbx + Dsv41Weights.bucket_n_recs + rcx*4]
     test eax, eax
     jz .fb_nx
+    cmp r14d, 2
+    jne .fb_cap_ok
+    ; Pool B exclusive of Pool A: remaining uncached experts, floor min(8, n_recs) for warm staging
+    mov r9d, 8
+    cmp eax, r9d
+    cmovb r9d, eax                  ; staging floor
+    mov edx, [rbx + Dsv41Weights.bucket_pool_a_slots + rcx*4]
+    sub eax, edx
+    ja .fb_rem_pos
+    xor eax, eax
+.fb_rem_pos:
+    cmp eax, r9d
+    cmovb eax, r9d
+.fb_cap_ok:
+    mov [rsp + 272 + rcx*4], eax
     mov rdx, [rbx + Dsv41Weights.bucket_slot_bytes + rcx*8]
     imul rdx, rax
-    mov [rsp + 24 + rcx*8], rdx
+    mov [rsp + 128 + rcx*8], rdx
     add r15, rdx
     mov r9d, DSV41_BUCKET_MIN_SLOTS
     cmp eax, r9d
     cmovb r9d, eax
-    mov [rsp + 12 + rcx*4], r9d
+    mov [rsp + 64 + rcx*4], r9d
 .fb_nx:
     inc ecx
     jmp .fb_lp
@@ -953,27 +1048,27 @@ wl_split_budget:
     test r15, r15
     jz .emit_zero
 
-    ; Full allocation if Mode 1 Pool B or budget >= total_full_bytes
-    test r14d, r14d
-    jnz .all_full
+    ; Full allocation if Mode 1 Pool B (r14d == 1) or budget >= total_full_bytes
+    cmp r14d, 1
+    je .all_full
     cmp r12, r15
     jae .all_full
 
     ; Initial proportional split with 128-bit mul/div
     xor ebp, ebp                    ; used bytes
-    xor ecx, ecx
+    mov ecx, [rsp + 264]
 .prop_lp:
-    cmp ecx, DSV41_N_BUCKETS
+    cmp ecx, [rsp + 268]
     jae .chk_over
-    mov r8d, [rbx + Dsv41Weights.bucket_n_recs + rcx*4]
+    mov r8d, [rsp + 272 + rcx*4]
     test r8d, r8d
     jz .prop_nx
     mov rax, r12
-    mul qword [rsp + 24 + rcx*8]    ; rdx:rax = budget * full_b
+    mul qword [rsp + 128 + rcx*8]   ; rdx:rax = budget * full_b
     div r15                         ; rax = share_bytes (<= budget)
     xor edx, edx
     div qword [rbx + Dsv41Weights.bucket_slot_bytes + rcx*8] ; rax = slots
-    mov r9d, [rsp + 12 + rcx*4]     ; min_s
+    mov r9d, [rsp + 64 + rcx*4]     ; min_s
     cmp rax, r9
     cmovb rax, r9
     cmp rax, r8
@@ -994,12 +1089,12 @@ wl_split_budget:
     jbe .fill_rem
     mov r8d, -1                     ; best bucket to trim
     xor r9d, r9d                    ; best slack = slots - min_s
-    xor ecx, ecx
+    mov ecx, [rsp + 264]
 .trim_find:
-    cmp ecx, DSV41_N_BUCKETS
+    cmp ecx, [rsp + 268]
     jae .trim_apply
     mov eax, [rsp + rcx*4]
-    mov edx, [rsp + 12 + rcx*4]
+    mov edx, [rsp + 64 + rcx*4]
     cmp eax, edx
     jbe .tf_nx
     sub eax, edx
@@ -1021,12 +1116,12 @@ wl_split_budget:
     ; Greedily assign remaining budget bytes to uncapped buckets
 .fill_pass:
     xor r8d, r8d                    ; progress flag
-    xor ecx, ecx
+    mov ecx, [rsp + 264]
 .fill_lp:
-    cmp ecx, DSV41_N_BUCKETS
+    cmp ecx, [rsp + 268]
     jae .fill_chk
     mov eax, [rsp + rcx*4]
-    cmp eax, [rbx + Dsv41Weights.bucket_n_recs + rcx*4]
+    cmp eax, [rsp + 272 + rcx*4]
     jae .fill_nx
     mov rdx, [rbx + Dsv41Weights.bucket_slot_bytes + rcx*8]
     test rdx, rdx
@@ -1046,31 +1141,31 @@ wl_split_budget:
     jmp .emit
 
 .all_full:
-    xor ecx, ecx
+    mov ecx, [rsp + 264]
 .af_lp:
-    cmp ecx, DSV41_N_BUCKETS
+    cmp ecx, [rsp + 268]
     jae .emit
-    mov eax, [rbx + Dsv41Weights.bucket_n_recs + rcx*4]
+    mov eax, [rsp + 272 + rcx*4]
     mov [rsp + rcx*4], eax
     inc ecx
     jmp .af_lp
 
 .emit_zero:
-    xor ecx, ecx
+    mov ecx, [rsp + 264]
 .ez_lp:
-    cmp ecx, DSV41_N_BUCKETS
+    cmp ecx, [rsp + 268]
     jae .emit
     mov dword [rsp + rcx*4], 0
     inc ecx
     jmp .ez_lp
 
 .emit:
-    mov r8, [rsp + 48]              ; out_bytes*
+    mov r8, [rsp + 256]             ; out_bytes*
     xor eax, eax                    ; total_bytes
     xor edx, edx                    ; total_slots
-    xor ecx, ecx
+    mov ecx, [rsp + 264]
 .em_lp:
-    cmp ecx, DSV41_N_BUCKETS
+    cmp ecx, [rsp + 268]
     jae .done
     mov r9d, [rsp + rcx*4]
     mov [r13 + rcx*4], r9d
@@ -1083,7 +1178,7 @@ wl_split_budget:
     jmp .em_lp
 
 .done:
-    add rsp, 56
+    add rsp, 344
     pop r15
     pop r14
     pop r13
@@ -1103,13 +1198,14 @@ dsv41_weights_load:
     push r13
     push r14
     push r15
-    sub rsp, 1080
+    sub rsp, 1280
     ; Stack layout: [0..511]=path_buf, [512..655]=stat, [656..799]=WsConfig,
     ; [800]=start_ns, [808]=stage_buf, [816]=scan_tmp, [824]=scan_tmp_sz,
     ; [832]=res_kfd_flags, [840]=cursor, [848]=complete_expert_mask,
     ; [856]=cur_layer, [864]=cur_fd, [872]=cur_idx, [880]=cfg_flags,
-    ; [888]=cur_bucket, [896]=loop_tmp, [904..927]=preload_slot[3],
-    ; [928..951]=meta_sz[3], [952]=meta_cursor, [960]=b_idx
+    ; [888]=cur_bucket, [896]=loop_tmp, [904..1031]=preload_slot[16],
+    ; [1032..1159]=meta_sz[16], [1160]=meta_cursor, [1168]=b_idx,
+    ; [1176]=c1_bytes_tmp, [1184]=cursor_c1
     mov rbx, rdi                    ; Dsv41Weights*
     mov r12, rsi                    ; const Dsv41LoadCfg*
     test rbx, rbx
@@ -1124,6 +1220,8 @@ dsv41_weights_load:
     xor eax, eax
     mov ecx, Dsv41Weights_size / 8
     rep stosq
+    mov ecx, Dsv41Weights_size & 7
+    rep stosb
     lea rdi, [rbx + Dsv41Weights.layer_fds]
     mov eax, -1
     mov ecx, DSV41_N_LAYERS
@@ -1140,6 +1238,16 @@ dsv41_weights_load:
     mov eax, [r12 + Dsv41LoadCfg.flags]
     mov [rsp + 880], rax
     mov [rbx + Dsv41Weights.load_flags], eax
+%ifndef GFX1151
+    mov eax, [r12 + Dsv41LoadCfg.pp2]
+    mov [rbx + Dsv41Weights.pp2], eax
+    mov ecx, [r12 + Dsv41LoadCfg.split_layer]
+    test ecx, ecx
+    jnz .sp_ok
+    mov ecx, DSV41_PP2_SPLIT_LAYER
+.sp_ok:
+    mov [rbx + Dsv41Weights.split_layer], ecx
+%endif
 
     call wl_now_ns
     mov [rsp + 800], rax
@@ -1397,8 +1505,11 @@ dsv41_weights_load:
     jmp .err_read
 
     ; 4. Measure & upload resident model-trunk-00..39.safetensors
+    ;    In --pp2 mode: L0..split-1 on Card 0, Lsplit..39 on Card 1, plus tiny
+    ;    ~2.5 MiB Layer 20 CED compressor replica on Card 0 (w->pp2_l20).
 .step_trunks:
-    xor r14d, r14d                  ; total trunk bytes
+    xor r14d, r14d                  ; total trunk bytes (Card 0)
+    mov qword [rsp + 1176], 0       ; total trunk bytes (Card 1, --pp2 only)
     xor r15d, r15d                  ; L = 0..39
 .mt_lp:
     cmp r15d, DSV41_N_LAYERS
@@ -1410,6 +1521,8 @@ dsv41_weights_load:
     imul rax, rax, Dsv41Layer_size
     lea r8, [r13 + Dsv41PackIndex.layers + rax]
     mov [rsp + 856], r8
+    xor r10d, r10d                  ; layer_bytes (held in [rsp + 1184])
+    mov qword [rsp + 1184], 0
 
     ; 14 Dsv41StqLin structs starting at Dsv41Layer.wq_a
     mov qword [rsp + 896], 0
@@ -1422,7 +1535,7 @@ dsv41_weights_load:
     imul rax, rax, Dsv41StqLin_size
     lea rdi, [r8 + Dsv41Layer.wq_a + rax]
     call wl_measure_lin
-    add r14, rax
+    add [rsp + 1184], rax
     inc qword [rsp + 896]
     jmp .mt_lin
 
@@ -1431,7 +1544,7 @@ dsv41_weights_load:
     xor ecx, ecx
 .mt_dlp:
     cmp ecx, 18
-    jae .mt_nx
+    jae .mt_acc
     mov r8, [rsp + 856]
     mov rax, rcx
     imul rax, rax, Dsv41DenseRef_size
@@ -1443,17 +1556,32 @@ dsv41_weights_load:
     jz .mt_dnx
     add rax, WL_ALIGN_TENSOR - 1
     and rax, -WL_ALIGN_TENSOR
-    add r14, rax
+    add [rsp + 1184], rax
 .mt_dnx:
     inc ecx
     jmp .mt_dlp
+.mt_acc:
+    mov rax, [rsp + 1184]
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .mt_acc_c0
+    cmp r15d, [rbx + Dsv41Weights.split_layer]
+    jb .mt_acc_c0
+    add [rsp + 1176], rax
+    jmp .mt_nx
+.mt_acc_c0:
+%endif
+    add r14, rax
 .mt_nx:
     inc r15d
     jmp .mt_lp
 
 .mt_alloc:
-    test r14, r14
+    mov rax, r14
+    or rax, [rsp + 1176]
     jz .step_scales
+    test r14, r14
+    jz .mt_alloc_c1
     mov rdi, r14
     mov esi, [rsp + 832]
     call wl_alloc_contig
@@ -1461,12 +1589,33 @@ dsv41_weights_load:
     jz .err_kfd
     mov [rbx + Dsv41Weights.resident_trunk_va], rax
     mov [rbx + Dsv41Weights.resident_trunk_bytes], r14
-    mov [rsp + 840], rax            ; cursor
+    mov [rsp + 840], rax            ; Card 0 cursor
+.mt_alloc_c1:
+%ifndef GFX1151
+    mov rdi, [rsp + 1176]
+    test rdi, rdi
+    jz .ut_start
+    mov edi, 1
+    call kfd_set_device
+    mov rdi, [rsp + 1176]
+    mov esi, [rsp + 832]
+    call wl_alloc_contig
+    mov r14, rax
+    xor edi, edi
+    call kfd_set_device
+    test r14, r14
+    jz .err_kfd
+    mov [rbx + Dsv41Weights.resident_trunk_c1_va], r14
+    mov rax, [rsp + 1176]
+    mov [rbx + Dsv41Weights.resident_trunk_c1_bytes], rax
+    mov [rsp + 1184], r14           ; Card 1 cursor
+.ut_start:
+%endif
 
     xor r15d, r15d                  ; L = 0..39
 .ut_lp:
     cmp r15d, DSV41_N_LAYERS
-    jae .step_scales
+    jae .ut_all_done
     mov rax, [r13 + Dsv41PackIndex.loaded_trunk_mask]
     bt rax, r15
     jnc .ut_nx
@@ -1490,6 +1639,18 @@ dsv41_weights_load:
     lea r8, [r13 + Dsv41PackIndex.layers + rax]
     mov [rsp + 856], r8
 
+    ; Select Card 0 cursor ([rsp+840]) or Card 1 cursor ([rsp+1184])
+    lea r9, [rsp + 840]
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .ut_cur_ok
+    cmp r15d, [rbx + Dsv41Weights.split_layer]
+    jb .ut_cur_ok
+    lea r9, [rsp + 1184]
+.ut_cur_ok:
+%endif
+    mov [rsp + 888], r9             ; active cursor ptr
+
     ; Upload 14 linears
     xor r14d, r14d
 .ut_lin:
@@ -1500,7 +1661,7 @@ dsv41_weights_load:
     imul rax, rax, Dsv41StqLin_size
     lea rdi, [r8 + Dsv41Layer.wq_a + rax]
     mov esi, [rsp + 864]
-    lea rdx, [rsp + 840]
+    mov rdx, [rsp + 888]
     mov rcx, [rsp + 808]
     call wl_upload_lin
     test eax, eax
@@ -1519,7 +1680,7 @@ dsv41_weights_load:
     imul rax, rax, Dsv41DenseRef_size
     lea rdi, [r8 + Dsv41Layer.attn_norm + rax]
     mov esi, [rsp + 864]
-    lea rdx, [rsp + 840]
+    mov rdx, [rsp + 888]
     mov rcx, [rsp + 808]
     call wl_upload_dense
     test eax, eax
@@ -1535,6 +1696,155 @@ dsv41_weights_load:
     inc r15d
     jmp .ut_lp
 
+.ut_all_done:
+%ifndef GFX1151
+    ; Flush Card 1 HDP after uploading L20..39 trunks + build Card 0 L20 CED replica
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .step_scales
+    cmp qword [rbx + Dsv41Weights.resident_trunk_c1_bytes], 0
+    je .ut_pp2_l20
+    mov edi, 1
+    call kfd_set_device
+    sfence
+    call kfd_hdp_flush
+    xor edi, edi
+    call kfd_set_device
+
+.ut_pp2_l20:
+    ; Only needed when split_layer == 20 (otherwise L20 is already on Card 0!)
+    mov r15d, [rbx + Dsv41Weights.split_layer]
+    cmp r15d, DSV41_CED_SPLIT_LAYER
+    jne .step_scales
+    mov rax, [r13 + Dsv41PackIndex.loaded_trunk_mask]
+    bt rax, r15
+    jnc .step_scales
+
+    ; Copy L20 CED compressor descriptors from idx->layers[split] into w->pp2_l20
+    mov rax, r15
+    imul rax, rax, Dsv41Layer_size
+    lea r8, [r13 + Dsv41PackIndex.layers + rax]
+    mov [rsp + 856], r8
+
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.comp_wkv]
+    lea rsi, [r8 + Dsv41Layer.comp_wkv]
+    mov ecx, Dsv41StqLin_size / 8
+    rep movsq
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.idx_wk]
+    lea rsi, [r8 + Dsv41Layer.idx_wk]
+    mov ecx, Dsv41StqLin_size / 8
+    rep movsq
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.attn_norm]
+    lea rsi, [r8 + Dsv41Layer.attn_norm]
+    mov ecx, Dsv41DenseRef_size / 8
+    rep movsq
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.hc_attn_fn]
+    lea rsi, [r8 + Dsv41Layer.hc_attn_fn]
+    mov ecx, Dsv41DenseRef_size / 8
+    rep movsq
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.hc_attn_scale]
+    lea rsi, [r8 + Dsv41Layer.hc_attn_scale]
+    mov ecx, Dsv41DenseRef_size / 8
+    rep movsq
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.hc_attn_base]
+    lea rsi, [r8 + Dsv41Layer.hc_attn_base]
+    mov ecx, Dsv41DenseRef_size / 8
+    rep movsq
+
+    ; Measure total bytes for Card 0 L20 CED replica (~2.5 MiB)
+    xor r14d, r14d
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.comp_wkv]
+    call wl_measure_lin
+    add r14, rax
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.idx_wk]
+    call wl_measure_lin
+    add r14, rax
+    mov rdi, r14
+    mov rsi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.attn_norm + Dsv41DenseRef.byte_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov rsi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.hc_attn_fn + Dsv41DenseRef.byte_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov rsi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.hc_attn_scale + Dsv41DenseRef.byte_len]
+    call wl_add_aligned
+    mov rdi, rax
+    mov rsi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.hc_attn_base + Dsv41DenseRef.byte_len]
+    call wl_add_aligned
+    mov r14, rax
+    test r14, r14
+    jz .step_scales
+
+    mov rdi, r14
+    mov esi, [rsp + 832]
+    call wl_alloc_contig
+    test rax, rax
+    jz .err_kfd
+    mov [rbx + Dsv41Weights.resident_pp2_l20_va], rax
+    mov [rbx + Dsv41Weights.resident_pp2_l20_bytes], r14
+    mov [rsp + 840], rax
+
+    lea rdi, [rsp]
+    mov rsi, [r12 + Dsv41LoadCfg.pack_dir]
+    lea rdx, [s_wl_pfx_trunk]
+    mov ecx, r15d
+    call wl_join_layer_path
+    mov eax, DSV41_SYS_open
+    lea rdi, [rsp]
+    mov esi, DSV41_O_RDONLY
+    xor edx, edx
+    syscall
+    test rax, rax
+    js .err_open
+    mov [rsp + 864], rax
+
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.comp_wkv]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_lin
+    test eax, eax
+    js .close_t_err
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.idx_wk]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_lin
+    test eax, eax
+    js .close_t_err
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.attn_norm]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.hc_attn_fn]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.hc_attn_scale]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+    lea rdi, [rbx + Dsv41Weights.pp2_l20 + Dsv41Pp2L20.hc_attn_base]
+    mov esi, [rsp + 864]
+    lea rdx, [rsp + 840]
+    mov rcx, [rsp + 808]
+    call wl_upload_dense
+    test eax, eax
+    js .close_t_err
+    mov eax, DSV41_SYS_close
+    mov edi, [rsp + 864]
+    syscall
+%endif
+    jmp .step_scales
+
 .close_t_err:
     mov eax, DSV41_SYS_close
     mov edi, [rsp + 864]
@@ -1542,9 +1852,11 @@ dsv41_weights_load:
     jmp .err_read
 
     ; 5. Validate expert shard completeness, measure & upload routed suh/svh scales
+    ;    In --pp2 mode: L0..split-1 scales on Card 0, Lsplit..39 scales on Card 1.
 .step_scales:
     mov qword [rsp + 848], 0        ; complete_expert_mask
-    xor r14d, r14d                  ; total scale bytes
+    xor r14d, r14d                  ; total scale bytes (Card 0)
+    mov qword [rsp + 1176], 0       ; total scale bytes (Card 1)
     xor r15d, r15d                  ; L = 0..39
 .ms_lp:
     cmp r15d, DSV41_N_LAYERS
@@ -1599,10 +1911,11 @@ dsv41_weights_load:
     inc dword [rbx + Dsv41Weights.n_expert_loaded]
 
     mov r8, [rsp + 856]
+    xor r10d, r10d                  ; layer scale bytes
     xor ecx, ecx
 .ms_grp:
     cmp ecx, [r8 + Dsv41Layer.n_rate_groups]
-    jae .ms_nx
+    jae .ms_grp_done
     mov rax, rcx
     shl rax, 8
     lea r9, [r8 + Dsv41Layer.rate_groups + rax]
@@ -1610,36 +1923,50 @@ dsv41_weights_load:
     mov eax, [r9 + Dsv41RateGroup.gate_suh_len]
     add rax, WL_ALIGN_TENSOR - 1
     and rax, -WL_ALIGN_TENSOR
-    add r14, rax
+    add r10, rax
     mov eax, [r9 + Dsv41RateGroup.gate_svh_len]
     add rax, WL_ALIGN_TENSOR - 1
     and rax, -WL_ALIGN_TENSOR
-    add r14, rax
+    add r10, rax
     mov eax, [r9 + Dsv41RateGroup.up_suh_len]
     add rax, WL_ALIGN_TENSOR - 1
     and rax, -WL_ALIGN_TENSOR
-    add r14, rax
+    add r10, rax
     mov eax, [r9 + Dsv41RateGroup.up_svh_len]
     add rax, WL_ALIGN_TENSOR - 1
     and rax, -WL_ALIGN_TENSOR
-    add r14, rax
+    add r10, rax
     mov eax, [r9 + Dsv41RateGroup.dn_suh_len]
     add rax, WL_ALIGN_TENSOR - 1
     and rax, -WL_ALIGN_TENSOR
-    add r14, rax
+    add r10, rax
     mov eax, [r9 + Dsv41RateGroup.dn_svh_len]
     add rax, WL_ALIGN_TENSOR - 1
     and rax, -WL_ALIGN_TENSOR
-    add r14, rax
+    add r10, rax
     inc ecx
     jmp .ms_grp
+.ms_grp_done:
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .ms_acc_c0
+    cmp r15d, [rbx + Dsv41Weights.split_layer]
+    jb .ms_acc_c0
+    add [rsp + 1176], r10
+    jmp .ms_nx
+.ms_acc_c0:
+%endif
+    add r14, r10
 .ms_nx:
     inc r15d
     jmp .ms_lp
 
 .ms_alloc:
-    test r14, r14
+    mov rax, r14
+    or rax, [rsp + 1176]
     jz .step_mtp
+    test r14, r14
+    jz .ms_alloc_c1
     mov rdi, r14
     mov esi, [rsp + 832]
     call wl_alloc_contig
@@ -1647,13 +1974,34 @@ dsv41_weights_load:
     jz .err_kfd
     mov [rbx + Dsv41Weights.resident_scales_va], rax
     mov [rbx + Dsv41Weights.resident_scales_bytes], r14
-    mov [rsp + 840], rax            ; cursor
+    mov [rsp + 840], rax            ; Card 0 scale cursor
+.ms_alloc_c1:
+%ifndef GFX1151
+    mov rdi, [rsp + 1176]
+    test rdi, rdi
+    jz .us_start
+    mov edi, 1
+    call kfd_set_device
+    mov rdi, [rsp + 1176]
+    mov esi, [rsp + 832]
+    call wl_alloc_contig
+    mov r14, rax
+    xor edi, edi
+    call kfd_set_device
+    test r14, r14
+    jz .err_kfd
+    mov [rbx + Dsv41Weights.resident_scales_c1_va], r14
+    mov rax, [rsp + 1176]
+    mov [rbx + Dsv41Weights.resident_scales_c1_bytes], rax
+    mov [rsp + 1184], r14           ; Card 1 scale cursor
+.us_start:
+%endif
 
     ; Upload suh/svh scales for each complete layer
     xor r15d, r15d                  ; L = 0..39
 .us_lp:
     cmp r15d, DSV41_N_LAYERS
-    jae .step_mtp
+    jae .us_all_done
     mov rax, [rsp + 848]
     bt rax, r15
     jnc .us_nx
@@ -1672,6 +2020,18 @@ dsv41_weights_load:
     js .err_open
     mov [rsp + 864], rax            ; buffered layer fd
 
+    ; Select Card 0 cursor ([rsp+840]) or Card 1 cursor ([rsp+1184])
+    lea r9, [rsp + 840]
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .us_cur_ok
+    cmp r15d, [rbx + Dsv41Weights.split_layer]
+    jb .us_cur_ok
+    lea r9, [rsp + 1184]
+.us_cur_ok:
+%endif
+    mov [rsp + 888], r9             ; active cursor ptr
+
     mov rax, r15
     imul rax, rax, Dsv41Layer_size
     lea r8, [r13 + Dsv41PackIndex.layers + rax]
@@ -1686,12 +2046,13 @@ dsv41_weights_load:
     shl rax, 8
     lea r14, [r8 + Dsv41Layer.rate_groups + rax] ; Dsv41RateGroup*
 
-    ; Macro-like inline sequence for the 6 scale vectors of group r14
+    ; Macro-like inline sequence for the 6 scale vectors of group r14 (uses [rsp+888] cursor ptr)
     %macro UPLOAD_SCALE 3           ; off_field, len_field, va_field
         mov edx, [r14 + Dsv41RateGroup.%2]
         test edx, edx
         jz %%skip
-        mov rcx, [rsp + 840]
+        mov r9, [rsp + 888]
+        mov rcx, [r9]
         mov [r14 + Dsv41RateGroup.%3], rcx
         mov edi, [rsp + 864]
         mov rsi, [r14 + Dsv41RateGroup.%1]
@@ -1702,7 +2063,8 @@ dsv41_weights_load:
         mov eax, [r14 + Dsv41RateGroup.%2]
         add rax, WL_ALIGN_TENSOR - 1
         and rax, -WL_ALIGN_TENSOR
-        add [rsp + 840], rax
+        mov r9, [rsp + 888]
+        add [r9], rax
     %%skip:
     %endmacro
 
@@ -1723,6 +2085,21 @@ dsv41_weights_load:
 .us_nx:
     inc r15d
     jmp .us_lp
+
+.us_all_done:
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .step_mtp
+    cmp qword [rbx + Dsv41Weights.resident_scales_c1_bytes], 0
+    je .step_mtp
+    mov edi, 1
+    call kfd_set_device
+    sfence
+    call kfd_hdp_flush
+    xor edi, edi
+    call kfd_set_device
+%endif
+    jmp .step_mtp
 
 .close_s_err:
     mov eax, DSV41_SYS_close
@@ -1984,6 +2361,8 @@ dsv41_weights_load:
     mov [rbx + Dsv41Weights.resident_mtp_experts_va], rax
     mov [rbx + Dsv41Weights.resident_mtp_experts_bytes], r14
     mov [rsp + 840], rax            ; scale cursor
+    lea r9, [rsp + 840]
+    mov [rsp + 888], r9             ; UPLOAD_SCALE cursor ptr -> Card 0 scale cursor
 
     xor r15d, r15d                  ; S = 0..2
 .ume_lp:
@@ -2153,7 +2532,30 @@ dsv41_weights_load:
     cmp edx, DSV41_BUCKET_CEIL_1
     jbe .cls_bset
     mov r9d, 2                      ; b = 2
+    cmp edx, DSV41_BUCKET_CEIL_2
+    jbe .cls_bset
+    mov r9d, 3                      ; b = 3
+    cmp edx, DSV41_BUCKET_CEIL_3
+    jbe .cls_bset
+    mov r9d, 4                      ; b = 4
+    cmp edx, DSV41_BUCKET_CEIL_4
+    jbe .cls_bset
+    mov r9d, 5                      ; b = 5
+    cmp edx, DSV41_BUCKET_CEIL_5
+    jbe .cls_bset
+    mov r9d, 6                      ; b = 6
+    cmp edx, DSV41_BUCKET_CEIL_6
+    jbe .cls_bset
+    mov r9d, 7                      ; b = 7
 .cls_bset:
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .cls_bset_ok
+    cmp r15d, [rbx + Dsv41Weights.split_layer]
+    jb .cls_bset_ok
+    add r9d, DSV41_N_SIZE_CLASSES   ; L20..39 -> buckets 8..15 (Card 1)
+.cls_bset_ok:
+%endif
     mov r10d, [rbx + Dsv41Weights.bucket_n_recs + r9*4]
     mov [rbx + Dsv41Weights.rec_bucket + rax], r9b
     mov [rbx + Dsv41Weights.rec_local_id + rax*2], r10w
@@ -2188,25 +2590,10 @@ dsv41_weights_load:
     jz .step_engram
     mov [rbx + Dsv41Weights.slot_bytes], r14
 
-    ; Split Pool B budget proportionally across active size buckets
-    mov rsi, [r12 + Dsv41LoadCfg.pool_b_bytes]
-    test rsi, rsi
-    jnz .have_pb
-    mov rsi, WL_DEFAULT_POOL_B
-.have_pb:
-    xor r8d, r8d
-    cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_RAM_TO_VRAM
-    sete r8b
-    mov rdi, rbx
-    lea rdx, [rbx + Dsv41Weights.bucket_pool_b_slots]
-    lea rcx, [rbx + Dsv41Weights.bucket_pool_b_bytes]
-    call wl_split_budget
-    mov [rbx + Dsv41Weights.pool_b_bytes], rax
-    mov [rbx + Dsv41Weights.pool_b_slots], edx
-
-    ; Split Pool A VRAM budget when not in Unified mode
+    ; Split Pool A VRAM budget FIRST when not in Unified mode, so Pool B
+    ; allocates proportionally to ACTUAL remaining uncached experts!
     cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_SSD_TO_UNIFIED
-    je .alloc_pools
+    je .split_pb
     mov rsi, [r12 + Dsv41LoadCfg.pool_a_bytes]
     test rsi, rsi
     jnz .have_pa
@@ -2216,17 +2603,73 @@ dsv41_weights_load:
     lea rdx, [rbx + Dsv41Weights.bucket_pool_a_slots]
     lea rcx, [rbx + Dsv41Weights.bucket_pool_a_bytes]
     xor r8d, r8d
+    mov r9d, (DSV41_N_SIZE_CLASSES << 16) | 0
     call wl_split_budget
     mov [rbx + Dsv41Weights.pool_a_bytes], rax
     mov [rbx + Dsv41Weights.pool_a_slots], edx
 
+%ifndef GFX1151
+    ; In --pp2 mode, split Card 1 Pool A VRAM budget across buckets 8..15
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .split_pb
+    mov rsi, [r12 + Dsv41LoadCfg.pool_a1_bytes]
+    test rsi, rsi
+    jnz .have_pa1
+    mov rsi, 29 * 1024 * 1024 * 1024
+.have_pa1:
+    mov rdi, rbx
+    lea rdx, [rbx + Dsv41Weights.bucket_pool_a_slots]
+    lea rcx, [rbx + Dsv41Weights.bucket_pool_a_bytes]
+    xor r8d, r8d
+    mov r9d, (DSV41_N_BUCKETS << 16) | DSV41_N_SIZE_CLASSES
+    call wl_split_budget
+    mov [rbx + Dsv41Weights.pool_a1_bytes], rax
+    mov [rbx + Dsv41Weights.pool_a1_slots], edx
+%endif
+
+.split_pb:
+    ; Split Pool B budget across active buckets (0..15):
+    ;   Mode 1 (RAM_TO_VRAM): full (r8d=1)
+    ;   Mode 2 (SSD_TO_RAM_TO_VRAM): exclusive of Pool A (r8d=2)
+    ;   Mode 3 (SSD_TO_UNIFIED): proportional to n_recs (r8d=0)
+    mov rsi, [r12 + Dsv41LoadCfg.pool_b_bytes]
+    test rsi, rsi
+    jnz .have_pb
+    mov rsi, WL_DEFAULT_POOL_B
+.have_pb:
+    xor r8d, r8d
+    cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_RAM_TO_VRAM
+    je .pb_m1
+    cmp dword [rbx + Dsv41Weights.ws_mode], WS_MODE_SSD_TO_RAM_TO_VRAM
+    jne .pb_m_go
+    mov r8d, 2
+    jmp .pb_m_go
+.pb_m1:
+    mov r8d, 1
+.pb_m_go:
+    mov rdi, rbx
+    lea rdx, [rbx + Dsv41Weights.bucket_pool_b_slots]
+    lea rcx, [rbx + Dsv41Weights.bucket_pool_b_bytes]
+    mov r9d, (DSV41_N_BUCKETS << 16) | 0
+    call wl_split_budget
+    mov [rbx + Dsv41Weights.pool_b_bytes], rax
+    mov [rbx + Dsv41Weights.pool_b_slots], edx
+
 .alloc_pools:
-    ; Allocate one contiguous Pool B arena and slice 4 KiB-aligned sub-arenas per bucket
+    ; Allocate one contiguous Pool B arena (shared across BOTH GPUs when --pp2!)
     mov rdi, [rbx + Dsv41Weights.pool_b_bytes]
     test rdi, rdi
     jz .err_kfd
-    mov esi, WL_KFD_GTT_CACHED
+    mov esi, WL_KFD_GTT_POOL_B
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .alloc_pb_priv
+    call wl_alloc_contig_shared
+    jmp .alloc_pb_chk
+.alloc_pb_priv:
+%endif
     call wl_alloc_contig
+.alloc_pb_chk:
     test rax, rax
     jz .err_kfd
     mov [rbx + Dsv41Weights.pool_b_va], rax
@@ -2331,7 +2774,7 @@ dsv41_weights_load:
 
 .alloc_pa:
     cmp qword [rbx + Dsv41Weights.pool_a_bytes], 0
-    je .alloc_ptrtbl
+    je .alloc_pa1
     mov rdi, [rbx + Dsv41Weights.pool_a_bytes]
     mov esi, WL_KFD_VRAM
     call wl_alloc_contig
@@ -2341,8 +2784,8 @@ dsv41_weights_load:
     mov rcx, rax
     xor r8d, r8d
 .slice_pa:
-    cmp r8d, DSV41_N_BUCKETS
-    jae .alloc_ptrtbl
+    cmp r8d, DSV41_N_SIZE_CLASSES
+    jae .alloc_pa1
     mov rdx, [rbx + Dsv41Weights.bucket_pool_a_bytes + r8*8]
     test rdx, rdx
     jz .spa_nx
@@ -2352,22 +2795,67 @@ dsv41_weights_load:
     inc r8d
     jmp .slice_pa
 
+.alloc_pa1:
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .alloc_ptrtbl
+    cmp qword [rbx + Dsv41Weights.pool_a1_bytes], 0
+    je .alloc_ptrtbl
+    mov edi, 1
+    call kfd_set_device
+    mov rdi, [rbx + Dsv41Weights.pool_a1_bytes]
+    mov esi, WL_KFD_VRAM
+    call wl_alloc_contig
+    mov r14, rax
+    xor edi, edi
+    call kfd_set_device
+    test r14, r14
+    jz .err_kfd
+    mov [rbx + Dsv41Weights.pool_a1_va], r14
+    mov rcx, r14
+    mov r8d, DSV41_N_SIZE_CLASSES
+.slice_pa1:
+    cmp r8d, DSV41_N_BUCKETS
+    jae .pa1_sum
+    mov rdx, [rbx + Dsv41Weights.bucket_pool_a_bytes + r8*8]
+    test rdx, rdx
+    jz .spa1_nx
+    mov [rbx + Dsv41Weights.bucket_pool_a_va + r8*8], rcx
+    add rcx, rdx
+.spa1_nx:
+    inc r8d
+    jmp .slice_pa1
+.pa1_sum:
+    mov rax, [rbx + Dsv41Weights.pool_a1_bytes]
+    add [rbx + Dsv41Weights.pool_a_bytes], rax
+    mov eax, [rbx + Dsv41Weights.pool_a1_slots]
+    add [rbx + Dsv41Weights.pool_a_slots], eax
+%endif
+
 .alloc_ptrtbl:
-    ; Allocate GPU-visible u64[15360] live VA pointer table (120 KiB)
+    ; Allocate GPU-visible u64[15360] live VA pointer table (120 KiB, shared if --pp2)
     mov rdi, DSV41_TOTAL_RECS * 8
     mov esi, WL_KFD_GTT_CACHED
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .pt_priv
+    call kfd_alloc_shared
+    jmp .pt_chk
+.pt_priv:
+%endif
     call kfd_alloc
+.pt_chk:
     test rax, rax
     jz .err_kfd
     mov [rbx + Dsv41Weights.ptr_table_gpu], rax
 
     ; Compute combined WsEngine metadata arena across active buckets
     xor r14d, r14d                  ; total_meta_bytes
-    xor r15d, r15d                  ; b = 0..2
+    xor r15d, r15d                  ; b = 0..DSV41_N_BUCKETS-1
 .meta_lp:
     cmp r15d, DSV41_N_BUCKETS
     jae .meta_alloc
-    mov qword [rsp + 928 + r15*8], 0
+    mov qword [rsp + 1032 + r15*8], 0
     mov edi, [rbx + Dsv41Weights.bucket_n_recs + r15*4]
     test edi, edi
     jz .meta_nx
@@ -2376,7 +2864,7 @@ dsv41_weights_load:
     call ws_meta_size
     add rax, 4095
     and rax, -4096
-    mov [rsp + 928 + r15*8], rax
+    mov [rsp + 1032 + r15*8], rax
     add r14, rax
 .meta_nx:
     inc r15d
@@ -2395,12 +2883,12 @@ dsv41_weights_load:
     cmp rax, -4095
     jae .err_mmap
     mov [rbx + Dsv41Weights.ws_meta_mem], rax
-    mov [rsp + 952], rax            ; meta_cursor
+    mov [rsp + 1160], rax           ; meta_cursor
 
     ; Initialize one WsEngine per active size bucket
-    mov qword [rsp + 960], 0        ; b = 0..2
+    mov qword [rsp + 1168], 0       ; b = 0..DSV41_N_BUCKETS-1
 .ws_init_lp:
-    mov r15, [rsp + 960]
+    mov r15, [rsp + 1168]
     cmp r15d, DSV41_N_BUCKETS
     jae .ws_init_done
     mov eax, [rbx + Dsv41Weights.bucket_n_recs + r15*4]
@@ -2434,14 +2922,22 @@ dsv41_weights_load:
     mov [rsp + 656 + WsConfig.n_vram_slots], eax
     mov rax, [rbx + Dsv41Weights.bucket_pool_a_va + r15*8]
     mov [rsp + 656 + WsConfig.vram_arena_gpu], rax
-    mov rax, [rsp + 952]
+    mov rax, [rsp + 1160]
     mov [rsp + 656 + WsConfig.meta_mem], rax
-    mov rcx, [rsp + 928 + r15*8]
+    mov rcx, [rsp + 1032 + r15*8]
     mov [rsp + 656 + WsConfig.meta_bytes], rcx
     add rax, rcx
-    mov [rsp + 952], rax
+    mov [rsp + 1160], rax
     mov qword [rsp + 656 + WsConfig.ptr_table_gpu], 0
     mov rax, [r12 + Dsv41LoadCfg.copy_ctx]
+%ifndef GFX1151
+    cmp dword [rbx + Dsv41Weights.pp2], 0
+    je .ws_cc_ok
+    cmp r15d, DSV41_N_SIZE_CLASSES
+    jb .ws_cc_ok
+    mov rax, [r12 + Dsv41LoadCfg.copy_ctx_c1]
+.ws_cc_ok:
+%endif
     mov [rsp + 656 + WsConfig.copy_ctx], rax
     mov rax, [r12 + Dsv41LoadCfg.copy_submit]
     mov [rsp + 656 + WsConfig.copy_submit], rax
@@ -2474,16 +2970,17 @@ dsv41_weights_load:
     js .err_ws
 
 .ws_init_nx:
-    inc qword [rsp + 960]
+    inc qword [rsp + 1168]
     jmp .ws_init_lp
 
 .ws_init_done:
     mov dword [rbx + Dsv41Weights.ws_active], 1
 
     ; Register every loaded expert into its assigned size bucket (and preload in Mode 1)
-    mov qword [rsp + 904], 0        ; preload_slot[0]
-    mov qword [rsp + 912], 0        ; preload_slot[1]
-    mov qword [rsp + 920], 0        ; preload_slot[2]
+    lea rdi, [rsp + 904]
+    xor eax, eax
+    mov ecx, DSV41_N_BUCKETS
+    rep stosq
     xor r15d, r15d                  ; L = 0..39
 .reg_l:
     cmp r15d, DSV41_N_LAYERS
@@ -2839,7 +3336,7 @@ dsv41_weights_load:
     mov [rbx + Dsv41Weights.last_err], r15d
     mov eax, r15d
 .ret:
-    add rsp, 1080
+    add rsp, 1280
     pop r15
     pop r14
     pop r13
@@ -2993,12 +3490,15 @@ dsv41_weights_print_summary:
     lea rdi, [s_sum_nl]
     call wl_print_str
 
-    ; Line 2: resident GiB (globals + trunks + suh/svh scales)
+    ; Line 2: resident GiB (globals + trunks + suh/svh scales across cards)
     lea rdi, [s_sum_res]
     call wl_print_str
     mov rax, [rbx + Dsv41Weights.resident_globals_bytes]
     add rax, [rbx + Dsv41Weights.resident_trunk_bytes]
+    add rax, [rbx + Dsv41Weights.resident_trunk_c1_bytes]
+    add rax, [rbx + Dsv41Weights.resident_pp2_l20_bytes]
     add rax, [rbx + Dsv41Weights.resident_scales_bytes]
+    add rax, [rbx + Dsv41Weights.resident_scales_c1_bytes]
     imul rax, rax, 100
     add rax, (1 << 29)
     shr rax, 30
@@ -3017,6 +3517,8 @@ dsv41_weights_print_summary:
     lea rdi, [s_sum_res_t]
     call wl_print_str
     mov rax, [rbx + Dsv41Weights.resident_trunk_bytes]
+    add rax, [rbx + Dsv41Weights.resident_trunk_c1_bytes]
+    add rax, [rbx + Dsv41Weights.resident_pp2_l20_bytes]
     imul rax, rax, 100
     add rax, (1 << 29)
     shr rax, 30
@@ -3032,6 +3534,7 @@ dsv41_weights_print_summary:
     lea rdi, [s_sum_res_s]
     call wl_print_str
     mov rax, [rbx + Dsv41Weights.resident_scales_bytes]
+    add rax, [rbx + Dsv41Weights.resident_scales_c1_bytes]
     imul rax, rax, 100
     add rax, (1 << 19)
     shr rax, 20
@@ -3086,6 +3589,9 @@ dsv41_weights_print_summary:
 .sum_b_lp:
     cmp r12d, DSV41_N_BUCKETS
     jae .sum_b_nl
+    mov eax, [rbx + Dsv41Weights.bucket_active_mask]
+    bt eax, r12d
+    jnc .sum_b_nx
     lea rdi, [s_sum_b_pfx]
     call wl_print_str
     mov edi, r12d
@@ -3115,6 +3621,7 @@ dsv41_weights_print_summary:
 .sum_b_cl:
     lea rdi, [s_sum_b_rp]
     call wl_print_str
+.sum_b_nx:
     inc r12d
     jmp .sum_b_lp
 .sum_b_nl:
@@ -3246,30 +3753,36 @@ dsv41_weights_prefetch_batch:
     push r13
     push r14
     push r15
-    sub rsp, 808
-    ; Stack: [0..767]=b_ids[3][64], [768..779]=b_cnt[3], [784]=flags, [792]=rem, [800]=cur_ids
+    sub rsp, 4200
+    ; Stack: [0..4095]=b_ids[16][64], [4096..4159]=b_cnt[16], [4160]=flags, [4168]=rem, [4176]=cur_ids
     mov rbx, rdi
-    mov [rsp + 800], rsi
-    mov [rsp + 792], rdx
-    mov [rsp + 784], rcx
+    mov [rsp + 4176], rsi
+    mov [rsp + 4168], rdx
+    mov [rsp + 4160], rcx
     test rbx, rbx
     jz .pf_err
     cmp dword [rbx + Dsv41Weights.ws_active], 0
     je .pf_err
 
 .pf_chunk:
-    mov r12, [rsp + 792]
+    mov r12, [rsp + 4168]
     test r12d, r12d
     jz .pf_ok
     mov r13d, WL_BATCH_CHUNK
     cmp r12d, r13d
     cmovb r13d, r12d                ; chunk_cnt
 
-    mov dword [rsp + 768], 0
-    mov dword [rsp + 772], 0
-    mov dword [rsp + 776], 0
+    xor eax, eax
+    mov [rsp + 4096], rax
+    mov [rsp + 4104], rax
+    mov [rsp + 4112], rax
+    mov [rsp + 4120], rax
+    mov [rsp + 4128], rax
+    mov [rsp + 4136], rax
+    mov [rsp + 4144], rax
+    mov [rsp + 4152], rax
 
-    mov r14, [rsp + 800]            ; chunk rec_ids
+    mov r14, [rsp + 4176]           ; chunk rec_ids
     xor ecx, ecx
 .pf_part:
     cmp ecx, r13d
@@ -3281,22 +3794,22 @@ dsv41_weights_prefetch_batch:
     cmp r8d, DSV41_N_BUCKETS
     jae .pf_err
     movzx r9d, word [rbx + Dsv41Weights.rec_local_id + rax*2]
-    mov r10d, [rsp + 768 + r8*4]
+    mov r10d, [rsp + 4096 + r8*4]
     mov r11, r8
     shl r11, 8                      ; b * 256 (64 * 4)
     add r11, rsp
     mov [r11 + r10*4], r9d
     inc r10d
-    mov [rsp + 768 + r8*4], r10d
+    mov [rsp + 4096 + r8*4], r10d
     inc ecx
     jmp .pf_part
 
 .pf_disp:
-    xor r15d, r15d                  ; b = 0..2
+    xor r15d, r15d                  ; b = 0..DSV41_N_BUCKETS-1
 .pf_b_lp:
     cmp r15d, DSV41_N_BUCKETS
     jae .pf_chunk_nx
-    mov edx, [rsp + 768 + r15*4]
+    mov edx, [rsp + 4096 + r15*4]
     test edx, edx
     jz .pf_b_nx
     mov rax, r15
@@ -3305,7 +3818,7 @@ dsv41_weights_prefetch_batch:
     mov rsi, r15
     shl rsi, 8
     add rsi, rsp
-    mov ecx, [rsp + 784]
+    mov ecx, [rsp + 4160]
     call ws_prefetch_batch
     test eax, eax
     js .pf_err
@@ -3315,9 +3828,9 @@ dsv41_weights_prefetch_batch:
 
 .pf_chunk_nx:
     mov eax, r13d
-    sub [rsp + 792], rax
+    sub [rsp + 4168], rax
     shl rax, 2
-    add [rsp + 800], rax
+    add [rsp + 4176], rax
     jmp .pf_chunk
 
 .pf_ok:
@@ -3326,7 +3839,7 @@ dsv41_weights_prefetch_batch:
 .pf_err:
     mov eax, -1
 .pf_ret:
-    add rsp, 808
+    add rsp, 4200
     pop r15
     pop r14
     pop r13
@@ -3348,14 +3861,14 @@ dsv41_weights_resolve_batch:
     push r13
     push r14
     push r15
-    sub rsp, 2088
-    ; Stack: [0..767]=b_ids[3][64], [768..1535]=b_pos[3][64], [1536..2047]=tmp_vas[64],
-    ;        [2048..2059]=b_cnt[3], [2064]=flags, [2072]=rem, [2080]=cur_ids
+    sub rsp, 8808
+    ; Stack: [0..4095]=b_ids[16][64], [4096..8191]=b_pos[16][64], [8192..8703]=tmp_vas[64],
+    ;        [8704..8767]=b_cnt[16], [8768]=flags, [8776]=rem, [8784]=cur_ids
     ;        r12=cur_out_vas
     mov rbx, rdi
-    mov [rsp + 2080], rsi
-    mov [rsp + 2072], rdx
-    mov [rsp + 2064], rcx
+    mov [rsp + 8784], rsi
+    mov [rsp + 8776], rdx
+    mov [rsp + 8768], rcx
     mov r12, r8                     ; out_vas (may be NULL)
     test rbx, rbx
     jz .rs_err
@@ -3363,18 +3876,24 @@ dsv41_weights_resolve_batch:
     je .rs_err
 
 .rs_chunk:
-    mov rax, [rsp + 2072]
+    mov rax, [rsp + 8776]
     test eax, eax
     jz .rs_sync
     mov r13d, WL_BATCH_CHUNK
     cmp eax, r13d
     cmovb r13d, eax                 ; chunk_cnt
 
-    mov dword [rsp + 2048], 0
-    mov dword [rsp + 2052], 0
-    mov dword [rsp + 2056], 0
+    xor eax, eax
+    mov [rsp + 8704], rax
+    mov [rsp + 8712], rax
+    mov [rsp + 8720], rax
+    mov [rsp + 8728], rax
+    mov [rsp + 8736], rax
+    mov [rsp + 8744], rax
+    mov [rsp + 8752], rax
+    mov [rsp + 8760], rax
 
-    mov r14, [rsp + 2080]           ; chunk rec_ids
+    mov r14, [rsp + 8784]           ; chunk rec_ids
     xor ecx, ecx
 .rs_part:
     cmp ecx, r13d
@@ -3386,23 +3905,23 @@ dsv41_weights_resolve_batch:
     cmp r8d, DSV41_N_BUCKETS
     jae .rs_err
     movzx r9d, word [rbx + Dsv41Weights.rec_local_id + rax*2]
-    mov r10d, [rsp + 2048 + r8*4]
+    mov r10d, [rsp + 8704 + r8*4]
     mov r11, r8
     shl r11, 8
     add r11, rsp
     mov [r11 + r10*4], r9d
-    mov [r11 + 768 + r10*4], ecx
+    mov [r11 + 4096 + r10*4], ecx
     inc r10d
-    mov [rsp + 2048 + r8*4], r10d
+    mov [rsp + 8704 + r8*4], r10d
     inc ecx
     jmp .rs_part
 
 .rs_disp:
-    xor r15d, r15d                  ; b = 0..2
+    xor r15d, r15d                  ; b = 0..DSV41_N_BUCKETS-1
 .rs_b_lp:
     cmp r15d, DSV41_N_BUCKETS
     jae .rs_chunk_nx
-    mov edx, [rsp + 2048 + r15*4]
+    mov edx, [rsp + 8704 + r15*4]
     test edx, edx
     jz .rs_b_nx
     mov rax, r15
@@ -3411,25 +3930,25 @@ dsv41_weights_resolve_batch:
     mov rsi, r15
     shl rsi, 8
     add rsi, rsp
-    mov ecx, [rsp + 2064]
-    lea r8, [rsp + 1536]            ; tmp_vas[64]
+    mov ecx, [rsp + 8768]
+    lea r8, [rsp + 8192]            ; tmp_vas[64]
     call ws_wait_batch
     test eax, eax
     js .rs_err
 
     ; Scatter resolved VAs to out_vas[orig_i] and ptr_table_gpu[global_rec_id]
-    mov r8d, [rsp + 2048 + r15*4]   ; n_b
+    mov r8d, [rsp + 8704 + r15*4]   ; n_b
     mov r9, r15
     shl r9, 8
-    lea r9, [rsp + 768 + r9]        ; &b_pos[b][0]
+    lea r9, [rsp + 4096 + r9]       ; &b_pos[b][0]
     mov r10, [rbx + Dsv41Weights.ptr_table_gpu]
-    mov r14, [rsp + 2080]           ; chunk rec_ids
+    mov r14, [rsp + 8784]           ; chunk rec_ids
     xor ecx, ecx
 .rs_scat:
     cmp ecx, r8d
     jae .rs_b_nx
     mov eax, [r9 + rcx*4]           ; orig_i
-    mov rdx, [rsp + 1536 + rcx*8]   ; va
+    mov rdx, [rsp + 8192 + rcx*8]   ; va
     test r12, r12
     jz .rs_pt
     mov [r12 + rax*8], rdx
@@ -3448,10 +3967,10 @@ dsv41_weights_resolve_batch:
 
 .rs_chunk_nx:
     mov eax, r13d
-    sub [rsp + 2072], rax
+    sub [rsp + 8776], rax
     mov rcx, rax
     shl rcx, 2
-    add [rsp + 2080], rcx
+    add [rsp + 8784], rcx
     test r12, r12
     jz .rs_chunk
     shl rax, 3
@@ -3467,7 +3986,7 @@ dsv41_weights_resolve_batch:
 .rs_err:
     mov eax, -1
 .rs_ret:
-    add rsp, 2088
+    add rsp, 8808
     pop r15
     pop r14
     pop r13
@@ -3488,29 +4007,35 @@ dsv41_weights_unpin_batch:
     push r13
     push r14
     push r15
-    sub rsp, 808
-    ; Stack: [0..767]=b_ids[3][64], [768..779]=b_cnt[3], [792]=rem, [800]=cur_ids
+    sub rsp, 4200
+    ; Stack: [0..4095]=b_ids[16][64], [4096..4159]=b_cnt[16], [4168]=rem, [4176]=cur_ids
     mov rbx, rdi
-    mov [rsp + 800], rsi
-    mov [rsp + 792], rdx
+    mov [rsp + 4176], rsi
+    mov [rsp + 4168], rdx
     test rbx, rbx
     jz .up_done
     cmp dword [rbx + Dsv41Weights.ws_active], 0
     je .up_done
 
 .up_chunk:
-    mov r12, [rsp + 792]
+    mov r12, [rsp + 4168]
     test r12d, r12d
     jz .up_done
     mov r13d, WL_BATCH_CHUNK
     cmp r12d, r13d
     cmovb r13d, r12d
 
-    mov dword [rsp + 768], 0
-    mov dword [rsp + 772], 0
-    mov dword [rsp + 776], 0
+    xor eax, eax
+    mov [rsp + 4096], rax
+    mov [rsp + 4104], rax
+    mov [rsp + 4112], rax
+    mov [rsp + 4120], rax
+    mov [rsp + 4128], rax
+    mov [rsp + 4136], rax
+    mov [rsp + 4144], rax
+    mov [rsp + 4152], rax
 
-    mov r14, [rsp + 800]
+    mov r14, [rsp + 4176]
     xor ecx, ecx
 .up_part:
     cmp ecx, r13d
@@ -3522,13 +4047,13 @@ dsv41_weights_unpin_batch:
     cmp r8d, DSV41_N_BUCKETS
     jae .up_pnx
     movzx r9d, word [rbx + Dsv41Weights.rec_local_id + rax*2]
-    mov r10d, [rsp + 768 + r8*4]
+    mov r10d, [rsp + 4096 + r8*4]
     mov r11, r8
     shl r11, 8
     add r11, rsp
     mov [r11 + r10*4], r9d
     inc r10d
-    mov [rsp + 768 + r8*4], r10d
+    mov [rsp + 4096 + r8*4], r10d
 .up_pnx:
     inc ecx
     jmp .up_part
@@ -3538,7 +4063,7 @@ dsv41_weights_unpin_batch:
 .up_b_lp:
     cmp r15d, DSV41_N_BUCKETS
     jae .up_chunk_nx
-    mov edx, [rsp + 768 + r15*4]
+    mov edx, [rsp + 4096 + r15*4]
     test edx, edx
     jz .up_b_nx
     mov rax, r15
@@ -3554,13 +4079,13 @@ dsv41_weights_unpin_batch:
 
 .up_chunk_nx:
     mov eax, r13d
-    sub [rsp + 792], rax
+    sub [rsp + 4168], rax
     shl rax, 2
-    add [rsp + 800], rax
+    add [rsp + 4176], rax
     jmp .up_chunk
 
 .up_done:
-    add rsp, 808
+    add rsp, 4200
     pop r15
     pop r14
     pop r13

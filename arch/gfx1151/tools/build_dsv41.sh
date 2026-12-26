@@ -95,7 +95,7 @@ for k in k_dsv41_embed_q4g64 k_dsv41_hc_pre k_dsv41_hc_pre_matvec \
   build_translated_kblob "$k" "$SRC/kernels_moe/$k.asm" "$SRC/kernels_moe/"
 done
 
-for k in k_dsv41_qk_rope_kv_store k_dsv41_index_score_topk k_dsv41_csa_attn; do
+for k in k_dsv41_qk_rope_kv_store k_dsv41_index_score_topk k_dsv41_csa_attn k_dsv41_csa_split_merge; do
   build_translated_kblob "$k" "$SRC/kernels_attn/$k.asm" "$SRC/kernels_attn/"
 done
 
@@ -114,8 +114,9 @@ for k in k_dsv41_dspark_attn k_dsv41_dspark_markov k_dsv41_dspark_glue; do
   build_translated_kblob "$k" "$SRC/kernels_dspark/$k.asm" "$SRC/kernels_dspark/" "$SRC/kernels_attn/"
 done
 
-# 4 native gfx1151 FP16 WMMA prefill kernels (NOT run through plasm_isa.py)
-for k in k_stq_spec1_n64_wmma_pf k_stq_spec1_n96_wmma_pf k_stq_pair1_wmma_moe_gu k_stq_pair1_wmma_moe_dn; do
+# 8 native gfx1151 WMMA / INT8 prefill kernels (NOT run through plasm_isa.py)
+for k in k_stq_spec1_n64_wmma_pf k_stq_spec1_n96_wmma_pf k_stq_pair1_wmma_moe_gu k_stq_pair1_wmma_moe_dn \
+         k_dsv41_csa_attn_wmma k_dsv41_had128_q8_batch k_stq_dequant_i8 k_dsv41_wmma_i8_gemm; do
   build_native_s_kblob "$k" "$SRC/kernels_pf/gfx1151/$k.s"
 done
 

@@ -541,12 +541,20 @@ endstruc                            ; 64 bytes (0x40)
 %define DSV41_LOAD_NO_MTP           4
 
 ; --- Multi-bucket size-class streaming constants ---
-%define DSV41_N_BUCKETS             3
-%define DSV41_BUCKET_CEIL_0         7004160     ; 6.680 MiB (4 KiB aligned)
-%define DSV41_BUCKET_CEIL_1         8847360     ; 8.438 MiB (4 KiB aligned)
+%define DSV41_N_SIZE_CLASSES        8
+%define DSV41_N_BUCKETS             16          ; 0..7 = Card 0 (or 1-GPU all), 8..15 = Card 1 (--pp2)
+%define DSV41_PP2_SPLIT_LAYER       30          ; Default --pp2 split (L30..39 100% VRAM-resident on Card 1; --pp2-split 20..37)
+%define DSV41_BUCKET_CEIL_0         6635520     ; 6.328 MiB (sum_n=72,  3100 recs)
+%define DSV41_BUCKET_CEIL_1         7004160     ; 6.680 MiB (sum_n=76,  3986 recs)
+%define DSV41_BUCKET_CEIL_2         7372800     ; 7.031 MiB (sum_n=80,   107 recs)
+%define DSV41_BUCKET_CEIL_3         7741440     ; 7.383 MiB (sum_n=84,  1983 recs)
+%define DSV41_BUCKET_CEIL_4         8110080     ; 7.734 MiB (sum_n=88,  3477 recs)
+%define DSV41_BUCKET_CEIL_5         8847360     ; 8.438 MiB (sum_n=92..96, 1841 recs)
+%define DSV41_BUCKET_CEIL_6         10321920    ; 9.844 MiB (sum_n=104..112, 566 recs)
+; Bucket 7: > 10321920                          ; 12.656 MiB (sum_n=144, 300 recs)
 %define DSV41_BUCKET_MIN_SLOTS      16
 %define DSV41_BUCKET_NONE           0xFF
-%define DSV41_DEFAULT_WARM_PCT      95
+%define DSV41_DEFAULT_WARM_PCT      99
 
 ; ============================================================================
 ; Dsv41LoadCfg (96 bytes = 0x60)
@@ -569,7 +577,25 @@ struc Dsv41LoadCfg
     .warm_cache:        resd 1      ; +0x54 0=auto (on unless PLASM_DSV41_NO_WARM=1), 1=on, -1=off
     .warm_pct:          resd 1      ; +0x58 0=default 95, else 1..100
     ._pad_end:          resd 1      ; +0x5C
-endstruc                            ; 96 bytes (0x60)
+    ; Appended 2-GPU pipeline split (--pp2) configuration
+    .pp2:               resd 1      ; +0x60 1 = 2-GPU Layer-20 pipeline split
+    .split_layer:       resd 1      ; +0x64 split layer (default 20)
+    .pool_a1_bytes:     resq 1      ; +0x68 Card 1 Pool A VRAM budget (bytes)
+    .copy_ctx_c1:       resq 1      ; +0x70 Card 1 WsKfdCopy*
+    ._pad_pp2:          resq 1      ; +0x78
+endstruc                            ; 128 bytes (0x80)
+
+; ============================================================================
+; Dsv41Pp2L20 (320 bytes = 0x140) - Card 0 replica of Layer 20 CED compressor
+; ============================================================================
+struc Dsv41Pp2L20
+    .comp_wkv:          resb Dsv41StqLin_size   ; +0x000 (80 B)
+    .idx_wk:            resb Dsv41StqLin_size   ; +0x050 (80 B)
+    .attn_norm:         resb Dsv41DenseRef_size ; +0x0A0 (40 B)
+    .hc_attn_fn:        resb Dsv41DenseRef_size ; +0x0C8 (40 B)
+    .hc_attn_scale:     resb Dsv41DenseRef_size ; +0x0F0 (40 B)
+    .hc_attn_base:      resb Dsv41DenseRef_size ; +0x118 (40 B)
+endstruc                                        ; 320 bytes (0x140)
 
 ; ============================================================================
 ; Dsv41Weights (49280 bytes = 0xC080)
@@ -633,12 +659,26 @@ struc Dsv41Weights
     .rec_bucket:            resb DSV41_TOTAL_RECS    ; +0xC80..+0x487F (15360 B)
     .rec_local_id:          resw DSV41_TOTAL_RECS    ; +0x4880..+0xC07F (30720 B)
     ; Appended DSpark MTP resident weight state (zero offset changes above)
-    .resident_mtp_trunk_va:     resq 1               ; +0xC080
-    .resident_mtp_trunk_bytes:  resq 1               ; +0xC088
-    .resident_mtp_experts_va:   resq 1               ; +0xC090
-    .resident_mtp_experts_bytes:resq 1               ; +0xC098
-    .mtp_loaded:                resd 1               ; +0xC0A0
-    ._pad_mtp:                  resd 1               ; +0xC0A4
-endstruc                            ; 49320 bytes (0xC0A8)
+    .resident_mtp_trunk_va:     resq 1
+    .resident_mtp_trunk_bytes:  resq 1
+    .resident_mtp_experts_va:   resq 1
+    .resident_mtp_experts_bytes:resq 1
+    .mtp_loaded:                resd 1
+    ._pad_mtp:                  resd 1
+    ; Appended 2-GPU --pp2 Card 1 resident weights + Card 0 L20 CED replica
+    .pp2:                       resd 1
+    .split_layer:               resd 1
+    .resident_trunk_c1_va:      resq 1
+    .resident_trunk_c1_bytes:   resq 1
+    .resident_scales_c1_va:     resq 1
+    .resident_scales_c1_bytes:  resq 1
+    .resident_pp2_l20_va:       resq 1
+    .resident_pp2_l20_bytes:    resq 1
+    .pool_a1_va:                resq 1
+    .pool_a1_bytes:             resq 1
+    .pool_a1_slots:             resd 1
+    ._pad_pp2_w:                resd 1
+    .pp2_l20:                   resb Dsv41Pp2L20_size
+endstruc
 
 %endif
