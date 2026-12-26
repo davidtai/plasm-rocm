@@ -6399,6 +6399,8 @@ run_cb_server:
     mov dword [cb_pf_tick],0
     mov dword [cb_pf_rr],0
     mov dword [cb_pf_chunks],0
+    mov dword [cb_df2_nonelig_tick],0
+    mov qword [cb_last_pf],0
 
     ; Announce capabilities: C:<max_total>, S:<max_slots>, READY
     lea rdi,[m_ctx]

@@ -37,6 +37,9 @@ s_env_df_b:     db 'PLASM_DF_B=',0
 s_df_w_name:    db '/dflash2_q8_0.bin',0
 s_df_cb_name:   db '/dflash2_codebooks.bin',0
 m_df_on:        db '[DFlash2] Enabled (GPU drafter + 2-bit exact head_screen)',10,0
+%ifdef SERVE_CB
+m_df_on_cb:     db '[DFlash2] Enabled (GPU drafter + 2-bit exact head_screen, batched per-slot rings)',10,0
+%endif
 m_df_unavail:   db '[DFlash2] Requested but not available (files not readable or VRAM allocation failed): using MTP=3',10,0
 m_df_b_hdr:     db '  DF_B: ',0
 m_df_stats_hdr: db '  DFlash2 steps: ',0
@@ -432,6 +435,12 @@ df_try_init:
 %endif
     mov dword [g_df_enabled],1
     lea rdi,[m_df_on]
+%ifdef SERVE_CB
+    cmp dword [g_df_cb_multi],0
+    je .print_df_on
+    lea rdi,[m_df_on_cb]
+.print_df_on:
+%endif
     call kfd_print_str
     jmp .skip
 .unavail:
