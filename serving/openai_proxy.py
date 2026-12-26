@@ -717,7 +717,7 @@ def _py_request_options(req):
         return err, None, None
     if pt is not None and not isinstance(pt, bool):
         return "preserve_thinking must be a boolean", None, None
-    return None, eff or "off", pt is not False
+    return None, eff or "high", pt is not False
 
 
 def _py_validate_request(req):
@@ -728,7 +728,7 @@ def _py_validate_request(req):
 def request_options(req):
     """(error message or None, reasoning effort, preserve_thinking) for a chat request, resolved once.
 
-    The same rules as the native front (plasm_chat_resolve_options): effort "off" (default), "low", "high",
+    The same rules as the native front (plasm_chat_resolve_options): effort "off", "low", "high" (default),
     "xhigh"; "none" means "off"; top level and chat_template_kwargs must agree; anything else is a 400."""
     if _TC_LIB is None or not isinstance(req, dict):
         return _py_request_options(req)
@@ -3016,7 +3016,7 @@ class BPETokenizer:
                 buf.extend(b)
         return buf.decode("utf-8", errors="replace")
 
-    def render_chat(self, messages, tools=None, add_generation_prompt=True, reasoning_effort="off", extra=None):
+    def render_chat(self, messages, tools=None, add_generation_prompt=True, reasoning_effort="high", extra=None):
         """The chat template over the request (unmodified), as apply_chat_template renders it: the special tokens
         (markup), the template kwargs, the messages, tools and documents. Encode the result with encode_rendered().
 
