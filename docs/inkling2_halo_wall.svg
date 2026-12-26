@@ -1,0 +1,261 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 960" width="1200" height="960" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="gradMain" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="gradSub" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="gradSlate" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="gradSlateDim" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+    <linearGradient id="gradAmber" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="areaMain" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.01"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="960" rx="14" fill="url(#bg)"/>
+  <text x="34" y="40" fill="#f8fafc" font-size="21" font-weight="700">Inkling-2-Mini (UD-Q4_K_M) — Strix Halo (gfx1151) End-to-End Wall Time</text>
+  <text x="34" y="62" fill="#94a3b8" font-size="11.5">AMD Strix Halo 8060S (gfx1151, 40 CU, 128 GiB Unified, 256 GB/s) · Pure-NASM Plasm vs llama-server HIP (DSpark) · Greedy + Card</text>
+  <rect x="34" y="78" width="1132" height="214" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="54" y="102" fill="#f8fafc" font-size="13.5" font-weight="700">Official 16K Standard Cell Wall Time (TTFT + 1024-tok Decode, lower is better)</text>
+  <rect x="860" y="90" width="12" height="12" rx="2" fill="url(#gradMain)"/>
+  <text x="878" y="100" fill="#cbd5e1" font-size="10.5">Prefill (TTFT)</text>
+  <rect x="988" y="90" width="12" height="12" rx="2" fill="url(#gradAmber)"/>
+  <text x="1006" y="100" fill="#cbd5e1" font-size="10.5">Decode (1024 tok)</text>
+  <line x1="385" y1="120" x2="385" y2="264" stroke="#334155" stroke-width="1.5"/>
+  <text x="385.0" y="280" fill="#94a3b8" font-size="10.5" text-anchor="middle">0s</text>
+  <line x1="517.4" y1="120" x2="517.4" y2="264" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="517.4" y="280" fill="#94a3b8" font-size="10.5" text-anchor="middle">15s</text>
+  <line x1="649.7" y1="120" x2="649.7" y2="264" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="649.7" y="280" fill="#94a3b8" font-size="10.5" text-anchor="middle">30s</text>
+  <line x1="782.1" y1="120" x2="782.1" y2="264" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="782.1" y="280" fill="#94a3b8" font-size="10.5" text-anchor="middle">45s</text>
+  <line x1="914.4" y1="120" x2="914.4" y2="264" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="914.4" y="280" fill="#94a3b8" font-size="10.5" text-anchor="middle">60s</text>
+  <text x="373" y="152" fill="#c4b5fd" font-size="12" font-weight="700" text-anchor="end">Plasm DFlash-2 · Greedy</text>
+  <text x="373" y="167" fill="#94a3b8" font-size="9.8" text-anchor="end">1,790 PF · 82.6 DEC</text>
+  <rect x="385" y="138" width="110.6" height="32" rx="4" fill="url(#gradMain)"/>
+  <rect x="495.6" y="138" width="109.3" height="32" rx="4" fill="url(#gradAmber)"/>
+  <text x="440.3" y="158" fill="#0b1020" font-size="10.5" font-weight="700" text-anchor="middle">12.53s</text>
+  <text x="550.2" y="158" fill="#0b1020" font-size="10.5" font-weight="700" text-anchor="middle">12.39s</text>
+  <text x="614.9" y="159" fill="#c4b5fd" font-size="12.5" font-weight="700">24.92 s (-55.8%)</text>
+  <text x="373" y="214" fill="#cbd5e1" font-size="12" font-weight="700" text-anchor="end">llama-server HIP · Greedy</text>
+  <text x="373" y="229" fill="#94a3b8" font-size="9.8" text-anchor="end">634 PF · 48.7 DEC</text>
+  <rect x="385" y="200" width="312.2" height="32" rx="4" fill="url(#gradSlate)"/>
+  <rect x="697.2" y="200" width="185.7" height="32" rx="4" fill="url(#gradAmber)"/>
+  <text x="541.1" y="220" fill="#f8fafc" font-size="10.5" font-weight="700" text-anchor="middle">35.38s</text>
+  <text x="790.0" y="220" fill="#0b1020" font-size="10.5" font-weight="700" text-anchor="middle">21.05s</text>
+  <text x="892.9" y="221" fill="#cbd5e1" font-size="12.5" font-weight="700">56.43 s (baseline)</text>
+  <rect x="34" y="308" width="556" height="320" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="52" y="332" fill="#f8fafc" font-size="13" font-weight="700">1K -&gt; 128K End-to-End Wall Time (s, log-y, lower better)</text>
+  <line x1="52" y1="346" x2="70" y2="346" stroke="#64748b" stroke-width="2.5" stroke-dasharray="5,4"/>
+  <circle cx="61" cy="346" r="3" fill="#64748b"/>
+  <text x="76" y="349" fill="#cbd5e1" font-size="10">llama Card (128K 384s)</text>
+  <line x1="317" y1="346" x2="335" y2="346" stroke="#94a3b8" stroke-width="2.5"/>
+  <circle cx="326" cy="346" r="3" fill="#94a3b8"/>
+  <text x="341" y="349" fill="#cbd5e1" font-size="10">llama Greedy (128K 378s)</text>
+  <line x1="52" y1="362" x2="70" y2="362" stroke="#fbbf24" stroke-width="2.5" stroke-dasharray="5,4"/>
+  <circle cx="61" cy="362" r="3" fill="#fbbf24"/>
+  <text x="76" y="365" fill="#cbd5e1" font-size="10">Plasm Card (128K 123s)</text>
+  <line x1="317" y1="362" x2="335" y2="362" stroke="#a78bfa" stroke-width="2.5"/>
+  <circle cx="326" cy="362" r="3" fill="#a78bfa"/>
+  <text x="341" y="365" fill="#cbd5e1" font-size="10">Plasm Greedy (128K 121s)</text>
+  <line x1="90" y1="584.0" x2="570" y2="584.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="83" y="587.5" fill="#94a3b8" font-size="10" text-anchor="end">10s</text>
+  <line x1="90" y1="525.0" x2="570" y2="525.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="83" y="528.5" fill="#94a3b8" font-size="10" text-anchor="end">30s</text>
+  <line x1="90" y1="460.3" x2="570" y2="460.3" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="83" y="463.8" fill="#94a3b8" font-size="10" text-anchor="end">100s</text>
+  <line x1="90" y1="411.1" x2="570" y2="411.1" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="83" y="414.6" fill="#94a3b8" font-size="10" text-anchor="end">250s</text>
+  <line x1="90" y1="379.5" x2="570" y2="379.5" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="83" y="383.0" fill="#94a3b8" font-size="10" text-anchor="end">450s</text>
+  <line x1="90" y1="596" x2="570" y2="596" stroke="#334155" stroke-width="1.5"/>
+  <text x="108.0" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">1K</text>
+  <text x="171.4" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">2K</text>
+  <text x="234.9" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">4K</text>
+  <text x="298.3" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">8K</text>
+  <text x="361.7" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">16K</text>
+  <text x="425.1" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">32K</text>
+  <text x="488.6" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">64K</text>
+  <text x="552.0" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">128K</text>
+  <polyline fill="none" stroke="#64748b" stroke-width="2.0" stroke-dasharray="5,4" points="108.0,543.3 171.4,535.5 234.9,522.7 298.3,511.1 361.7,497.7 425.1,470.1 488.6,434.6 552.0,388.0"/>
+  <circle cx="108.0" cy="543.3" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="171.4" cy="535.5" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="234.9" cy="522.7" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="298.3" cy="511.1" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="361.7" cy="497.7" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="425.1" cy="470.1" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="488.6" cy="434.6" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="552.0" cy="388.0" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <polyline fill="none" stroke="#94a3b8" stroke-width="2.2" points="108.0,545.4 171.4,544.0 234.9,534.3 298.3,525.3 361.7,504.0 425.1,472.2 488.6,435.6 552.0,388.8"/>
+  <circle cx="108.0" cy="545.4" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="171.4" cy="544.0" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="234.9" cy="534.3" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="298.3" cy="525.3" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="361.7" cy="504.0" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="425.1" cy="472.2" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="488.6" cy="435.6" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="552.0" cy="388.8" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <polyline fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="5,4" points="108.0,577.6 171.4,575.3 234.9,569.1 298.3,559.5 361.7,548.8 425.1,518.0 488.6,486.9 552.0,449.0"/>
+  <circle cx="108.0" cy="577.6" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="171.4" cy="575.3" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="234.9" cy="569.1" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="298.3" cy="559.5" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="361.7" cy="548.8" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="425.1" cy="518.0" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="488.6" cy="486.9" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="552.0" cy="449.0" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <polygon fill="url(#areaMain)" points="108.0,596.0 108.0,575.6 171.4,567.8 234.9,575.8 298.3,560.6 361.7,548.1 425.1,520.7 488.6,491.3 552.0,450.2 552.0,596.0"/>
+  <polyline fill="none" stroke="#a78bfa" stroke-width="2.8" points="108.0,575.6 171.4,567.8 234.9,575.8 298.3,560.6 361.7,548.1 425.1,520.7 488.6,491.3 552.0,450.2"/>
+  <circle cx="108.0" cy="575.6" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="171.4" cy="567.8" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="234.9" cy="575.8" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="298.3" cy="560.6" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="361.7" cy="548.1" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="425.1" cy="520.7" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="488.6" cy="491.3" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="552.0" cy="450.2" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <rect x="610" y="308" width="556" height="320" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="628" y="332" fill="#f8fafc" font-size="13" font-weight="700">16K Concurrency Total Wall Time (N=1..N=16, log-y)</text>
+  <line x1="628" y1="346" x2="646" y2="346" stroke="#64748b" stroke-width="2.5" stroke-dasharray="5,4"/>
+  <circle cx="637" cy="346" r="3" fill="#64748b"/>
+  <text x="652" y="349" fill="#cbd5e1" font-size="10">llama Card (N=16 529s)</text>
+  <line x1="893" y1="346" x2="911" y2="346" stroke="#94a3b8" stroke-width="2.5"/>
+  <circle cx="902" cy="346" r="3" fill="#94a3b8"/>
+  <text x="917" y="349" fill="#cbd5e1" font-size="10">llama Greedy (N=16 505s)</text>
+  <line x1="628" y1="362" x2="646" y2="362" stroke="#fbbf24" stroke-width="2.5" stroke-dasharray="5,4"/>
+  <circle cx="637" cy="362" r="3" fill="#fbbf24"/>
+  <text x="652" y="365" fill="#cbd5e1" font-size="10">Plasm Card (N=16 197s)</text>
+  <line x1="893" y1="362" x2="911" y2="362" stroke="#a78bfa" stroke-width="2.5"/>
+  <circle cx="902" cy="362" r="3" fill="#a78bfa"/>
+  <text x="917" y="365" fill="#cbd5e1" font-size="10">Plasm Greedy (N=16 184s)</text>
+  <line x1="666" y1="596.0" x2="1146" y2="596.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="659" y="599.5" fill="#94a3b8" font-size="10" text-anchor="end">10s</text>
+  <line x1="666" y1="538.1" x2="1146" y2="538.1" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="659" y="541.6" fill="#94a3b8" font-size="10" text-anchor="end">30s</text>
+  <line x1="666" y1="474.6" x2="1146" y2="474.6" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="659" y="478.1" fill="#94a3b8" font-size="10" text-anchor="end">100s</text>
+  <line x1="666" y1="416.7" x2="1146" y2="416.7" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="659" y="420.2" fill="#94a3b8" font-size="10" text-anchor="end">300s</text>
+  <line x1="666" y1="380.2" x2="1146" y2="380.2" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="659" y="383.7" fill="#94a3b8" font-size="10" text-anchor="end">600s</text>
+  <line x1="666" y1="596" x2="1146" y2="596" stroke="#334155" stroke-width="1.5"/>
+  <text x="694.0" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=1</text>
+  <text x="800.0" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=2</text>
+  <text x="906.0" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=4</text>
+  <text x="1012.0" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=8</text>
+  <text x="1118.0" y="613.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=16</text>
+  <polyline fill="none" stroke="#64748b" stroke-width="2.0" stroke-dasharray="5,4" points="694.0,522.9 800.0,490.5 906.0,454.2 1012.0,420.7 1118.0,386.8"/>
+  <circle cx="694.0" cy="522.9" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="800.0" cy="490.5" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="906.0" cy="454.2" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1012.0" cy="420.7" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1118.0" cy="386.8" r="3.3" fill="#64748b" stroke="#0b1020" stroke-width="1.2"/>
+  <polyline fill="none" stroke="#94a3b8" stroke-width="2.2" points="694.0,528.5 800.0,493.7 906.0,457.3 1012.0,423.7 1118.0,389.3"/>
+  <circle cx="694.0" cy="528.5" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="800.0" cy="493.7" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="906.0" cy="457.3" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1012.0" cy="423.7" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1118.0" cy="389.3" r="3.3" fill="#94a3b8" stroke="#0b1020" stroke-width="1.2"/>
+  <polyline fill="none" stroke="#fbbf24" stroke-width="2.4" stroke-dasharray="5,4" points="694.0,576.1 800.0,539.0 906.0,506.0 1012.0,473.5 1118.0,438.8"/>
+  <circle cx="694.0" cy="576.1" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="800.0" cy="539.0" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="906.0" cy="506.0" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1012.0" cy="473.5" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1118.0" cy="438.8" r="3.3" fill="#fbbf24" stroke="#0b1020" stroke-width="1.2"/>
+  <polygon fill="url(#areaMain)" points="694.0,596.0 694.0,574.9 800.0,541.7 906.0,508.5 1012.0,476.9 1118.0,442.4 1118.0,596.0"/>
+  <polyline fill="none" stroke="#a78bfa" stroke-width="2.8" points="694.0,574.9 800.0,541.7 906.0,508.5 1012.0,476.9 1118.0,442.4"/>
+  <circle cx="694.0" cy="574.9" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="800.0" cy="541.7" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="906.0" cy="508.5" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1012.0" cy="476.9" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <circle cx="1118.0" cy="442.4" r="3.3" fill="#a78bfa" stroke="#0b1020" stroke-width="1.2"/>
+  <rect x="34" y="644" width="1132" height="288" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="54" y="668" fill="#f8fafc" font-size="13" font-weight="700">Official 16K Standard Cell (A B B A A B, p01/p14/p21, max_tokens=1024, Greedy &amp; Card)</text>
+  <text x="54" y="692" fill="#94a3b8" font-size="10.5" font-weight="700" text-anchor="start">Arm / Prompt</text>
+  <text x="430" y="692" fill="#94a3b8" font-size="10.5" font-weight="700" text-anchor="end">Prefill tok/s</text>
+  <text x="560" y="692" fill="#94a3b8" font-size="10.5" font-weight="700" text-anchor="end">Decode tok/s</text>
+  <text x="652" y="692" fill="#94a3b8" font-size="10.5" font-weight="700" text-anchor="end">TTFT (s)</text>
+  <text x="816" y="692" fill="#94a3b8" font-size="10.5" font-weight="700" text-anchor="end">Wall (s)</text>
+  <text x="930" y="692" fill="#94a3b8" font-size="10.5" font-weight="700" text-anchor="end">Spec Hit %</text>
+  <text x="1038" y="692" fill="#94a3b8" font-size="10.5" font-weight="700" text-anchor="end">tok/rnd</text>
+  <text x="1146" y="692" fill="#94a3b8" font-size="10.5" font-weight="700" text-anchor="end">Peak GiB</text>
+  <line x1="54" y1="700" x2="1146" y2="700" stroke="#334155" stroke-width="1"/>
+  <rect x="46" y="707" width="1108" height="22" rx="4" fill="#1e293b"/>
+  <text x="54" y="722" fill="#c4b5fd" font-size="10.8" font-weight="700" text-anchor="start">Plasm DFlash-2 · Greedy (p01/p14/p21)</text>
+  <text x="430" y="722" fill="#c4b5fd" font-size="10.8" font-weight="700" text-anchor="end">1,789.8</text>
+  <text x="560" y="722" fill="#c4b5fd" font-size="10.8" font-weight="700" text-anchor="end">82.57</text>
+  <text x="652" y="722" fill="#c4b5fd" font-size="10.8" font-weight="700" text-anchor="end">12.53</text>
+  <text x="816" y="722" fill="#c4b5fd" font-size="10.8" font-weight="700" text-anchor="end">24.92</text>
+  <text x="930" y="722" fill="#c4b5fd" font-size="10.8" font-weight="700" text-anchor="end">63.4</text>
+  <text x="1038" y="722" fill="#c4b5fd" font-size="10.8" font-weight="700" text-anchor="end">4.07</text>
+  <text x="1146" y="722" fill="#c4b5fd" font-size="10.8" font-weight="700" text-anchor="end">39.8</text>
+  <text x="54" y="748" fill="#93c5fd" font-size="10.8" font-weight="400" text-anchor="start">Plasm DSpark · Greedy (p01/p14/p21)</text>
+  <text x="430" y="748" fill="#93c5fd" font-size="10.8" font-weight="400" text-anchor="end">1,784.1</text>
+  <text x="560" y="748" fill="#93c5fd" font-size="10.8" font-weight="400" text-anchor="end">69.55</text>
+  <text x="652" y="748" fill="#93c5fd" font-size="10.8" font-weight="400" text-anchor="end">12.57</text>
+  <text x="816" y="748" fill="#93c5fd" font-size="10.8" font-weight="400" text-anchor="end">27.38</text>
+  <text x="930" y="748" fill="#93c5fd" font-size="10.8" font-weight="400" text-anchor="end">41.5</text>
+  <text x="1038" y="748" fill="#93c5fd" font-size="10.8" font-weight="400" text-anchor="end">3.91</text>
+  <text x="1146" y="748" fill="#93c5fd" font-size="10.8" font-weight="400" text-anchor="end">40.4</text>
+  <text x="54" y="774" fill="#cbd5e1" font-size="10.8" font-weight="400" text-anchor="start">Plasm Plain · Greedy (p01/p14/p21)</text>
+  <text x="430" y="774" fill="#cbd5e1" font-size="10.8" font-weight="400" text-anchor="end">1,791.7</text>
+  <text x="560" y="774" fill="#cbd5e1" font-size="10.8" font-weight="400" text-anchor="end">42.30</text>
+  <text x="652" y="774" fill="#cbd5e1" font-size="10.8" font-weight="400" text-anchor="end">12.51</text>
+  <text x="816" y="774" fill="#cbd5e1" font-size="10.8" font-weight="400" text-anchor="end">36.70</text>
+  <text x="930" y="774" fill="#cbd5e1" font-size="10.8" font-weight="400" text-anchor="end">-</text>
+  <text x="1038" y="774" fill="#cbd5e1" font-size="10.8" font-weight="400" text-anchor="end">-</text>
+  <text x="1146" y="774" fill="#cbd5e1" font-size="10.8" font-weight="400" text-anchor="end">39.2</text>
+  <text x="54" y="800" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="start">llama-server HIP DSpark · Greedy</text>
+  <text x="430" y="800" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">633.8</text>
+  <text x="560" y="800" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">48.66</text>
+  <text x="652" y="800" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">35.38</text>
+  <text x="816" y="800" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">56.43</text>
+  <text x="930" y="800" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">66.5</text>
+  <text x="1038" y="800" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">2.98</text>
+  <text x="1146" y="800" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">25.9</text>
+  <rect x="46" y="811" width="1108" height="22" rx="4" fill="#1e293b"/>
+  <text x="54" y="826" fill="#fcd34d" font-size="10.8" font-weight="700" text-anchor="start">Plasm DFlash-2 · Card (T=1.0, p=1.0)</text>
+  <text x="430" y="826" fill="#fcd34d" font-size="10.8" font-weight="700" text-anchor="end">1,789.4</text>
+  <text x="560" y="826" fill="#fcd34d" font-size="10.8" font-weight="700" text-anchor="end">78.40</text>
+  <text x="652" y="826" fill="#fcd34d" font-size="10.8" font-weight="700" text-anchor="end">12.53</text>
+  <text x="816" y="826" fill="#fcd34d" font-size="10.8" font-weight="700" text-anchor="end">25.63</text>
+  <text x="930" y="826" fill="#fcd34d" font-size="10.8" font-weight="700" text-anchor="end">73.6</text>
+  <text x="1038" y="826" fill="#fcd34d" font-size="10.8" font-weight="700" text-anchor="end">3.75</text>
+  <text x="1146" y="826" fill="#fcd34d" font-size="10.8" font-weight="700" text-anchor="end">39.8</text>
+  <text x="54" y="852" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="start">llama-server HIP DSpark · Card</text>
+  <text x="430" y="852" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">633.5</text>
+  <text x="560" y="852" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">42.45</text>
+  <text x="652" y="852" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">35.39</text>
+  <text x="816" y="852" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">59.60</text>
+  <text x="930" y="852" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">57.1</text>
+  <text x="1038" y="852" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">2.70</text>
+  <text x="1146" y="852" fill="#94a3b8" font-size="10.8" font-weight="400" text-anchor="end">25.9</text>
+  <rect x="46" y="863" width="1108" height="22" rx="4" fill="#1e293b"/>
+  <text x="54" y="878" fill="#34d399" font-size="10.8" font-weight="700" text-anchor="start">Plasm DF2 vs llama HIP (Greedy / Card)</text>
+  <text x="430" y="878" fill="#34d399" font-size="10.8" font-weight="700" text-anchor="end">2.82x</text>
+  <text x="560" y="878" fill="#34d399" font-size="10.8" font-weight="700" text-anchor="end">1.70x / 1.85x</text>
+  <text x="652" y="878" fill="#34d399" font-size="10.8" font-weight="700" text-anchor="end">-64.6%</text>
+  <text x="816" y="878" fill="#34d399" font-size="10.8" font-weight="700" text-anchor="end">-55.8% / -57.0%</text>
+  <text x="930" y="878" fill="#34d399" font-size="10.8" font-weight="700" text-anchor="end">3/3 win</text>
+  <text x="1038" y="878" fill="#34d399" font-size="10.8" font-weight="700" text-anchor="end">+37%</text>
+  <text x="1146" y="878" fill="#34d399" font-size="10.8" font-weight="700" text-anchor="end">136K KV</text>
+  <text x="54" y="914" fill="#64748b" font-size="10.5">Strix Halo 8060S (gfx1151, 128 GiB) · 41 translated + 6 native WMMA · 100% hardening PASS · 24K x 16 CB · 0.4 GB live RSS.</text>
+</svg>
