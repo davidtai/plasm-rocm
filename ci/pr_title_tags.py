@@ -4,8 +4,10 @@
 """Keep a pull request's title tags, labels and assignees in sync with its changed files.
 
 Title: "[arch][area] subject" (AGENTS.md, PR-1). The arch tag is the one arch the PR touches, or
-"all". The area tag is the first area in AREA_ORDER that the PR's code touches; for an engine it is
-the engine folder name. A PR that changes only md files gets "docs".
+"all". The area tag is the area with the most changed lines of code, ties going to the one earlier
+in AREA_ORDER; for an engine it is the folder name of the engine with the most changed lines. An
+area tag a person put in the title stays when the PR touches that area; one the bot wrote is worked
+out again on every run. A PR that changes only md files gets "docs".
 Labels: one per arch touched, plus the shared areas in SHARED_AREAS. Only these labels are added
 or removed; other labels belong to people.
 Assignees: the PR author and every commit author with a GitHub login. Existing assignees stay.
@@ -46,6 +48,7 @@ AREA_LABEL_COLORS = {
     "docs": "0075ca",
 }
 MAX_ASSIGNEES = 10  # GitHub's limit per issue or PR
+MAX_LISTED_FILES = 3000  # GitHub lists at most this many changed files of a PR
 TOP_LEVEL_AREAS = {
     "serving": "serving",
     "toolchain": "toolchain",
@@ -71,7 +74,11 @@ def arch_of(path):
 
 
 def area_of(path):
-    """(area, engine) of a non-doc path. Repo-root files (Makefile, pyproject.toml, ...) count as ci."""
+    """(area, engine) of a non-doc path.
+
+    Repo-root files (Makefile, pyproject.toml, ...) count as ci; a top-level folder with no area of its
+    own counts as tools.
+    """
     parts = path.split("/")
     if parts[0] == "arch" and len(parts) > 2:
         if parts[2] == "engines" and len(parts) > 4:
@@ -81,39 +88,65 @@ def area_of(path):
         return "tools", None
     if len(parts) > 1 and parts[0] in TOP_LEVEL_AREAS:
         return TOP_LEVEL_AREAS[parts[0]], None
-    return "ci", None
+    return ("tools" if len(parts) > 1 else "ci"), None
+
+
+def code_areas(files):
+    """The areas the PR's code files sit in; md files are not code."""
+    return {area_of(f["filename"])[0] for f in files if not is_doc(f["filename"])}
+
+
+def line_counts(files):
+    """(changed lines per area, changed lines per engine) of the PR's code; md files do not count.
+
+    A renamed file counts for the area it moves to. A file in arch/<gfx>/tests/<engine>/ counts for that
+    engine when the PR also changes the engine.
+    """
+    code = [(f, *area_of(f["filename"])) for f in files if not is_doc(f["filename"])]
+    changed_engines = {engine for _, _, engine in code if engine}
+    area_lines = {}
+    engine_lines = {}
+    for f, area, engine in code:
+        parts = f["filename"].split("/")
+        if area == "tests" and parts[0] == "arch" and len(parts) > 4 and parts[3] in changed_engines:
+            area, engine = "engine", parts[3]
+        lines = f.get("changes", 0)
+        area_lines[area] = area_lines.get(area, 0) + lines
+        if engine:
+            engine_lines[engine] = engine_lines.get(engine, 0) + lines
+    return area_lines, engine_lines
 
 
 def compute(files):
     """Tags and labels for a list of {"filename", "previous_filename", "changes"} dicts.
 
-    A renamed file counts for the arch it leaves and the arch it enters, but its area is the one
-    it moves to. Returns (arch_tag, area_tag, labels): labels is a sorted list.
+    A renamed file counts for the arch it leaves and the arch it enters.
+    Returns (arch_tag, area_tag, labels): labels is a sorted list.
     """
     paths = [p for f in files for p in (f["filename"], f.get("previous_filename")) if p]
     arches = sorted({a for a in map(arch_of, paths) if a})
     arch_tag = arches[0] if len(arches) == 1 else "all"
 
-    code = [f for f in files if not is_doc(f["filename"])]
-    areas = set()
-    engine_lines = {}
-    for f in code:
-        area, engine = area_of(f["filename"])
-        areas.add(area)
-        if engine:
-            engine_lines[engine] = engine_lines.get(engine, 0) + max(f.get("changes", 0), 1)
-
-    if not code:
+    area_lines, engine_lines = line_counts(files)
+    if not area_lines:
         area_tag = "docs"
     else:
-        area_tag = next(a for a in AREA_ORDER if a in areas)
+        area_tag = min(area_lines, key=lambda a: (-area_lines[a], AREA_ORDER.index(a)))
         if area_tag == "engine":
             area_tag = min(engine_lines, key=lambda e: (-engine_lines[e], e))
 
-    labels = set(arches) | {a for a in SHARED_AREAS if a in areas}
-    if not code:
+    labels = set(arches) | {a for a in SHARED_AREAS if a in code_areas(files)}
+    if not area_lines:
         labels.add("docs")
     return arch_tag, area_tag, sorted(labels)
+
+
+def touched_areas(files):
+    """Every area tag the PR can carry: the areas and engines its code touches, and docs if it changes md."""
+    touched = (code_areas(files) - {"engine"}) | {e.lower() for e in line_counts(files)[1]}
+    if any(is_doc(f["filename"]) for f in files):
+        touched.add("docs")
+    return touched
 
 
 def is_managed_tag(text, engines):
@@ -121,8 +154,35 @@ def is_managed_tag(text, engines):
     return bool(ARCH_RE.match(word)) or word == "all" or word in AREA_ORDER or word in engines
 
 
-def retitle(title, arch_tag, area_tag, engines):
-    """Replace the leading managed tags of `title` with "[arch][area]". Other leading tags stay."""
+def title_area(title, engines):
+    """The first leading area tag of `title`, lowercased, or None. Arch tags and "all" are not area tags."""
+    rest = title
+    while match := LEADING_TAG_RE.match(rest):
+        tag = match.group(1).strip().lower()
+        if is_managed_tag(tag, engines) and not ARCH_RE.match(tag) and tag != "all":
+            return tag
+        rest = rest[match.end() :]
+    return None
+
+
+def area_set_by_person(renames, engines):
+    """Whether a person, not a bot, chose the area tag the title has now.
+
+    `renames` are the PR's title changes, oldest first, as {"from", "to", "actor"} dicts. The newest one
+    that changed the area tag tells who chose it; with none, the tag came with the opening title.
+    """
+    for rename in reversed(renames):
+        if title_area(rename["from"], engines) != title_area(rename["to"], engines):
+            return not is_bot(rename.get("actor"))
+    return True
+
+
+def retitle(title, arch_tag, area_tag, engines, kept_areas):
+    """Replace the leading managed tags of `title` with "[arch][area]". Other leading tags stay.
+
+    The title's own area tag replaces `area_tag` when it is in `kept_areas`.
+    """
+    own_area = title_area(title, engines)
     rest = title
     kept = []
     while match := LEADING_TAG_RE.match(rest):
@@ -130,7 +190,8 @@ def retitle(title, arch_tag, area_tag, engines):
             kept.append(f"[{match.group(1)}]")
         rest = rest[match.end() :]
     subject = " ".join([*kept, rest.strip()]).strip()
-    return f"[{arch_tag}][{area_tag}] {subject}".strip()
+    area = own_area if own_area in kept_areas else area_tag
+    return f"[{arch_tag}][{area}] {subject}".strip()
 
 
 def is_managed_label(name):
@@ -209,13 +270,21 @@ def main():
     base = f"repos/{repo}"
 
     files = gh_list(f"{base}/pulls/{number}/files", "filename, previous_filename, changes")
-    if len(files) != pr["changed_files"]:
+    if len(files) != min(pr["changed_files"], MAX_LISTED_FILES):
         sys.exit(f"Incomplete file list: {len(files)} of {pr['changed_files']}")
+    if len(files) < pr["changed_files"]:
+        print(f"GitHub lists {len(files)} of the {pr['changed_files']} changed files; tagging from those.")
     commits = gh_list(f"{base}/pulls/{number}/commits", "author")
 
     arch_tag, area_tag, labels = compute(files)
     engines = engine_names(".") | {e for f in files for e in [area_of(f["filename"])[1]] if e}
-    title = retitle(pr["title"], arch_tag, area_tag, engines)
+    events = gh_list(f"{base}/issues/{number}/events", "event, rename, actor")
+    renames = [{**e["rename"], "actor": e["actor"]} for e in events if e["event"] == "renamed"]
+    if event.get("action") == "edited" and "title" in event.get("changes", {}):
+        # The edit that started this run is the newest rename, whether or not the events list has it.
+        renames.append({"from": event["changes"]["title"]["from"], "to": pr["title"], "actor": event.get("sender")})
+    kept_areas = touched_areas(files) if area_set_by_person(renames, engines) else set()
+    title = retitle(pr["title"], arch_tag, area_tag, engines, kept_areas)
     if title != pr["title"]:
         print(f"Title: {pr['title']!r} -> {title!r}")
         gh("-X", "PATCH", f"{base}/pulls/{number}", "-f", f"title={title}")

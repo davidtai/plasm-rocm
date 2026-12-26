@@ -26,6 +26,9 @@ default rel
 %endif
 
 %ifdef SERVE_CB
+%if Q4_MAX_SLOTS < 1
+%error "SERVE_CB needs at least one slot"
+%endif
 %ifdef SERVE_STDIN
 %error "SERVE_CB and SERVE_STDIN are mutually exclusive"
 %endif
@@ -107,6 +110,9 @@ extern g_tok_im_end
 %include "prefill_qwen4.inc"
 extern qwen4_prefill_alloc
 extern qwen4_prefill_chunk
+%ifdef CB_PREFIX_CACHE
+extern qwen4_prefill_head
+%endif
 global g_state, g_code_vram, g_arena, g_ka_ptr, g_gdn_cur, g_conv_cur, g_ple_cur
 %ifdef PF_QSA
 global g_ctx
@@ -146,6 +152,7 @@ m_tok:          db 'T:',0
 %ifdef SERVE_CB
 m_slots:        db 'S:',0
 m_done:         db 'D:',0
+m_cached:       db 'P:',0
 m_mtp_stat:     db 'M:',0
 m_df_stat:      db 'F:',0
 m_colon:        db ':',0
@@ -330,7 +337,7 @@ cb_bonus_tok:   resd 1          ; verified/sampled bonus token for Pass 1.5 / Pa
 alignb 16
 cb_slots:       resb (Q4_MAX_SLOTS * CBSlot_size)
 cb_tok_hist:    resd (Q4_MAX_SLOTS * Q4_MAX_SEQ)
-g_cb_state_bo:  resq 1          ; Q4_MAX_SLOTS * 64 MiB GDN+Conv+PLE home buffers
+cb_use_clock:   resq 1
 g_cb_h_mtp_bo:  resq 1          ; Q4_MAX_SLOTS * 32 KiB saved post-L39 h_mtp buffers
 %ifndef QSA_CTX
 g_cb_kv_bo:     resq 1          ; Q4_MAX_SLOTS * 88 MiB dense KV caches
@@ -5246,11 +5253,17 @@ cb_print_hex32:
 
 ; cb_emit_tok(edi = req_id, esi = tok_id) -> "T:<hex8>:<hex8>\n"
 cb_emit_tok:
+    lea rax,[m_tok]
+    jmp cb_emit_pair
+
+cb_emit_cached:
+    lea rax,[m_cached]
+cb_emit_pair:
     push r12
     push r13
     mov r12d,edi
     mov r13d,esi
-    lea rdi,[m_tok]
+    mov rdi,rax
     call kfd_print_str
     mov edi,r12d
     call cb_print_hex32
@@ -5326,25 +5339,17 @@ cb_emit_df:
     pop r12
     ret
 
+cb_finish_slot:
+    mov dword [rbp+CBSlot.state],SLOT_FREE
+    dec dword [cb_active]
+    inc qword [cb_use_clock]
+    mov rax,[cb_use_clock]
+    mov [rbp+CBSlot.last_used],rax
+    mov edi,[rbp+CBSlot.req_id]
 ; cb_emit_done(edi = req_id, esi = emitted) -> "D:<hex8>:<hex8>\n"
 cb_emit_done:
-    push r12
-    push r13
-    mov r12d,edi
-    mov r13d,esi
-    lea rdi,[m_done]
-    call kfd_print_str
-    mov edi,r12d
-    call cb_print_hex32
-    lea rdi,[m_colon]
-    call kfd_print_str
-    mov edi,r13d
-    call cb_print_hex32
-    lea rdi,[m_nl]
-    call kfd_print_str
-    pop r13
-    pop r12
-    ret
+    lea rax,[m_done]
+    jmp cb_emit_pair
 
 ; cb_read_exact(rsi = buf, rdx = bytes) -> rax = bytes read (0 on clean EOF at byte 0, <0 on err)
 cb_read_exact:
@@ -5473,6 +5478,75 @@ cb_bind_slot:
 %endif
     ret
 
+%ifdef PF_CHUNK
+%define CB_PF_TICK PF_C
+%else
+%define CB_PF_TICK 32
+%endif
+
+cb_save_prefix:
+    mov rsi,[rbp+CBSlot.home_state_va]
+    lea rdi,[rsi+ST_SLOT_STRIDE]
+    mov edx,(ST_SLOT_STRIDE / 4)
+    call cb_copy_gpu_f32
+    mov eax,[rbp+CBSlot.pf_pos]
+    mov [rbp+CBSlot.cached],eax
+    ret
+
+; r10d = checkpoint to save, r14d = incoming length, tok_hist = incoming ids.
+; Return rbp = idle slot and eax = reusable rows. A blk.40 row consumes the next
+; token's embedding, so row p-1 requires a match through token p inclusive.
+cb_choose_slot:
+    xor r8d,r8d                 ; longest verified checkpoint
+    xor ebp,ebp
+    lea rdx,[cb_slots]
+    mov r9d,Q4_MAX_SLOTS
+.scan:
+    cmp dword [rdx+CBSlot.state],SLOT_FREE
+    jne .next
+    mov eax,[rdx+CBSlot.cached]
+    cmp eax,r8d
+    jbe .fallback
+    cmp eax,r10d
+    ja .fallback
+    mov rsi,[rdx+CBSlot.hist_ptr]
+    lea rdi,[tok_hist]
+    mov ecx,eax
+    cmp eax,[rdx+CBSlot.n_prompt]
+    je .terminal
+    cmp eax,r14d
+    jae .fallback
+    inc ecx                     ; include the MTP lookahead
+    jmp .compare
+.terminal:
+    cmp eax,r14d
+    jne .fallback
+.compare:
+    repe cmpsd
+    jne .fallback
+    mov r8d,eax
+    jmp .choose
+.fallback:
+    test r8d,r8d
+    jnz .next
+    test rbp,rbp
+    jz .choose
+    cmp dword [rbp+CBSlot.cached],0
+    je .next
+    test eax,eax
+    jz .choose
+    mov rcx,[rdx+CBSlot.last_used]
+    cmp rcx,[rbp+CBSlot.last_used]
+    jae .next
+.choose:
+    mov rbp,rdx
+.next:
+    add rdx,CBSlot_size
+    dec r9d
+    jnz .scan
+    mov eax,r8d
+    ret
+
 ; cb_poll_stdin(edi = blocking_flag): drains available ADD/CANCEL frames from fd 0
 cb_poll_stdin:
     push rbx
@@ -5563,19 +5637,7 @@ cb_poll_stdin:
     jbe .max_ok
     mov ebx,eax
 .max_ok:
-    ; Find free slot (gracefully reject if full instead of crashing server!)
-    xor ecx,ecx
-    lea rbp,[cb_slots]
-.find_free:
-    cmp ecx,Q4_MAX_SLOTS
-    jae .reject_add
-    cmp dword [rbp+CBSlot.state],SLOT_FREE
-    je .got_slot
-    add rbp,CBSlot_size
-    inc ecx
-    jmp .find_free
-.got_slot:
-    mov rsi,[rbp+CBSlot.hist_ptr]
+    lea rsi,[tok_hist]
     mov edx,r14d
     shl rdx,2
     push rdx
@@ -5585,7 +5647,7 @@ cb_poll_stdin:
     jne .proto_err
 
     ; Validate token IDs < Q4_N_VOCAB (gracefully reject bad request without crashing!)
-    mov rsi,[rbp+CBSlot.hist_ptr]
+    lea rsi,[tok_hist]
     xor ecx,ecx
 .chk_toks:
     cmp ecx,r14d
@@ -5595,11 +5657,53 @@ cb_poll_stdin:
     inc ecx
     jmp .chk_toks
 .toks_ok:
+%ifdef CB_PREFIX_CACHE
+    mov r10d,r14d
+    cmp dword [g_df_enabled],0
+    je .trunk_boundary
+    ; Rebuild the entire DFlash2 window in its shared ring before decoding.
+    xor eax,eax
+    sub r10d,2048
+    cmovb r10d,eax
+    jmp .round_boundary
+.trunk_boundary:
+%ifdef PF_CHUNK
+    cmp r10d,PF_C
+    jbe .choose_slot            ; one chunk: save its final hidden row for exact repeats
+%endif
+    dec r10d                    ; recompute the last token and its logits
+%ifndef PF_CHUNK
+    jmp .choose_slot
+%endif
+.round_boundary:
+    mov eax,r10d
+    xor edx,edx
+    mov ecx,CB_PF_TICK
+    div ecx
+    sub r10d,edx
+%else
+    xor r10d,r10d
+%endif
+.choose_slot:
+    call cb_choose_slot
+    test rbp,rbp
+    jz .reject_loaded
+    mov [rbp+CBSlot.save_pos],r10d
+    mov dword [rbp+CBSlot.pf_pos],0
+    mov [rbp+CBSlot.cached],eax
+    lea rsi,[tok_hist]
+    mov rdi,[rbp+CBSlot.hist_ptr]
+    mov ecx,r14d
+    rep movsd
+%ifdef CB_PREFIX_CACHE
+    mov esi,eax
+    mov edi,r13d
+    call cb_emit_cached
+%endif
     mov dword [rbp+CBSlot.state],SLOT_PREFILL
     mov [rbp+CBSlot.req_id],r13d
     mov [rbp+CBSlot.n_prompt],r14d
     mov [rbp+CBSlot.max_new],ebx
-    mov dword [rbp+CBSlot.pf_pos],0
     mov dword [rbp+CBSlot.pos],0
     mov dword [rbp+CBSlot.emitted],0
     mov dword [rbp+CBSlot.last_tok],0
@@ -5607,7 +5711,6 @@ cb_poll_stdin:
     mov dword [rbp+CBSlot.mtp_ring_idx],0
     mov dword [rbp+CBSlot.mtp_steps],0
     mov dword [rbp+CBSlot.mtp_accepts],0
-    mov dword [rbp+CBSlot.df_valid],0
     mov dword [rbp+CBSlot.df_steps],0
     mov dword [rbp+CBSlot.df_accepts],0
     ; Sanitize & store sampling parameters + deterministic splitmix64 RNG state
@@ -5709,10 +5812,11 @@ cb_poll_stdin:
 .find_cancel:
     cmp ecx,Q4_MAX_SLOTS
     jae .poll_again
-    cmp dword [rbp+CBSlot.state],SLOT_FREE
-    je .next_c
     cmp [rbp+CBSlot.req_id],r13d
     jne .next_c
+    mov dword [rbp+CBSlot.cached],0
+    cmp dword [rbp+CBSlot.state],SLOT_FREE
+    je .next_c
     mov esi,[rbp+CBSlot.emitted]
     mov dword [rbp+CBSlot.state],SLOT_FREE
     cmp ecx,[cb_ring_owner]
@@ -5822,14 +5926,23 @@ run_cb_server:
 
 .do_pf:
     mov dword [cb_pf_tick],1    ; the next tick is a decode tick if any slot is decoding
-    ; Zero slot's 64 MiB GDN+Conv+PLE home state on first prefill chunk
     cmp dword [rbp+CBSlot.pf_pos],0
     jne .pf_not_first
-    ; A PF_CHUNK prefill writes the prompt's tail window into the one DFlash2 KV ring. While the slot
-    ; prefills, df_valid = 1 means "no request added since this chunk": .inv_df_lp clears it on every ADD,
-    ; and such a request may write the ring before this prompt is through. Read at .pf_df_set.
+    ; This tick starts rebuilding the draft window, including on a cache hit.
+    ; A later concurrent ADD can interrupt the replay and clears df_valid.
     mov dword [rbp+CBSlot.df_valid],1
     mov rdi,[rbp+CBSlot.home_state_va]
+%ifdef CB_PREFIX_CACHE
+    mov eax,[rbp+CBSlot.cached]
+    test eax,eax
+    jz .pf_zero
+    mov [rbp+CBSlot.pf_pos],eax
+    lea rsi,[rdi+ST_SLOT_STRIDE]
+    mov edx,(ST_SLOT_STRIDE / 4)
+    call cb_copy_gpu_f32
+    jmp .pf_not_first
+.pf_zero:
+%endif
     call cb_zero_slot_state
 .pf_not_first:
     call cb_bind_slot
@@ -5839,6 +5952,18 @@ run_cb_server:
     mov [g_samp_active],eax
 
 %ifdef PF_CHUNK
+%ifdef CB_PREFIX_CACHE
+    mov eax,[rbp+CBSlot.pf_pos]
+    cmp eax,[rbp+CBSlot.n_prompt]
+    jne .pf_suffix
+    ; The checkpoint contains the post-L39 row in unused space above ST_PLE_CONV.
+    mov rsi,[rbp+CBSlot.home_state_va]
+    add rsi,CB_PREFIX_H
+    call qwen4_prefill_head
+    mov r15d,eax
+    jmp .pf_complete
+.pf_suffix:
+%endif
     ; Chunked prefill: 1 chunk of up to PF_C tokens per tick
     mov esi,[rbp+CBSlot.n_prompt]
     sub esi,[rbp+CBSlot.pf_pos]
@@ -5854,18 +5979,22 @@ run_cb_server:
     mov r15d,eax                ; first predicted token (valid on last chunk)
     mov eax,[rbp+CBSlot.pf_pos]
     cmp eax,[rbp+CBSlot.n_prompt]
-    jb .cb_sched_loop           ; more chunks left; re-poll stdin between chunks!
+    jb .pf_more
 %else
     ; Token-by-token prefill (gfx1201): up to CB_PF_TICK prompt tokens per tick. Every tick starts on a
     ; multiple of CB_PF_TICK, so a block of 8 DFlash2 tap rows is filled and absorbed within one tick:
     ; the decode tick of another slot, which writes the same tap rows, cannot come in between.
-%define CB_PF_TICK      32
 %if (CB_PF_TICK % 8) != 0
 %error "CB_PF_TICK must be a multiple of 8 (one block of DFlash2 tap rows)"
 %endif
     mov r12d,CB_PF_TICK
     mov r14d,[rbp+CBSlot.pf_pos]
     mov r13d,[rbp+CBSlot.n_prompt]
+    mov eax,[rbp+CBSlot.save_pos]
+    sub eax,r14d
+    jbe .pf_tok_lp
+    cmp r12d,eax
+    cmova r12d,eax
 .pf_tok_lp:
     cmp r14d,r13d
     jae .pf_tok_chunk_done
@@ -5918,9 +6047,24 @@ run_cb_server:
 .pf_tok_chunk_done:
     mov [rbp+CBSlot.pf_pos],r14d
     cmp r14d,r13d
-    jb .cb_sched_loop
+    jb .pf_more
 %endif
 
+%ifdef PF_CHUNK
+%ifdef CB_PREFIX_CACHE
+    mov eax,[rbp+CBSlot.n_prompt]
+    cmp eax,[rbp+CBSlot.save_pos]
+    jne .pf_complete
+    call cb_save_prefix
+    mov rsi,[g_state]
+    add rsi,ACT_H_MTP
+    mov rdi,[rbp+CBSlot.home_state_va]
+    add rdi,(ST_SLOT_STRIDE + CB_PREFIX_H)
+    mov edx,Q4_HC_DIM
+    call cb_copy_gpu_f32
+.pf_complete:
+%endif
+%endif
     ; Prefill complete! Sample token 0 if temp > 0, then save ACT_H_MTP -> slot.h_mtp_va
     cmp dword [rbp+CBSlot.temp],0
     je .pf_tok0_ready
@@ -5976,16 +6120,22 @@ run_cb_server:
     mov [rbp+CBSlot.df_valid],eax
     jmp .cb_sched_loop
 
+.pf_more:
+    mov eax,[rbp+CBSlot.pf_pos]
+    cmp eax,[rbp+CBSlot.save_pos]
+    jne .cb_sched_loop
+    ; K/V and QSA IK/IP below this boundary are position indexed in this slot.
+    ; Only the GDN matrices, Conv history and PLE history change during decode.
+    call cb_save_prefix
+    jmp .cb_sched_loop
+
 .pf_finish_zero:
     xor esi,esi
     jmp .pf_finish_common
 .pf_finish_one:
     mov esi,1
 .pf_finish_common:
-    mov edi,[rbp+CBSlot.req_id]
-    mov dword [rbp+CBSlot.state],SLOT_FREE
-    dec dword [cb_active]
-    call cb_emit_done
+    call cb_finish_slot
     jmp .cb_sched_loop
 
 .no_pf:
@@ -6416,12 +6566,9 @@ run_cb_server:
     mov edx,[rbp+CBSlot.mtp_accepts]
     call cb_emit_mtp
 .solo_fin_no_m:
-    mov edi,[rbp+CBSlot.req_id]
     mov esi,[rbp+CBSlot.emitted]
-    mov dword [rbp+CBSlot.state],SLOT_FREE
     mov dword [cb_ring_owner],-1
-    dec dword [cb_active]
-    call cb_emit_done
+    call cb_finish_slot
     jmp .cb_sched_loop
 
     ; --- Pass 3: Parallel Multi-Slot Decode (up to 8 slots per fused B=4/B=8 pass!) ---
@@ -6546,11 +6693,8 @@ run_cb_server:
     mov edx,[rbp+CBSlot.mtp_accepts]
     call cb_emit_mtp
 .cb_fin_no_m:
-    mov edi,[rbp+CBSlot.req_id]
     mov esi,[rbp+CBSlot.emitted]
-    mov dword [rbp+CBSlot.state],SLOT_FREE
-    dec dword [cb_active]
-    call cb_emit_done
+    call cb_finish_slot
 .cb_post_next:
     inc r12d
     jmp .cb_post_lp
@@ -7108,6 +7252,9 @@ _start:
     mov [r13+CBSlot.h_mtp_va],rax
 
     mov rdi,ST_SLOT_STRIDE
+%ifdef CB_PREFIX_CACHE
+    add rdi,ST_SLOT_STRIDE
+%endif
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
     test rax,rax
