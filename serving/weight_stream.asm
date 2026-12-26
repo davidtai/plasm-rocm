@@ -977,6 +977,8 @@ ws_ssd_queue_seg:
 
     cmp dword [rbx + WsEngine.odirect], 0
     je .direct_io
+    test dword [rbx + WsEngine.cfg_flags], WS_CFG_ODIRECT_BOUNCE
+    jnz .odirect_bounce
     ; Zero-copy iff (file_off & 4095) == 0 && (len & 4095) == 0 && (dst_cpu & 4095) == 0
     mov rax, r13
     or rax, r14
@@ -1124,6 +1126,11 @@ ws_ssd_queue_seg:
     add rsi, [rsp + 8]              ; bounce_buf + lead
     mov ecx, r15d                   ; seg_len
     cld
+    mov edx, ecx
+    shr ecx, 3
+    rep movsq
+    mov ecx, edx
+    and ecx, 7
     rep movsb
     mov eax, 1                      ; 1 = synchronous complete
     jmp .seg_ret

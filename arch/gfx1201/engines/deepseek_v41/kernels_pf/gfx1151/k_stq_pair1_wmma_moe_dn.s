@@ -671,8 +671,9 @@ k_stq_pair1_wmma_moe_dn:
     s_cbranch_scc0       .Lkb_loop
 
     s_lshl_b32           s63, s22, 1
+    s_sub_u32            s25, s41, 1
     v_and_b32_e32        v87, 15, v1
-    v_min_u32_e32        v2,  s42, v87
+    v_min_u32_e32        v2,  s25, v87
     v_lshlrev_b32_e32    v2,  2, v2
     v_cmp_le_u32_e32     vcc_lo, 16, v1
     v_cndmask_b32_e64    v87, 0, s22, vcc_lo
@@ -742,6 +743,11 @@ k_stq_pair1_wmma_moe_dn:
     s_add_u32            s25, s25, s48
     v_add_nc_u32_e32     v94, s25, v94
 
+    s_bitcmp1_b32        s31, 3
+    s_cbranch_scc0       .Lsb_norm_idx
+    s_add_u32            s42, s14, s27
+    s_branch             .Lsb_have_idx
+.Lsb_norm_idx:
     s_lshl_b32           s25, s27, 2
     s_add_u32            s4,  s52, s25
     s_addc_u32           s5,  s53, 0
@@ -753,6 +759,7 @@ k_stq_pair1_wmma_moe_dn:
 
     s_mul_i32            s42, s42, s30
     s_add_u32            s42, s42, s43
+.Lsb_have_idx:
     s_lshl_b32           s25, s18, 2
     s_mul_i32            s43, s42, s25
     s_mul_hi_u32         s21, s42, s25
@@ -865,6 +872,11 @@ k_stq_pair1_wmma_moe_dn:
     s_cmp_lt_u32         s27, s13
     s_cbranch_scc0       .Ld_pad_zero
 
+    s_bitcmp1_b32        s31, 3
+    s_cbranch_scc0       .Ld_norm_idx
+    s_add_u32            s42, s14, s27
+    s_branch             .Ld_have_idx
+.Ld_norm_idx:
     s_lshl_b32           s25, s27, 2
     s_add_u32            s4,  s52, s25
     s_addc_u32           s5,  s53, 0
@@ -876,6 +888,7 @@ k_stq_pair1_wmma_moe_dn:
 
     s_mul_i32            s42, s42, s30
     s_add_u32            s42, s42, s43
+.Ld_have_idx:
     s_lshl_b32           s25, s18, 2
     s_mul_i32            s43, s42, s25
     s_mul_hi_u32         s21, s42, s25
@@ -972,6 +985,11 @@ k_stq_pair1_wmma_moe_dn:
     s_cmp_lt_u32         s27, s13
     s_cbranch_scc0       .Lrot_pad_zero
 
+    s_bitcmp1_b32        s31, 3
+    s_cbranch_scc0       .Lrot_norm_idx
+    s_add_u32            s42, s14, s27
+    s_branch             .Lrot_have_idx
+.Lrot_norm_idx:
     s_lshl_b32           s25, s27, 2
     s_add_u32            s4,  s52, s25
     s_addc_u32           s5,  s53, 0
@@ -983,6 +1001,7 @@ k_stq_pair1_wmma_moe_dn:
 
     s_mul_i32            s42, s42, s30
     s_add_u32            s42, s42, s43
+.Lrot_have_idx:
     s_lshl_b32           s25, s18, 2
     s_mul_i32            s43, s42, s25
     s_mul_hi_u32         s21, s42, s25
@@ -1076,6 +1095,11 @@ k_stq_pair1_wmma_moe_dn:
     v_add_nc_u32_e32     v40, s48, v73
     s_mov_b32            s27, 0
 .Ldot2_rot_lp:
+    s_bitcmp1_b32        s31, 3
+    s_cbranch_scc0       .Ldot2_norm_idx
+    s_add_u32            s42, s14, s27
+    s_branch             .Ldot2_have_idx
+.Ldot2_norm_idx:
     s_lshl_b32           s25, s27, 2
     s_add_u32            s4,  s52, s25
     s_addc_u32           s5,  s53, 0
@@ -1087,6 +1111,7 @@ k_stq_pair1_wmma_moe_dn:
 
     s_mul_i32            s42, s42, s30
     s_add_u32            s42, s42, s43
+.Ldot2_have_idx:
     s_lshl_b32           s25, s18, 2
     s_mul_i32            s43, s42, s25
     s_mul_hi_u32         s21, s42, s25
@@ -1256,6 +1281,11 @@ k_stq_pair1_wmma_moe_dn:
     v_mul_f32_e32        v85, v85, v79
     v_mul_f32_e32        v86, v86, v80
 
+    s_bitcmp1_b32        s31, 3
+    s_cbranch_scc0       .Lnorm_idx_\@
+    s_add_u32            s21, s14, s42
+    s_branch             .Lhave_idx_\@
+.Lnorm_idx_\@:
     s_lshl_b32           s25, s42, 2
     s_add_u32            s4,  s52, s25
     s_addc_u32           s5,  s53, 0
@@ -1267,6 +1297,7 @@ k_stq_pair1_wmma_moe_dn:
 
     s_mul_i32            s21, s21, s30
     s_add_u32            s21, s21, s25
+.Lhave_idx_\@:
 
     s_or_b32             s25, s60, s61
     s_cmp_eq_u32         s25, 0

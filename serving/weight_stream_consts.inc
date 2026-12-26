@@ -34,6 +34,7 @@
 
 ; --- Config flags (WsConfig.cfg_flags) ---
 %define WS_CFG_ODIRECT              1   ; Enable O_DIRECT alignment handling (zero-copy aligned, bounce unaligned)
+%define WS_CFG_ODIRECT_BOUNCE       2   ; Always bounce O_DIRECT through MAP_ANONYMOUS (for VM_PFNMAP GTT)
 
 ; --- Record flags (WsRecState.flags) ---
 %define WS_REC_HOST_PERMANENT       1   ; Preloaded in Pool B; never evict from Pool B

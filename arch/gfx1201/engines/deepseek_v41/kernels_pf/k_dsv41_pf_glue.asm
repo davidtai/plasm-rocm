@@ -19,6 +19,7 @@
 ;           sub=1 vec_add             (grid = ((B*D/4 + 255)/256) * 256)
 ;           sub=2 moe_slot_reduce     (grid = B * 256)
 ;           sub=3 split_k_reduce      (grid = ((B*D/4 + 255)/256) * 256)
+;           sub=4 lm_scatter_add      (grid = B * 256; deterministic wave CSR add)
 ;
 ; Kernarg (128B):
 ;   +0x00..+0x4F: u64 ptr0..ptr9
@@ -1926,6 +1927,8 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .m5_moe_reduce
     R4_S_CMP_EQ_U32      44, R_IMM(3)
     R4_S_CBRANCH_SCC1    .m5_splitk_reduce
+    R4_S_CMP_EQ_U32      44, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .m5_lm_scatter_add
 
     ; --- sub=0 (swiglu_clamp) & sub=1 (vec_add) over total = B * D elements ---
     R4_S_LOAD_B128       4, 0, 0                    ; out, in_a
@@ -2117,6 +2120,82 @@ times (256 - 64) db 0
     R4_S_BRANCH          .m5s_lp
 .m5s_store:
     R4_GLOBAL_STORE_B128 2, 4, 4, 0
+    R4_S_ENDPGM
+
+    ; --- sub=4: Deterministic wave CSR scatter-add (grid = n_act * 256) ---
+    ;   1 WG per active token k = wg_id in [0 .. B - 1]:
+    ;     tok = tok_id[k], p in [tok_off[k] .. tok_off[k+1]):
+    ;     lm_moe_out[tok, :] += dn_tmp[src_row[p], :]
+    ;   ptr0=lm_moe_out[N,D], ptr1=dn_tmp[W,D], ptr2=tok_id[B],
+    ;   ptr3=tok_off[B+1], ptr4=src_row[W]
+.m5_lm_scatter_add:
+    R4_S_CMP_LT_U32      2, 40
+    R4_S_CBRANCH_SCC0    .exit
+
+    R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=out, s[6:7]=dn_tmp, s[8:9]=tok_id, s[10:11]=tok_off
+    R4_S_LOAD_B64        12, 0, 32                  ; s[12:13]=src_row
+    R4_S_WAIT_KMCNT      0
+
+    R4_S_LSHL_B32        14, 41, R_IMM(2)           ; s14 = D * 4 (row bytes)
+    R4_S_LSHL_B32        15, 2,  R_IMM(2)           ; k * 4
+    R4_S_ADD_CO_U32      8,  8,  15
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+    R4_S_ADD_CO_U32      10, 10, 15
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+    R4_S_LOAD_B32        16, 8,  0                  ; s16 = tok
+    R4_S_LOAD_B32        18, 10, 0                  ; s18 = p_start
+    R4_S_LOAD_B32        19, 10, 4                  ; s19 = p_end
+    R4_S_WAIT_KMCNT      0
+
+    R4_S_CMP_LT_U32      18, 19
+    R4_S_CBRANCH_SCC0    .exit
+
+    ; dst_ptr = out + tok * D * 4
+    R4_S_MUL_I32         20, 16, 14
+    R4_S_MUL_HI_U32      21, 16, 14
+    R4_S_ADD_CO_U32      4,  4,  20
+    R4_S_ADD_CO_CI_U32   5,  5,  21
+
+    R4_V_LSHLREV_B32_E32 2, R_IMM(4), 0             ; tid * 16
+    R4_S_MOV_B32_LIT     22, 4096                   ; 256 * 16
+
+.m5lm_col_lp:
+    R4_V_CMP_GT_U32_E32  14, 2
+    R4_S_AND_SAVEEXEC_B32 23, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .m5lm_done
+
+    R4_GLOBAL_LOAD_B128  4, 2, 4, 0                 ; acc = lm_moe_out[tok, c..c+3]
+    R4_S_WAIT_LOADCNT    0
+
+    R4_S_MOV_B32         24, 18                     ; p = p_start
+.m5lm_row_lp:
+    R4_S_CMP_LT_U32      24, 19
+    R4_S_CBRANCH_SCC0    .m5lm_store
+    R4_S_LSHL_B32        25, 24, R_IMM(2)
+    R4_S_ADD_CO_U32      26, 12, 25
+    R4_S_ADD_CO_CI_U32   27, 13, R_IMM(0)
+    R4_S_LOAD_B32        25, 26, 0                  ; s25 = src_row[p]
+    R4_S_WAIT_KMCNT      0
+    R4_S_MUL_I32         26, 25, 14
+    R4_S_MUL_HI_U32      27, 25, 14
+    R4_S_ADD_CO_U32      26, 6,  26
+    R4_S_ADD_CO_CI_U32   27, 7,  27                 ; s[26:27] = dn_tmp + src_row * D * 4
+    R4_GLOBAL_LOAD_B128  8,  2,  26, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_ADD_F32_E32     4, R_VSRC(4), 8
+    R4_V_ADD_F32_E32     5, R_VSRC(5), 9
+    R4_V_ADD_F32_E32     6, R_VSRC(6), 10
+    R4_V_ADD_F32_E32     7, R_VSRC(7), 11
+    R4_S_ADD_CO_U32      24, 24, R_IMM(1)
+    R4_S_BRANCH          .m5lm_row_lp
+
+.m5lm_store:
+    R4_GLOBAL_STORE_B128 2, 4, 4, 0
+    R4_V_ADD_NC_U32_E32  2, 22, 2
+    R4_S_MOV_B32         S_EXEC_LO, 23
+    R4_S_BRANCH          .m5lm_col_lp
+.m5lm_done:
+    R4_S_MOV_B32         S_EXEC_LO, 23
     R4_S_ENDPGM
 
 ; ============================================================================

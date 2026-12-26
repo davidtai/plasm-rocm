@@ -548,8 +548,9 @@ times (256 - 64) db 0
     ; Dual-tile coalesced load setup: lanes 0..15 -> tile kt, lanes 16..31 -> tile kt+1
     R4_S_LSHL_B32        66, 22, R_IMM(1)           ; s66 = 2 * k_stride_bytes
     R4_S_MOV_B32_LIT     44, 2048
+    R4_S_SUB_CO_U32      25, 41, R_IMM(1)           ; s25 = W - 1
     R4_V_AND_B32_E32     70, R_IMM(15), 1
-    R4_V_MIN_U32_E32     2,  42, 70
+    R4_V_MIN_U32_E32     2,  25, 70
     R4_V_LSHLREV_B32_E32 2,  R_IMM(2), 2
     R4_V_MOV_B32_E32     70, 22
     R4_V_MOV_B32_E32     71, R_IMM(0)
@@ -912,6 +913,12 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     68, R_VSRC((%2) + 2), 68
     R4_V_MUL_F32_E32     69, R_VSRC((%2) + 3), 69
 
+    ; Compact output mode (flags bit 3): flat_idx = off + i, else tok * topk + slot
+    R4_S_BITCMP1_B32     31, R_IMM(3)
+    R4_S_CBRANCH_SCC0    %%norm_idx
+    R4_S_ADD_CO_U32      21, 14, 42
+    R4_S_BRANCH          %%have_idx
+%%norm_idx:
     ; Load tok = tok_list[off + i] and slot = slot_list[off + i]
     R4_S_LSHL_B32        25, 42, R_IMM(2)
     R4_S_ADD_CO_U32      4,  52, 25
@@ -925,6 +932,7 @@ times (256 - 64) db 0
     ; out_ptr = out_f32 + ((tok * topk + slot) * N * 4) + nb * 512
     R4_S_MUL_I32         21, 21, 30
     R4_S_ADD_CO_U32      21, 21, 25
+%%have_idx:
     R4_S_LSHL_B32        25, 19, R_IMM(2)           ; N * 4
     R4_S_MUL_HI_U32      43, 21, 25
     R4_S_MUL_I32         21, 21, 25

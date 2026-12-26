@@ -2246,8 +2246,11 @@ dsv41_weights_load:
 
 .od_probe:
     ; Probe whether O_DIRECT can DMA directly into KFD Pool B VMA.
-    ; On discrete GPUs / kernels where KFD GTT is VM_PFNMAP, O_DIRECT fails with
-    ; -EFAULT; detect once here and reopen layer FDs buffered so io_uring works.
+    ; On discrete GPUs / kernels where KFD GTT is VM_PFNMAP, direct DMA fails
+    ; with -EFAULT. Probe an anonymous 4 KiB page next: if O_DIRECT works on
+    ; regular RAM, keep O_DIRECT FDs open and enable WS_CFG_ODIRECT_BOUNCE
+    ; (full NVMe bandwidth, zero Linux page-cache bloat). Only reopen buffered
+    ; if the filesystem itself rejects O_DIRECT.
     cmp dword [rbx + Dsv41Weights.odirect_active], 0
     je .alloc_pa
     xor ecx, ecx
@@ -2260,6 +2263,7 @@ dsv41_weights_load:
     inc ecx
     jmp .od_find_fd
 .od_probe_go:
+    mov r14d, edi                   ; save probe fd
     mov eax, DSV41_SYS_pread64
     mov rsi, [rbx + Dsv41Weights.pool_b_va]
     mov edx, 4096
@@ -2268,7 +2272,36 @@ dsv41_weights_load:
     cmp rax, 4096
     je .alloc_pa
 
-    ; O_DIRECT into Pool B failed: reopen all open layer FDs without O_DIRECT
+    ; Direct DMA into Pool B rejected (VM_PFNMAP): test O_DIRECT into anonymous RAM
+    xor edi, edi
+    mov esi, 4096
+    mov edx, WL_PROT_READ | WL_PROT_WRITE
+    mov r10d, WL_MAP_PRIVATE | WL_MAP_ANONYMOUS
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, DSV41_SYS_mmap
+    syscall
+    cmp rax, -4095
+    jae .od_reopen_buf
+    mov r15, rax                    ; temp 4 KiB page
+    mov eax, DSV41_SYS_pread64
+    mov edi, r14d
+    mov rsi, r15
+    mov edx, 4096
+    xor r10d, r10d
+    syscall
+    mov r14, rax                    ; save pread result
+    mov eax, DSV41_SYS_munmap
+    mov rdi, r15
+    mov esi, 4096
+    syscall
+    cmp r14, 4096
+    jne .od_reopen_buf
+    mov dword [rbx + Dsv41Weights.odirect_active], 2 ; bounce mode
+    jmp .alloc_pa
+
+.od_reopen_buf:
+    ; Filesystem rejects O_DIRECT: reopen all open layer FDs without O_DIRECT
     mov dword [rbx + Dsv41Weights.odirect_active], 0
     xor r15d, r15d
 .od_reopen_lp:
@@ -2421,9 +2454,15 @@ dsv41_weights_load:
     mov dword [rsp + 656 + WsConfig.num_files], DSV41_N_LAYERS
     lea rax, [rbx + Dsv41Weights.layer_fds]
     mov [rsp + 656 + WsConfig.file_fds], rax
-    cmp dword [rbx + Dsv41Weights.odirect_active], 0
-    je .ws_go_b
-    mov dword [rsp + 656 + WsConfig.cfg_flags], WS_CFG_ODIRECT
+    mov eax, [rbx + Dsv41Weights.odirect_active]
+    test eax, eax
+    jz .ws_go_b
+    mov ecx, WS_CFG_ODIRECT
+    cmp eax, 2
+    jne .ws_od_set
+    or ecx, WS_CFG_ODIRECT_BOUNCE
+.ws_od_set:
+    mov [rsp + 656 + WsConfig.cfg_flags], ecx
 
 .ws_go_b:
     mov rax, r15

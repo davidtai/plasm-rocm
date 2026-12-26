@@ -13,7 +13,7 @@ default rel
 %include "ws_bridge.inc"
 %include "dsv41_engine.inc"
 
-%define MAIN_MAX_PROMPT_TOKS    16384
+%define MAIN_MAX_PROMPT_TOKS    32768
 %define MAIN_DEFAULT_MAX_TOKS   64
 
 extern kfd_init
@@ -37,6 +37,7 @@ extern dsv41_ctx_init
 extern dsv41_ctx_fini
 extern dsv41_step_token
 extern dsv41_prefill_chunk
+extern dsv41_prefill_layer_major
 extern dsv41_dspark_draft
 extern dsv41_step_verify
 extern dsv41_dspark_finish_verify
@@ -56,6 +57,9 @@ s_opt_prompt_file:  db '--prompt-file',0
 s_opt_max_tokens:   db '--max-tokens',0
 s_opt_max_seq:      db '--max-seq',0
 s_opt_pf_chunk:     db '--pf-chunk',0
+s_opt_layer_major:  db '--layer-major',0
+s_opt_pf_lm:        db '--pf-layer-major',0
+s_opt_no_lm:        db '--no-layer-major',0
 s_opt_no_head_scr:  db '--no-head-screen',0
 s_opt_smoke_layers: db '--smoke-layers',0
 s_opt_no_engram:    db '--no-engram',0
@@ -71,6 +75,7 @@ s_opt_h:            db '-h',0
 s_usage:
     db 'Usage: plasm-dsv41 [--model <dir>] [--prompt <text>|--prompt-file <path>]',10
     db '                   [--max-tokens <N>] [--max-seq <N>] [--pf-chunk <N>]',10
+    db '                   [--layer-major|--pf-layer-major|--no-layer-major]',10
     db '                   [--mtp|--no-mtp] [--mtp-depth <1..5>] [--mtp-fixed-r <1..6>]',10
     db '                   [--no-head-screen] [--smoke-layers <N>] [--chat] [--no-engram]',10
     db '                   [--debug-stats] [--stream-mode <ram|ssd|unified>]',10
@@ -89,6 +94,7 @@ s_hdr_maxtok:       db ' max_tokens=',0
 s_hdr_maxseq:       db ' max_seq=',0
 s_hdr_eng:          db ' engram_mask=',0
 s_hdr_pfc:          db ' pf_chunk=',0
+s_hdr_lm:           db ' layer_major=',0
 s_hdr_hscr:         db ' head_screen=',0
 s_hdr_mtp:          db ' mtp=',0
 s_hdr_layers:       db ' layers=',0
@@ -166,7 +172,7 @@ g_ds_vfy_toks:      resd 8
 g_ds_vfy_out:       resd 8
 g_dec_buf:          resb 1024
 g_status_buf:       resb 4096
-g_prompt_file_buf:  resb 65536
+g_prompt_file_buf:  resb 262144
 
 section .text
 
@@ -546,6 +552,8 @@ _start:
     mov dword [rsp + 0x90], 0
     mov dword [rsp + 0x94], 0
     mov dword [rsp + 0x98], 0
+    mov dword [rsp + 0xB0], 0       ; layer_major_opt (0=auto >=512, 1=on, -1=off)
+    mov dword [rsp + 0xB4], 0       ; use_layer_major resolved (0 or 1)
 
     ; Initialize streaming options from env
     lea rdi, [g_ws_opts]
@@ -653,7 +661,7 @@ _start:
     lea rsi, [s_opt_pf_chunk]
     call m_streq
     test eax, eax
-    jz .chk_no_hscr
+    jz .chk_layer_major
     test rbx, rbx
     jz .arg_inc1
     mov rdi, rbx
@@ -664,6 +672,30 @@ _start:
 .pfc_skip:
     add r14, 2
     jmp .arg_lp
+
+.chk_layer_major:
+    mov rdi, r15
+    lea rsi, [s_opt_layer_major]
+    call m_streq
+    test eax, eax
+    jnz .set_lm_on
+    mov rdi, r15
+    lea rsi, [s_opt_pf_lm]
+    call m_streq
+    test eax, eax
+    jz .chk_no_lm
+.set_lm_on:
+    mov dword [rsp + 0xB0], 1
+    jmp .arg_inc1
+
+.chk_no_lm:
+    mov rdi, r15
+    lea rsi, [s_opt_no_lm]
+    call m_streq
+    test eax, eax
+    jz .chk_no_hscr
+    mov dword [rsp + 0xB0], -1
+    jmp .arg_inc1
 
 .chk_no_hscr:
     mov rdi, r15
@@ -815,7 +847,7 @@ _start:
     mov ebx, eax
     xor r14d, r14d                  ; total bytes read
 .pf_rd_lp:
-    mov edx, 65535
+    mov edx, 262143
     sub edx, r14d
     jle .pf_rd_done
     mov eax, SYS_read
@@ -999,6 +1031,22 @@ _start:
 .tok_ready:
     mov [rsp + 0x28], r14           ; n_prompt
 
+    ; Resolve Layer-Major Prefill decision (default ON for n_prompt >= 512)
+    xor eax, eax
+    mov ecx, [rsp + 0xB0]
+    cmp ecx, -1
+    je .lm_dec_done
+    cmp r14, 2
+    jb .lm_dec_done
+    cmp ecx, 1
+    je .lm_dec_yes
+    cmp r14, 512
+    jb .lm_dec_done
+.lm_dec_yes:
+    mov eax, 1
+.lm_dec_done:
+    mov [rsp + 0xB4], eax
+
     ; Print run header
     lea rdi, [s_hdr_prompt]
     call m_eprint
@@ -1020,6 +1068,10 @@ _start:
     call m_eprint
     mov edi, [g_ctx + Dsv41Ctx.pf_chunk]
     call m_eprint_u64
+    lea rdi, [s_hdr_lm]
+    call m_eprint
+    mov edi, [rsp + 0xB4]
+    call m_eprint_u64
     lea rdi, [s_hdr_hscr]
     call m_eprint
     mov edi, [g_ctx + Dsv41Ctx.head_screen_active]
@@ -1037,10 +1089,24 @@ _start:
     lea rdi, [s_hdr_out]
     call m_eprint
 
-    ; 5. Prefill prompt tokens 0 .. n_prompt - 1 (batched WMMA chunks or B=1 serial)
+    ; 5. Prefill prompt tokens 0 .. n_prompt - 1 (Layer-Major or batched WMMA chunks)
     call m_now_ns
     mov [rsp + 0x30], rax           ; t_start
 
+    cmp dword [rsp + 0xB4], 0
+    je .pf_chunk_start
+    lea rdi, [g_ctx]
+    lea rsi, [g_prompt_ids]
+    mov edx, [rsp + 0x28]
+    mov ecx, 1                      ; want_logits = 1
+    call dsv41_prefill_layer_major
+    test eax, eax
+    js .fail_step
+    mov [rsp + 0x50], eax           ; cur_tok
+    mov r15, [rsp + 0x28]           ; cur_pos = n_prompt
+    jmp .pf_done
+
+.pf_chunk_start:
     xor r15d, r15d                  ; pos = 0
 .pf_lp:
     mov r14, [rsp + 0x28]           ; n_prompt

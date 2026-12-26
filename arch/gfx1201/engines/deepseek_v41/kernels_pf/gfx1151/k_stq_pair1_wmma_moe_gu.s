@@ -700,8 +700,9 @@ k_stq_pair1_wmma_moe_gu:
 
     // Dual-tile coalesced load setup: lanes 0..15 -> tile kt, lanes 16..31 -> tile kt+1
     s_lshl_b32           s63, s22, 1                // 2 * k_stride_bytes
+    s_sub_u32            s25, s41, 1                // W - 1
     v_and_b32_e32        v87, 15, v1
-    v_min_u32_e32        v2,  s42, v87
+    v_min_u32_e32        v2,  s25, v87
     v_lshlrev_b32_e32    v2,  2, v2
     v_cmp_le_u32_e32     vcc_lo, 16, v1
     v_cndmask_b32_e64    v87, 0, s22, vcc_lo
@@ -1351,6 +1352,11 @@ k_stq_pair1_wmma_moe_gu:
     v_mul_f32_e32        v85, \g2, v85
     v_mul_f32_e32        v86, \g3, v86
 
+    s_bitcmp1_b32        s31, 3
+    s_cbranch_scc0       .Lnorm_idx_\@
+    s_add_u32            s21, s14, s42
+    s_branch             .Lhave_idx_\@
+.Lnorm_idx_\@:
     s_lshl_b32           s25, s42, 2
     s_add_u32            s4,  s52, s25
     s_addc_u32           s5,  s53, 0
@@ -1362,6 +1368,7 @@ k_stq_pair1_wmma_moe_gu:
 
     s_mul_i32            s21, s21, s30
     s_add_u32            s21, s21, s25
+.Lhave_idx_\@:
     s_lshl_b32           s25, s19, 2
     s_mul_hi_u32         s43, s21, s25
     s_mul_i32            s21, s21, s25

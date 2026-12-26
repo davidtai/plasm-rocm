@@ -498,8 +498,9 @@ times (256 - 64) db 0
 
     R4_S_LSHL_B32        66, 22, R_IMM(1)
     R4_S_MOV_B32_LIT     44, 2048
+    R4_S_SUB_CO_U32      25, 41, R_IMM(1)
     R4_V_AND_B32_E32     70, R_IMM(15), 1
-    R4_V_MIN_U32_E32     2,  42, 70
+    R4_V_MIN_U32_E32     2,  25, 70
     R4_V_LSHLREV_B32_E32 2,  R_IMM(2), 2
     R4_V_MOV_B32_E32     70, 22
     R4_V_MOV_B32_E32     71, R_IMM(0)
@@ -539,6 +540,12 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      27, 13
     R4_S_CBRANCH_SCC0    .rot_pad_zero
 
+    ; Compact IO mode (flags bit 3): flat_idx = off + i, else tok * topk + slot
+    R4_S_BITCMP1_B32     31, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .rot_norm_idx
+    R4_S_ADD_CO_U32      42, 14, 27
+    R4_S_BRANCH          .rot_have_idx
+.rot_norm_idx:
     ; Load tok & slot -> flat_idx = tok * topk + slot
     R4_S_LSHL_B32        25, 27, R_IMM(2)
     R4_S_ADD_CO_U32      4,  52, 25
@@ -551,6 +558,7 @@ times (256 - 64) db 0
 
     R4_S_MUL_I32         42, 42, 30
     R4_S_ADD_CO_U32      42, 42, 43                 ; tok*topk + slot
+.rot_have_idx:
     R4_S_LSHL_B32        25, 18, R_IMM(2)           ; K * 4
     R4_S_MUL_I32         43, 42, 25
     R4_S_MUL_HI_U32      21, 42, 25
@@ -641,6 +649,11 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  79, 48, 60
     R4_S_MOV_B32         27, R_IMM(0)
 .dot2_rot_lp:
+    R4_S_BITCMP1_B32     31, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .dot2_norm_idx
+    R4_S_ADD_CO_U32      42, 14, 27
+    R4_S_BRANCH          .dot2_have_idx
+.dot2_norm_idx:
     R4_S_LSHL_B32        25, 27, R_IMM(2)
     R4_S_ADD_CO_U32      4,  52, 25
     R4_S_ADD_CO_CI_U32   5,  53, R_IMM(0)
@@ -652,6 +665,7 @@ times (256 - 64) db 0
 
     R4_S_MUL_I32         42, 42, 30
     R4_S_ADD_CO_U32      42, 42, 43
+.dot2_have_idx:
     R4_S_LSHL_B32        25, 18, R_IMM(2)
     R4_S_MUL_I32         43, 42, 25
     R4_S_MUL_HI_U32      21, 42, 25
@@ -803,6 +817,12 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     68, R_VSRC(68), 88
     R4_V_MUL_F32_E32     69, R_VSRC(69), 89
 
+    ; Compact IO mode (flags bit 3): flat_idx = off + i, else tok * topk + slot
+    R4_S_BITCMP1_B32     31, R_IMM(3)
+    R4_S_CBRANCH_SCC0    %%norm_idx
+    R4_S_ADD_CO_U32      21, 14, 42
+    R4_S_BRANCH          %%have_idx
+%%norm_idx:
     ; Load tok & slot -> flat_idx = tok * topk + slot
     R4_S_LSHL_B32        25, 42, R_IMM(2)
     R4_S_ADD_CO_U32      4,  52, 25
@@ -815,6 +835,7 @@ times (256 - 64) db 0
 
     R4_S_MUL_I32         21, 21, 30
     R4_S_ADD_CO_U32      21, 21, 25                 ; s21 = flat_idx
+%%have_idx:
 
     ; Optional topk_w multiply if topk_w != NULL
     R4_S_OR_B32          25, 60, 61

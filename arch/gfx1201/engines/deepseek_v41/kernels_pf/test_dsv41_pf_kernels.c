@@ -78,7 +78,7 @@ static void *load_blob(const char *path) {
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    uint64_t alloc_sz = ((uint64_t)sz + 4095u) & ~4095ULL;
+    uint64_t alloc_sz = ((uint64_t)sz + 4096u + 4095u) & ~4095ULL;
     void *va = kfd_alloc(alloc_sz, KFD_ALLOC_GTT_EXEC);
     if (!va) {
         fprintf(stderr, "ERROR: kfd_alloc EXEC failed for %s\n", path);
