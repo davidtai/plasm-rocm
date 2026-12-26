@@ -6,7 +6,7 @@ Q4CTX := $(ROOT)/arch/gfx1151/engines/qwen4ctx
 BUILD := build
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/ -I$(BUILD)/pf_gemm/src/ -I$(Q4CTX)/pf_gemm/
 MTP_K ?= 3
-# SERVE_CB slots (make cb). Every slot owns a 64 MiB state buffer and, with PF=1, a QSA context store of
+# SERVE_CB slots (make cb). Each slot owns two 64 MiB recurrent buffers and, with PF=1, a QSA context store of
 # 26.0 KB/pos (QSA_KV_F16=1 default, matching llama.cpp f16 KV; or 48.6 KB/pos with QSA_KV_F16=0). Together
 # with in-place weight repacking (~1.49 GiB saved), a 32 GB R9700 holds 8 x 32768 (this default, with room
 # for opt-in DFlash-2), 16 x 16384, 4 x 65536, or 1 x 262144: see "VRAM budget of the SERVE_CB build" below.
@@ -68,7 +68,7 @@ PF_DEFS := -DPF_CHUNK -DPF_C=$(PF_C) -DPF_QSA
 PF_OBJS := $(BUILD)/prefill_qwen4.o
 CB_VRAM_FIXED := 23303749632 + 11 * 640 * 2048 * 2 \
                  + 0xC0000 + 0x28000000 + 0x080E0000 + $(PF_C) * 588160 + 0x100000 + 0x80000
-CB_VRAM_SLOT := 0x8000 + 0x4000000 \
+CB_VRAM_SLOT := 0x8000 + 2 * 0x4000000 \
                 + (11 * $(MAX_SEQ) * $(QSA_KV_BPP) + 64 * ($(MAX_SEQ) / 4 + 64) * 4 + 0xFFFF) / 0x10000 * 0x10000
 else
 EXTRA_BINS :=
@@ -79,7 +79,7 @@ COMMON_DEFS :=
 PF_DEFS :=
 PF_OBJS :=
 CB_VRAM_FIXED := 23303749632 + 0xC0000 + 0x28000000
-CB_VRAM_SLOT := 0x8000 + 0x4000000 + 0x5800000
+CB_VRAM_SLOT := 0x8000 + 2 * 0x4000000 + 0x5800000
 endif
 
 # --- VRAM budget of the SERVE_CB build (make cb, make verify) ---
@@ -90,14 +90,14 @@ endif
 #                   exact tail; Q4_0 trunk/LM repack, 64K draft head alias and BF16 routers live in-place
 #                   inside it) and, with PF=1, 11 x 640 x 2048 x 2 QSA indexer
 #   main.asm        KSLOT_CODE_SIZE 0xC0000, ST_TOTAL_SIZE 0x28000000 and, with PF=1, LM_W2BIT_SIZE
-#                   0x080E0000; per slot 32 KiB h_mtp + ST_SLOT_STRIDE 0x4000000 + the context store
+#                   0x080E0000; per slot 32 KiB h_mtp + two ST_SLOT_STRIDE recurrent buffers + the context store
 #                   CTX_TOTAL of qwen4_ctx.inc (2368 B/pos/layer with QSA_KV_F16=1, 4416 with F32;
 #                   PF=0: CB_KV_SLOT_BYTES 0x5800000 of dense KV)
 #   prefill (PF=1)  PF_BO_SIZE = PF_C x 588,160 B of activation rows (the PFS_* strides of
 #                   prefill_qwen4.inc) + under 1 MiB of 64 KiB alignment, PF_CODE_SIZE 0x80000
 # Not counted: DFlash-2, which is opt-in (about 453 MiB more at PF_C=512) and stays on MTP=3 when it
-# does not fit. With QSA_KV_F16=1, 8 x 32768 (~29.6 GiB), 16 x 16384 (~30.1 GiB), 4 x 65536 (~29.4 GiB)
-# and 1 x 262144 (~29.2 GiB) all fit a 32 GB R9700 with headroom for DFlash-2.
+# does not fit. With QSA_KV_F16=1, 8 x 32768 (~30.1 GiB), 16 x 16384 (~31.1 GiB), 4 x 65536 (~29.6 GiB)
+# and 1 x 262144 (~29.3 GiB) all fit a 32 GB R9700 with headroom for DFlash-2.
 # VRAM_MIB is mem_info_vram_total of the 32 GB Radeon AI PRO R9700 (34,208,743,424 B). VRAM_RESERVE_MIB
 # is what the engine cannot have: amdgpu's own 60 MB on an idle card and the page-table reserve of amdkfd
 # (total system + GPU memory >> 14, 64 MiB at 1 TiB). Set VRAM_MIB to check against another card.
@@ -174,7 +174,7 @@ $(BUILD)/prefill_qwen4.o: prefill_qwen4.asm prefill_qwen4.inc qwen4_consts.inc q
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/prefill_qwen4_cb.o: prefill_qwen4.asm prefill_qwen4.inc qwen4_consts.inc qwen4_ctx.inc $(EXTRA_BINS) $(CFG_CB) | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -DSERVE_CB -DQ4_MAX_SLOTS=$(Q4_MAX_SLOTS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -DSERVE_CB -DCB_PREFIX_CACHE -DQ4_MAX_SLOTS=$(Q4_MAX_SLOTS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 else
 $(CB_BINS): $(Q4CTX)/qsa_samp_topk.s $(Q4CTX)/gfx12_asm.py $(Q4CTX)/build_qsa.sh | $(BUILD)
 	@test -n "$(LLVM)" || { echo "qwen4_kfd_cb requires LLVM (llvm-mc/ld.lld/llvm-objdump) for its sampling kernel; pass LLVM=<dir>" >&2; exit 1; }
@@ -198,7 +198,7 @@ $(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwe
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 $(BUILD)/main_cb.o: main.asm dflash2_qwen4.asm sampling_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) $(CB_BINS) $(CFG_CB) | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -DSERVE_CB -DQ4_MAX_SLOTS=$(Q4_MAX_SLOTS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -DSERVE_CB -DCB_PREFIX_CACHE -DQ4_MAX_SLOTS=$(Q4_MAX_SLOTS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/qwen4_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS)) | cb-vram-check
 	ld -static -nostdlib -z noexecstack -o $@ $^

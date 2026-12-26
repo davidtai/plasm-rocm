@@ -1575,26 +1575,7 @@ qwen4_prefill_chunk:
     dec rax
     shl rax,15
     lea rsi,[rbx+PFA_RES_HC+rax]
-    mov rdi,[g_state]
-%assign _d 0
-%rep 2
-    PF_KA r9
-  %if _d == 0
-    lea rdx,[rdi+ACT_RES_HC]
-  %else
-    lea rdx,[rdi+ACT_H_MTP]
-  %endif
-    mov [r9+0x00],rdx
-    mov [r9+0x08],rsi
-    mov dword [r9+0x10],Q4_HC_DIM
-    push rdi
-    push rsi
-    mov edx,(Q4_HC_DIM / 4)
-    ENQM KSLOT_COPY_F32, 256, 0, (1 - _d)
-    pop rsi
-    pop rdi
-%assign _d (_d + 1)
-%endrep
+    call pf_copy_last_hidden
 .no_copy:
     ; 5. blk.40 MTP KV for the rows that have a next token
     ;    Skipped when DFlash2 is active and MTP cannot run (non-CB, or single-slot CB MAX_SLOTS==1).
@@ -2159,6 +2140,44 @@ pf_mtp_block:
     pop r15
     pop r12
     ret
+
+pf_copy_last_hidden:
+    mov rdi,[g_state]
+%assign _d 0
+%rep 2
+    PF_KA r9
+  %if _d == 0
+    lea rdx,[rdi+ACT_RES_HC]
+  %else
+    lea rdx,[rdi+ACT_H_MTP]
+  %endif
+    mov [r9+0x00],rdx
+    mov [r9+0x08],rsi
+    mov dword [r9+0x10],Q4_HC_DIM
+    push rdi
+    push rsi
+    mov edx,(Q4_HC_DIM / 4)
+    ENQM KSLOT_COPY_F32, 256, 0, (1 - _d)
+    pop rsi
+    pop rdi
+%assign _d (_d + 1)
+%endrep
+    ret
+
+%ifdef CB_PREFIX_CACHE
+global qwen4_prefill_head
+qwen4_prefill_head:
+    mov rax,[g_arena]
+    add rax,KSLOT_KERNARG_BASE
+    mov [g_ka_ptr],rax
+    mov dword [pf_ndisp],0
+    call pf_copy_last_hidden
+    call pf_lm_tail
+    call pf_sync
+    mov rax,[g_arena]
+    mov eax,[rax+KSLOT_HOST_ARGMAX]
+    ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; pf_lm_tail: output HC mix + LM head + 2-stage argmax for ACT_RES_HC (main.asm:1193-1235, B=1)

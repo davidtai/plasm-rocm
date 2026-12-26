@@ -377,6 +377,8 @@ def cb_main():
             o = script(ids)
             if o == "crash":
                 os._exit(3)
+            if b"usage" in bytes(x for x in ids if x < 256):
+                emit("P:%x:%x" % (rid, n // 2))
             if o == "eos":  # PR #104 .pf_finish_zero: "D:<rid>:0" with no token and no stats
                 emit("D:%x:%x" % (rid, 0))
                 continue
@@ -750,6 +752,7 @@ def native_tests(ctx, mode):
         assert msg == {"role": "assistant", "content": "Echo: Again: 1234 café \U0001f642"}, msg
         assert r["choices"][0]["finish_reason"] == "stop"
         assert r["usage"]["prompt_tokens"] == len(want) and r["object"] == "chat.completion"
+        assert "prompt_tokens_details" not in r["usage"], r["usage"]
         assert r["id"].startswith("chatcmpl-")
         # random contents keep the PR #104 ids
         rnd = random.Random(1)
@@ -1386,6 +1389,16 @@ def native_tests(ctx, mode):
 
     def t_include_usage():
         u = [{"role": "user", "content": "usage"}]
+
+        def check_cached(usage):
+            if mode == "cb":
+                assert usage["prompt_tokens_details"] == {"cached_tokens": usage["prompt_tokens"] // 2}, usage
+            else:
+                assert "prompt_tokens_details" not in usage, usage
+
+        st, r = http_json(port, "POST", "/v1/chat/completions", chat(u))
+        assert st == 200, r
+        check_cached(r["usage"])
         # true: a usage chunk (choices: []) after the finish chunk; not given: the usage on the finish chunk (the
         # proxy's long-standing default, which existing clients unpack); false: no usage
         for so, want in [
@@ -1401,6 +1414,8 @@ def native_tests(ctx, mode):
             fin = [i for i, e in enumerate(evs) if e.get("choices") and e["choices"][0].get("finish_reason")]
             use = [i for i, e in enumerate(evs) if "usage" in e]
             assert len(fin) == 1 and fin[0] == len(evs) - (2 if want == "chunk" else 1), evs
+            if want:
+                check_cached(evs[use[0]]["usage"])
             if want == "chunk":
                 assert use == [len(evs) - 1] and evs[-1]["choices"] == [] and "usage" not in evs[fin[0]], evs
             elif want == "finish":

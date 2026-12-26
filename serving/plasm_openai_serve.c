@@ -20,6 +20,7 @@
  *   SERVE_CB (qwen4_kfd_cb): engine also prints "S:<hex>" (max slots). Front sends <IIII 1, rid, n, max_new>
  *     (greedy) or <IIIIffIfQ 3, rid, n, max_new, temperature, top_p, top_k, min_p, seed>, then the ids; cancel
  *     is <II 2, rid>. Engine prints "T:<rid>:<tid>" per token, "M:"/"F:" speculative stats and "D:<rid>:<cnt>".
+ *     Engines with prefix reuse report "P:<rid>:<cached prompt tokens>" before the first token.
  *   Both stop at <|im_end|> / <|endoftext|> (not printed) or after max_new tokens.
  *
  * Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (stream or not; tools, tool_choice,
@@ -194,6 +195,7 @@ struct Req {
     int nu8;
     size_t calls_sent;
     uint32_t n_tokens;
+    int prompt_tokens_cached; /* negative until the engine reports P:<rid>:<count> */
     double t0, t_first;
     int stopped;     /* a stop string matched */
     int responded;   /* the final response went out (or the client is gone) */
@@ -224,7 +226,7 @@ typedef struct {
     int wout;      /* EPOLLOUT armed on in_fd */
     Req *qhead, *qtail;
     Req *active;   /* SERVE_STDIN: the request in flight */
-    Req **slots;   /* SERVE_CB: requests in flight */
+    Req **slots;   /* SERVE_CB requests in flight, indexed independently of engine slots */
     uint32_t nslots;   /* slots the running engine advertised (S:) */
     uint32_t slot_cap; /* allocated entries of slots (never shrinks; nslots <= slot_cap) */
     uint32_t nqueued;
@@ -796,12 +798,16 @@ static void eng_line(const char *s, size_t n) {
         return;
     }
     uint64_t f[5];
-    if (n > 2 && s[1] == ':' && (s[0] == 'T' || s[0] == 'D' || s[0] == 'M' || s[0] == 'F')) {
+    if (n > 2 && s[1] == ':' && (s[0] == 'T' || s[0] == 'D' || s[0] == 'M' || s[0] == 'F' || s[0] == 'P')) {
         int k = hex_fields(s + 2, n - 2, f, 5);
         if (s[0] == 'T' && k == 2) {
             Req *r = cb_find((uint32_t)f[0], NULL);
             if (r)
                 req_token(r, (int32_t)f[1]);
+        } else if (s[0] == 'P' && k == 2 && f[0] <= UINT32_MAX) {
+            Req *r = cb_find((uint32_t)f[0], NULL);
+            if (r && f[1] <= r->prompt.n)
+                r->prompt_tokens_cached = (int)f[1];
         } else if (s[0] == 'D' && k == 2) {
             uint32_t slot;
             Req *r = cb_find((uint32_t)f[0], &slot);
@@ -1220,8 +1226,11 @@ static void timings_json(Req *r, PlasmBuf *b, double t_end) {
 }
 
 static void usage_json(Req *r, PlasmBuf *b) {
-    plasm_buf_printf(b, "{\"prompt_tokens\":%zu,\"completion_tokens\":%u,\"total_tokens\":%zu}", r->prompt.n,
+    plasm_buf_printf(b, "{\"prompt_tokens\":%zu,\"completion_tokens\":%u,\"total_tokens\":%zu", r->prompt.n,
                      r->n_tokens, r->prompt.n + r->n_tokens);
+    if (r->prompt_tokens_cached >= 0)
+        plasm_buf_printf(b, ",\"prompt_tokens_details\":{\"cached_tokens\":%d}", r->prompt_tokens_cached);
+    plasm_buf_puts(b, "}");
 }
 
 /* the final chunk / JSON body. hit_length: the engine produced max_new tokens. */
@@ -1634,6 +1643,7 @@ static void handle_completion(Conn *c, int chat, const char *body, size_t blen, 
         req_free(r);
         return;
     }
+    r->prompt_tokens_cached = -1;
     r->conn = c;
     c->req = r;
     c->ka = keep_alive;
