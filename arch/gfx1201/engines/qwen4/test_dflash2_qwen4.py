@@ -300,6 +300,15 @@ def main():
         def batch():
             e = Engine(a.cb, df_on_args, engine_env(a.model_dir, blocks[0]), a.timeout)
             n = min(4, e.max_slots, len(PROMPTS))
+            if n >= 2:
+                # On turn eight the long prompt starts in slot zero. The short one writes
+                # the shared ring and finishes before the long one resumes alone.
+                for _ in range(7):
+                    e.cb_requests([(1, prompt_ids[0][:1], 1)])
+                mixed = e.cb_requests([(1, prompt_ids[-1], a.max_new), (2, prompt_ids[0], 1)])
+                tokens, steps, _ = mixed[1]
+                equal = tokens == cb_solo[-1] and mixed[2][0] == cb_solo[0][:1]
+                check("cb.interrupted_prefill", equal and steps == 0, f"tokens equal={equal}, DFlash-2 steps={steps}")
             first = e.cb_requests([(1, prompt_ids[0], a.max_new)])[1]
             together = e.cb_requests([(10 + i, prompt_ids[i], a.max_new) for i in range(n)])
             again = e.cb_requests([(20, prompt_ids[1], a.max_new)])[20]
