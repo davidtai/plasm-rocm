@@ -150,7 +150,7 @@ $(BUILD)/%.bin: kernels/%.asm kernels/q8_1_inline.inc $(ROOT)/toolchain/isa/rdna
 	nasm $(NASM_INC) -Wall -Werror -I kernels -f bin $< -o $@
 
 ifeq ($(PF),1)
-$(BUILD)/.qsa_stamp: $(wildcard $(Q4CTX)/qsa_*.s $(Q4CTX)/qsa_*.inc) $(Q4CTX)/qsa_pf_common.py $(Q4CTX)/gen_qsa_attn_pf_i8.py $(Q4CTX)/gen_qsa_attn_pf_f16_kv8.py $(Q4CTX)/gen_qsa_attn_pf_i8_kv8.py $(Q4CTX)/gfx12_asm.py $(Q4CTX)/build_qsa.sh $(BUILD)/.cfg_QSA_KV_F16 | $(BUILD)
+$(BUILD)/.qsa_stamp: $(wildcard $(Q4CTX)/qsa_*.s $(Q4CTX)/qsa_*.inc $(Q4CTX)/k_qsa_attn_pf_*.gfx1201.s) $(Q4CTX)/gfx12_asm.py $(Q4CTX)/build_qsa.sh $(BUILD)/.cfg_QSA_KV_F16 | $(BUILD)
 	@test -n "$(LLVM)" || { echo "PF=1 requires LLVM (llvm-mc/ld.lld/llvm-objdump); pass LLVM=<dir> or PF=0" >&2; exit 1; }
 	MCPU=gfx1201 QSA_KV_F16=$(QSA_KV_F16) LLVM=$(LLVM) OUT=$(CURDIR)/$(BUILD)/qsa bash $(Q4CTX)/build_qsa.sh
 	cp $(BUILD)/qsa/k_qsa_*.bin $(BUILD)/

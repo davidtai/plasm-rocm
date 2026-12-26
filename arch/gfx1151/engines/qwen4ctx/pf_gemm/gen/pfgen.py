@@ -2263,9 +2263,8 @@ def build_bf16_i8(cfg):
     BK = 128
     nK = K // BK
     k = Kern(name)
-    XP = BK + 16          # 144 B/row for 32 X_i8 rows (0 bank conflicts)
+    XP = BK + 16          # 144 B/row for 32 X_i8 rows (0 bank conflicts; XOFF = 0)
     WP = BK + 16          # 144 B/row for 64 W_i8 rows (0 bank conflicts)
-    XOFF = 0
     WOFF = BM * XP        # 4608
     XSOFF = WOFF + 64 * WP  # 13824 (32 f32 = 128 B)
     WSOFF = XSOFF + BM * 4  # 13952 (64 f32 = 256 B)

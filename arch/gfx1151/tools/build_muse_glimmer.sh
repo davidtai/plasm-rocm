@@ -54,7 +54,7 @@ ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd build/main.o build
 ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd_cb build/main_cb.o build/gguf_muse.o build/gguf_dflash2.o build/kfd.o
 
 for bin in build/muse_glimmer_kfd build/muse_glimmer_kfd_cb; do
-  if readelf -lW "$bin" | grep -q INTERP; then echo "$bin not static" >&2; exit 1; fi
+  if grep -q INTERP < <(readelf -lW "$bin"); then echo "$bin not static" >&2; exit 1; fi
 done
 sha256sum build/muse_glimmer_kfd build/muse_glimmer_kfd_cb
 echo "GFX1151 BUILD OK: $B/muse_glimmer/build (MG_MAX_SEQ=$MAX_SEQ, MG_MAX_SLOTS=$MAX_SLOTS)"

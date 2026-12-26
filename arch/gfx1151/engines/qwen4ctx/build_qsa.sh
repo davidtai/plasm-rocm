@@ -56,19 +56,22 @@ for s in "${SRCS[@]}"; do
       "$OUT/$k.bin" | tail -n 1
   fi
 done
-# Also build WMMA QSA prefill attention kernels:
+# Also assemble the hosted WMMA QSA prefill attention kernels:
 #   - k_qsa_attn_pf_i8.bin      (Arm 2: direct FP16 WMMA on FP16/F32 KV)
 #   - k_qsa_attn_pf_f16_kv8.bin (Arm 3/6: direct FP16 WMMA on 8.5-bit affine KV8)
 #   - k_qsa_attn_pf_i8_kv8.bin  (Arm 4: direct zero-requant INT8 WMMA on 8.5-bit affine KV8)
-if [ $# -eq 0 ] && [ -f "$HERE/gen_qsa_attn_pf_i8.py" ]; then
-  KV_FLAG=""
-  [ "$QSA_KV_F16" = 1 ] && KV_FLAG="--kv16"
-  for gen_pair in "gen_qsa_attn_pf_i8.py:k_qsa_attn_pf_i8:$KV_FLAG" "gen_qsa_attn_pf_f16_kv8.py:k_qsa_attn_pf_f16_kv8:" "gen_qsa_attn_pf_i8_kv8.py:k_qsa_attn_pf_i8_kv8:"; do
-    IFS=: read -r gpy kname gflag <<< "$gen_pair"
-    [ -f "$HERE/$gpy" ] || continue
-    python3 -I "$HERE/$gpy" --arch "$MCPU" $gflag -o "$OUT/${kname#k_}.$MCPU.s"
+if [ $# -eq 0 ]; then
+  PF_I8_SRC="k_qsa_attn_pf_i8.${MCPU}.s"
+  [ "$QSA_KV_F16" = 1 ] && PF_I8_SRC="k_qsa_attn_pf_i8_kv16.${MCPU}.s"
+  for asm_pair in \
+    "${PF_I8_SRC}:k_qsa_attn_pf_i8" \
+    "k_qsa_attn_pf_f16_kv8.${MCPU}.s:k_qsa_attn_pf_f16_kv8" \
+    "k_qsa_attn_pf_i8_kv8.${MCPU}.s:k_qsa_attn_pf_i8_kv8"; do
+    IFS=: read -r asm_file kname <<< "$asm_pair"
+    src_s="$HERE/$asm_file"
+    [ -f "$src_s" ] || { echo "missing hosted QSA asm $src_s" >&2; exit 1; }
     "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32 -filetype=obj \
-      "$OUT/${kname#k_}.$MCPU.s" -o "$OUT/$kname.o"
+      "$src_s" -o "$OUT/$kname.o"
     if [ "${NOLINK:-0}" = 1 ]; then
       cp "$OUT/$kname.o" "$OUT/$kname.so"
     else

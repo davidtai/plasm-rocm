@@ -207,8 +207,10 @@ def main():
         for l in r_on.stdout.splitlines():
             if any(k in l for k in ("Prefill", "Decoded", "DFlash-2")):
                 print(" ", l)
-        assert len(t_off) == len(t_on) >= 1 and not diffs, f"SWA-2048 wraparound parity FAILED: {diffs[:5]}"
-        print(f"  PASS: 2500-tok SWA-2048 wraparound 0/{len(t_off)} diffs!")
+        assert len(t_off) == len(t_on) == 48 and not diffs, (
+            f"SWA-2048 wraparound parity FAILED: off={len(t_off)} on={len(t_on)} diffs={diffs[:5]}"
+        )
+        print("  PASS: 2500-tok SWA-2048 wraparound 0/48 diffs!")
 
         print("\n=== TEST 2: Raw CB Edge Cases (2500-tok N=2, min bounds, bad frames, 16/16 CANCEL, 24-req churn) ===")
         cb = RawCBClient(a.cb, a.model_dir)
