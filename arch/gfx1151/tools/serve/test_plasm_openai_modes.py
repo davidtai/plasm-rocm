@@ -4,6 +4,7 @@
 """CPU-only unit tests for plasm_openai.py WMMA INT8 (0/1/2) and KV8 CLI/env precedence."""
 
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -14,10 +15,19 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+GFX1100_SERVE = HERE.parents[2] / "gfx1100" / "tools" / "serve" / "plasm_openai.py"
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import plasm_openai as po
+
+
+def _load_gfx1100_plasm_openai():
+    spec = importlib.util.spec_from_file_location("gfx1100_plasm_openai", GFX1100_SERVE)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def parse_cli(extra_args, env=None):
@@ -118,6 +128,27 @@ class TestPlasmOpenAIModePrecedence(unittest.TestCase):
                         os.environ.pop(k, None)
                     else:
                         os.environ[k] = v
+
+    def test_gfx1100_wmma_i8_cli_and_env_precedence(self):
+        po1100 = _load_gfx1100_plasm_openai()
+        base = ["--engine", "/bin/true", "--gguf", "m.gguf", "--udata", "u.cpp"]
+        a0 = po1100.build_arg_parser().parse_args(base)
+        self.assertIsNone(a0.wmma_i8_mode)
+        self.assertEqual(po1100.resolve_wmma_i8_mode(a0.wmma_i8_mode, {}), 0)
+        self.assertEqual(po1100.resolve_wmma_i8_mode(a0.wmma_i8_mode, {"PLASM_WMMA_I8": "1"}), 1)
+        self.assertEqual(po1100.resolve_wmma_i8_mode(a0.wmma_i8_mode, {"PLASM_WMMA_I8": "2"}), 2)
+        self.assertEqual(po1100.resolve_wmma_i8_mode(a0.wmma_i8_mode, {"PLASM_WMMA_I8_DECODE": "1"}), 2)
+        self.assertEqual(
+            po1100.resolve_wmma_i8_mode(a0.wmma_i8_mode, {"PLASM_WMMA_I8": "0", "PLASM_WMMA_I8_DECODE": "1"}),
+            0,
+        )
+
+        a1 = po1100.build_arg_parser().parse_args([*base, "--wmma-i8"])
+        self.assertEqual(po1100.resolve_wmma_i8_mode(a1.wmma_i8_mode, {"PLASM_WMMA_I8": "2"}), 1)
+        a2 = po1100.build_arg_parser().parse_args([*base, "--wmma-i8-decode"])
+        self.assertEqual(po1100.resolve_wmma_i8_mode(a2.wmma_i8_mode, {"PLASM_WMMA_I8": "1"}), 2)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            po1100.build_arg_parser().parse_args([*base, "--wmma-i8", "--wmma-i8-decode"])
 
 
 if __name__ == "__main__":

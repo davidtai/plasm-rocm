@@ -689,12 +689,10 @@ dispatch_dec_attn:
     cmp dword [g_kv8],0
     jne .enq_gate_kv8
     ENQ_REG KSLOT_GQA_GATE_Q8, eax, 32, 0, 1
-    add rsp,8
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
+    jmp .g11_ret
+.enq_gate_kv8:
+    ENQ_REG KSLOT_GQA_GATE_Q8_KV8, eax, 32, 0, 1
+    jmp .g11_ret
 
 .g11_splitkv:
     mov r13d,4                  ; n_splits = 16 for SWA or global < 8192
@@ -717,10 +715,18 @@ dispatch_dec_attn:
     mov [r9+0x20],r10           ; row_meta + row0
     mov eax,[rbp + MGLayer.is_swa]
     mov [r9+0x28],eax
+    cmp dword [g_kv8],0
+    jne .g11_sb_kv8
     mov edx,MG_FULL_SLOT_BYTES
     test eax,eax
     jz .g11_sb_skv
     mov edx,MG_SWA_SLOT_BYTES
+    jmp .g11_sb_skv
+.g11_sb_kv8:
+    mov edx,MG_FULL_SLOT_BYTES_KV8
+    test eax,eax
+    jz .g11_sb_skv
+    mov edx,MG_SWA_SLOT_BYTES_KV8
 .g11_sb_skv:
     mov [r9+0x2C],edx
     mov [r9+0x30],r12d          ; B
@@ -733,8 +739,24 @@ dispatch_dec_attn:
     shl eax,9                   ; n_rtiles * 2 * 256
     mov ecx,r13d
     shl eax,cl                  ; * n_splits
+    cmp dword [g_kv8],0
+    jne .g11_skv_kv8_sel
+    cmp dword [g_wmma_i8],1
+    je .g11_skv_i8
     ENQ_REG KSLOT_GQA_SPLITKV_S1, eax, 256, 16384, 1
+    jmp .g11_skv_s2
+.g11_skv_i8:
+    ENQ_REG KSLOT_GQA_SPLITKV_S1_I8, eax, 256, 16384, 1
+    jmp .g11_skv_s2
+.g11_skv_kv8_sel:
+    cmp dword [g_wmma_i8],1
+    je .g11_skv_i8_kv8
+    ENQ_REG KSLOT_GQA_SPLITKV_S1_KV8, eax, 256, 16384, 1
+    jmp .g11_skv_s2
+.g11_skv_i8_kv8:
+    ENQ_REG KSLOT_GQA_SPLITKV_S1_I8_KV8, eax, 256, 16384, 1
 
+.g11_skv_s2:
     mov ecx,r13d
     mov edx,1
     shl edx,cl                  ; n_splits
@@ -754,14 +776,12 @@ dispatch_dec_attn:
     mov eax,r12d
     shl eax,12                  ; B * 32 * 128
     ENQ_REG KSLOT_GQA_SPLITKV_S2, eax, 128, 0, 1
+.g11_ret:
     add rsp,8
     pop r14
     pop r13
     pop r12
     pop rbx
-    ret
-.enq_gate_kv8:
-    ENQ_REG KSLOT_GQA_GATE_Q8_KV8, eax, 32, 0, 1
     ret
 %else
     push rbx
@@ -2412,10 +2432,19 @@ dflash_draft_batch:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_CONV_PROJ_DIM
     mov [r9+0x1C],r14d
+    cmp dword [g_wmma_i8],0
+    jne .dfb_attn_conv_i8
     lea eax,[r14d + 7]
     shr eax,3
     imul eax,eax,(DF_CONV_PROJ_DIM / 8) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
+    jmp .dfb_attn_conv_done
+.dfb_attn_conv_i8:
+    lea eax,[r14d + 31]
+    shr eax,5
+    imul eax,eax,(DF_CONV_PROJ_DIM / 32) * 64
+    ENQ_REG KSLOT_DF_BF16_MM_I8, eax, 64, 2304, 1
+.dfb_attn_conv_done:
 
     ; 3c. attn_conv side=0 (block_k = K) + inline Q8_1 -> ACT_X_Q8
     ALLOC_KA r9
@@ -2564,10 +2593,19 @@ dflash_draft_batch:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_CONV_PROJ_DIM
     mov [r9+0x1C],r14d
+    cmp dword [g_wmma_i8],0
+    jne .dfb_ffn_conv_i8
     lea eax,[r14d + 7]
     shr eax,3
     imul eax,eax,(DF_CONV_PROJ_DIM / 8) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
+    jmp .dfb_ffn_conv_done
+.dfb_ffn_conv_i8:
+    lea eax,[r14d + 31]
+    shr eax,5
+    imul eax,eax,(DF_CONV_PROJ_DIM / 32) * 64
+    ENQ_REG KSLOT_DF_BF16_MM_I8, eax, 64, 2304, 1
+.dfb_ffn_conv_done:
 
     ; 3k. ffn_conv side=0 (block_k = K) + inline Q8_1 -> ACT_X_Q8
     ALLOC_KA r9
@@ -2689,10 +2727,19 @@ dflash_draft_batch:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_SEL_RANK
     mov [r9+0x1C],r14d
+    cmp dword [g_wmma_i8],0
+    jne .dfb_sel_i8
     lea eax,[r14d + 7]
     shr eax,3
     imul eax,eax,(DF_SEL_RANK / 8) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
+    jmp .dfb_sel_done
+.dfb_sel_i8:
+    lea eax,[r14d + 31]
+    shr eax,5
+    imul eax,eax,(DF_SEL_RANK / 32) * 64
+    ENQ_REG KSLOT_DF_BF16_MM_I8, eax, 64, 2304, 1
+.dfb_sel_done:
 
     ; 6. Shared target LM head on all B rows -> ACT_DF_LOGITS
     lea rdi,[r15 + ACT_DF_LOGITS]

@@ -147,9 +147,9 @@ class Utf8Stream:
 
 
 class Engine:
-    def __init__(self, path, wmma_i8=False):
+    def __init__(self, path, wmma_i8=0):
         self.path = path
-        self.wmma_i8 = bool(wmma_i8)
+        self.wmma_i8 = int(wmma_i8)
         self.lock = threading.Lock()
         self.p = None
         self.max_total = 0
@@ -159,7 +159,8 @@ class Engine:
     def start(self):
         self.ready = False
         env = os.environ.copy()
-        env["PLASM_WMMA_I8"] = "1" if self.wmma_i8 else "0"
+        env.pop("PLASM_WMMA_I8_DECODE", None)
+        env["PLASM_WMMA_I8"] = str(self.wmma_i8)
         self.p = subprocess.Popen(
             [self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env
         )
@@ -218,11 +219,50 @@ class Engine:
         self.start()
 
 
+def resolve_wmma_i8_mode(cli_mode, env=None):
+    if cli_mode is not None:
+        return int(cli_mode)
+    env = os.environ if env is None else env
+    env_i8 = env.get("PLASM_WMMA_I8", "")
+    if env_i8 in ("0", "1", "2"):
+        return int(env_i8)
+    if env.get("PLASM_WMMA_I8_DECODE", "0") == "1":
+        return 2
+    return 0
+
+
+def build_arg_parser():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--engine", required=True)
+    ap.add_argument("--gguf", required=True, help="shard 1 of the UD-Q4_K_M GGUF (tokenizer metadata)")
+    ap.add_argument("--udata", required=True, help="llama.cpp v1.1.1 src/unicode-data.cpp (Unicode classes)")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=18563)
+    ap.add_argument("--model-id", default="qwen4-35b-a3b-plasm")
+    wmma_grp = ap.add_mutually_exclusive_group()
+    wmma_grp.add_argument(
+        "--wmma-i8",
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=1,
+        default=None,
+        help="enable full opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
+    )
+    wmma_grp.add_argument(
+        "--wmma-i8-decode",
+        dest="wmma_i8_mode",
+        action="store_const",
+        const=2,
+        help="enable INT8 WMMA for concurrent decode and batched DFlash-2 only (sets PLASM_WMMA_I8=2)",
+    )
+    return ap
+
+
 class App:
     def __init__(self, a):
         self.a = a
         self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine, wmma_i8=getattr(a, "wmma_i8", False))
+        self.eng = Engine(a.engine, wmma_i8=resolve_wmma_i8_mode(getattr(a, "wmma_i8_mode", None)))
 
     def prepare(self, body, chat):
         if chat:
@@ -469,20 +509,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--engine", required=True)
-    ap.add_argument("--gguf", required=True, help="shard 1 of the UD-Q4_K_M GGUF (tokenizer metadata)")
-    ap.add_argument("--udata", required=True, help="llama.cpp v1.1.1 src/unicode-data.cpp (Unicode classes)")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=18563)
-    ap.add_argument("--model-id", default="qwen4-35b-a3b-plasm")
-    ap.add_argument(
-        "--wmma-i8",
-        action="store_true",
-        default=os.environ.get("PLASM_WMMA_I8", "0") == "1",
-        help="enable opt-in INT8 WMMA path in the child engine (sets PLASM_WMMA_I8=1)",
-    )
-    a = ap.parse_args()
+    a = build_arg_parser().parse_args()
     Handler.app = App(a)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True

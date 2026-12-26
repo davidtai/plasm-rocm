@@ -177,7 +177,7 @@
     v_wmma_f32_16x16x16_f16 v[\o1_lo:\o1_hi], v[152:159], v[72:79], v[\o1_lo:\o1_hi]
 .endm
 
-// Online softmax + P_f16 replicated WMMA B pack + VOPD O *= alpha
+// Online softmax and P_f16 WMMA B pack (see k_gqa_wmma_pf.s)
 .macro ONLINE_SOFTMAX_RESCALE skip_lbl
     v_max_f32_e32 v144, v72, v73
     v_max_f32_e32 v145, v74, v75

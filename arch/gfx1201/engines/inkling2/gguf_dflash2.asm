@@ -1032,12 +1032,7 @@ df2_score_pos:
     pop rbx
     ret
 
-; ============================================================================
-; df2_select_walk(edi = anchor_tok, rsi = u32* cand[7,16],
-;                 rdx = f32* unary[7,16], rcx = f32* gates[7,256],
-;                 r8  = u32* out_draft[7])
-; Greedy 7-step selector walk with post-correction 30*tanh(s/30) softcap.
-; ============================================================================
+; Greedy wrapper around df2_select_walk_sample.
 df2_select_walk:
     xor r9d,r9d                 ; out_probs = NULL
     sub rsp,8

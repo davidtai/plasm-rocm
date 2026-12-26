@@ -5577,7 +5577,7 @@ run_cli_request:
 .tf_cnt_ok:
     sub r12d,r13d               ; r12d = n_prefill (>= 1)
 
-    ; Open PLASM_KLD_DUMP file if set and write 16B MSLGT001 header (magic + u32 rows + u32 vocab)
+    ; Open PLASM_KLD_DUMP file if set and emit the 16B KLD logit-dump prologue.
     mov rsi,[g_kld_dump_path]
     test rsi,rsi
     jz .tf_pf_start

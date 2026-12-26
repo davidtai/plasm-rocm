@@ -682,7 +682,7 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        24, 26, R_IMM(4)
     R4_S_LSHL_B32        24, 24, R_IMM(4)
 %ifdef MG_TP
-    ; TP: split this row's 16-pos tiles across the n_splits WGs like the coop path.
+    ; TP: partition tile range for this WG (same stride as coop path).
     ; s66 = last position of this split (loop bound instead of cur_pos).
     R4_S_SUB_CO_U32      62, 20, 24
     R4_S_LSHR_B32        62, 62, R_IMM(4)

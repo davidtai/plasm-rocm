@@ -126,8 +126,7 @@ bits 64
 %define LDS_K_SCALE     2048
 %define LDS_VT_F16      4096
 
-; Quantize 4 consecutive floats -> packed i8x4 in dst (v_cvt_pk_u8_f32 uses RNE).
-; Uses s54 = 0x80808080. Modifies f0..f3 in place.
+; Pack 4 f32 lanes into i8x4 via RNE (s54 = 0x80808080); clobbers f0..f3.
 %macro QUANT4_I8_FAST_PACK 7
     R4_V_DUAL_FMAAK_F32  %2, R_VSRC(%6), %2, %3, R_VSRC(%7), %3, 0x43000000
     R4_V_DUAL_FMAAK_F32  %4, R_VSRC(%6), %4, %5, R_VSRC(%7), %5, 0x43000000
