@@ -43,8 +43,11 @@ SHAPES = {
 
 
 def tag_of(shape, bm, bn, bk, nb, w, split, wn, epi, pf=0):
-    return f"ergo_sd_{shape}_e{epi}_m{bm}_n{bn}_k{bk}_b{nb}_w{w}_s{split}" + (f"_wn{wn}" if wn != 1 else "") + (
-        f"_pf{pf}" if pf else "")
+    return (
+        f"ergo_sd_{shape}_e{epi}_m{bm}_n{bn}_k{bk}_b{nb}_w{w}_s{split}"
+        + (f"_wn{wn}" if wn != 1 else "")
+        + (f"_pf{pf}" if pf else "")
+    )
 
 
 def main():
@@ -61,11 +64,31 @@ def main():
         pf = int(f[9]) if len(f) > 9 else 0
         N, K = SHAPES[shape]
         o = {2: "fp32"}.get(epi, "bf16")
-        args = {"Y": Ptr(o), "X": Ptr("bf16"), "W": Ptr("bf16"), "Inbox0": Ptr("bf16"), "Inbox1": Ptr("bf16"),
-                "Inbox2": Ptr("bf16"), "Inbox3": Ptr("bf16"), "Part": Ptr("fp32"), "Cnt": Ptr("i32"),
-                "M": 449, "rows_per_rank": 113, "N": N, "K": K, "EPI": epi, "BLOCK_M": bm, "BLOCK_N": bn,
-                "BLOCK_K": bk, "NUM_BUFFERS": nb, "SPLIT_K": split, "GROUP_XCD": 1, "num_warps": w,
-                "WARP_N_BITS": wn, "PF_DIST": pf}
+        args = {
+            "Y": Ptr(o),
+            "X": Ptr("bf16"),
+            "W": Ptr("bf16"),
+            "Inbox0": Ptr("bf16"),
+            "Inbox1": Ptr("bf16"),
+            "Inbox2": Ptr("bf16"),
+            "Inbox3": Ptr("bf16"),
+            "Part": Ptr("fp32"),
+            "Cnt": Ptr("i32"),
+            "M": 449,
+            "rows_per_rank": 113,
+            "N": N,
+            "K": K,
+            "EPI": epi,
+            "BLOCK_M": bm,
+            "BLOCK_N": bn,
+            "BLOCK_K": bk,
+            "NUM_BUFFERS": nb,
+            "SPLIT_K": split,
+            "GROUP_XCD": 1,
+            "num_warps": w,
+            "WARP_N_BITS": wn,
+            "PF_DIST": pf,
+        }
         tag = tag_of(shape, bm, bn, bk, nb, w, split, wn, epi, pf)
         try:
             _, s = compile_kernel(_ergo_dense_gemm, args, num_warps=w, out_dir=str(out), tag=tag)
@@ -74,8 +97,21 @@ def main():
         except Exception as ex:  # noqa: BLE001
             print(f"== {tag}: FAILED {type(ex).__name__}: {str(ex)[:600]}", flush=True)
             continue
-        subprocess.run([sys.executable, str(TOOLS / "hsaco2plasm.py"), tag, "--build", str(out), "--out",
-                        str(out / "plasm"), "--objdump", objdump], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            [
+                sys.executable,
+                str(TOOLS / "hsaco2plasm.py"),
+                tag,
+                "--build",
+                str(out),
+                "--out",
+                str(out / "plasm"),
+                "--objdump",
+                objdump,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
         print(f"IMPORTED {tag}", flush=True)
 
 

@@ -11,13 +11,14 @@ inside the request; what belongs to another wave gets the weight 0. OP of a unit
 
 P3DONE: every wave counts here when it comes from P3, and P4 ends (and uses BANK0) only when all 8 have: P3 keeps its queries in the LDS that
 the reductions of P4 and P5 use."""
+
 from . import lds as L
 from . import regs as R
 from .asm import S
 from .boxes import BOX, LTAB
+from .heads import across
 from .phase import Phase
 from .sync import Op
-from .heads import across
 
 L.CNT.setdefault("P3DONE", 0x0EC)
 OP, ML, ATT = BOX["OP"], BOX["ML"], BOX["ATT"]
@@ -26,7 +27,7 @@ OP, ML, ATT = BOX["OP"], BOX["ML"], BOX["ATT"]
 def att_lanes(a, va):
     """va = offset of lane l in ATT: dims 8 (l & 15) ..+7 of the head, the copies k + 4 in lanes 16..31"""
     a.i(f"v_lshlrev_b32_e32 {va}, 8, {R.VLANE}")
-    a.i(f"v_and_b32_e32 {va}, 0xe00, {va}")                                   # block of 16 columns
+    a.i(f"v_and_b32_e32 {va}, 0xe00, {va}")  # block of 16 columns
     a.i(f"v_and_b32_e32 {R.VS[0]}, 1, {R.VLANE}")
     a.i(f"v_lshl_add_u32 {va}, {R.VS[0]}, 4, {va}")
     a.i(f"v_lshrrev_b32_e32 {R.VS[0]}, 4, {R.VLANE}")
@@ -50,8 +51,12 @@ class Merge(Phase):
     def under_p1(self, a, sy, rf, step):
         T = R.T
         if step == 0:
-            self.c = dict(u0=rf.s(name="first unit"), S=rf.s(name="units of the request"), rec=rf.s(name="unit record, first word"))
-            self.p = dict(up=rf.s(2, name="unit plan"), glob=rf.s(name="is_glob"))
+            self.c = dict(  # noqa: C408
+                u0=rf.s(name="first unit"),
+                S=rf.s(name="units of the request"),
+                rec=rf.s(name="unit record, first word"),
+            )
+            self.p = dict(up=rf.s(2, name="unit plan"), glob=rf.s(name="is_glob"))  # noqa: C408
             sy.karg(self.p["up"], "units")
             a.i(f"s_load_b32 {self.p['glob']}, {R.LTE}, 0x{LTAB['is_glob']:x}")
             return
@@ -69,14 +74,14 @@ class Merge(Phase):
         a.smov(c["u0"], 0)
         a.smov(c["S"], 0)
         v = R.VS
-        for g in reversed(range(8)):                                         # record: slot, rows, first row, last (bytes); rows 0: no unit
+        for g in reversed(range(8)):  # record: slot, rows, first row, last (bytes); rows 0: no unit
             a.i(f"v_bfe_u32 {v[0]}, {self.v[g]}, 16, 8")
             a.i(f"v_bfe_u32 {v[1]}, {self.v[g]}, 8, 8")
             a.i(f"v_sub_nc_u32_e32 {v[0]}, {R.H}, {v[0]}")
             a.i(f"v_cmp_lt_u32_e32 vcc_lo, {v[0]}, {v[1]}")
             a.i(f"s_ctz_i32_b32 {T[0]}, vcc_lo")
             a.sadd(T[0], T[0], 32 * g)
-            a.i(f"s_bcnt1_i32_b32 {T[1]}, vcc_lo")                           # SCC = any
+            a.i(f"s_bcnt1_i32_b32 {T[1]}, vcc_lo")  # SCC = any
             a.i(f"s_cselect_b32 {c['u0']}, {T[0]}, {c['u0']}")
             a.sadd(c["S"], c["S"], T[1])
         a.i(f"s_lshl_b32 {T[0]}, {c['u0']}, 4")
@@ -99,7 +104,12 @@ class Merge(Phase):
         sy.arrive("P3DONE")
         wait, end, big, polled, few = (a.newlabel(x) for x in ("mw", "me", "mb", "mp", "mf"))
         pml, pop, pop1 = (rf.s(2, name=n) for n in ("ML of the request", "OP window", "OP pair 1"))
-        P, odd, s, own = rf.s(name="pairs"), rf.s(name="S is odd"), rf.s(name="first pair of the window"), rf.s(name="lanes with own units")
+        P, odd, s, own = (
+            rf.s(name="pairs"),
+            rf.s(name="S is odd"),
+            rf.s(name="first pair of the window"),
+            rf.s(name="lanes with own units"),
+        )
         o = rf.v(64, 2, "OP: 16 pairs x 8 dims")
         ml = rf.v(16, 2, "ML of all units")
         me = rf.v(2, 2, "ML of the window")
@@ -148,6 +158,7 @@ class Merge(Phase):
         a.i(f"v_max_i32_e32 {q}, 0, {q}")
         a.i(f"v_lshlrev_b32_e32 {vo}, 3, {q}")
         a.c("OP: 16 l from unit 2 q - odd on; pair 0 without its first unit reads the second one twice")
+
         def first(pair, d):
             a.i(f"s_cmp_eq_u32 {pair}, 0")
             a.i(f"s_cselect_b32 {T[4]}, {odd}, 0")
@@ -176,7 +187,15 @@ class Merge(Phase):
         a.add64(pop, pop, T[7])
         a.i(f"v_min_u32_e32 {vm}, {t}, {R.VLANE}")
         a.i(f"v_lshlrev_b32_e32 {vm}, 3, {vm}")
-        sy.poll([Op(o.sub(0, 4), va0, pop, oop), Op(o.sub(4, 4), va1, pop1, oop), Op(ml.sub(0, 2), vm, pml, oml), Op(me, vo, pml, oml)], self.site(1))
+        sy.poll(
+            [
+                Op(o.sub(0, 4), va0, pop, oop),
+                Op(o.sub(4, 4), va1, pop1, oop),
+                Op(ml.sub(0, 2), vm, pml, oml),
+                Op(me, vo, pml, oml),
+            ],
+            self.site(1),
+        )
         a.br("", polled)
 
         a.label(big)
@@ -185,15 +204,19 @@ class Merge(Phase):
         a.add64(pop, pop, T[7])
         a.i(f"s_sub_co_u32 {T[8]}, {P}, 1")
         vms = [vm, *vb]
-        for i, d in enumerate(vms):                                          # lane l: pair min(32 i + l, P - 1)
+        for i, d in enumerate(vms):  # lane l: pair min(32 i + l, P - 1)
             a.i(f"v_add_nc_u32_e32 {d}, {32 * i}, {R.VLANE}")
             a.i(f"v_min_u32_e32 {d}, {T[8]}, {d}")
             a.i(f"v_lshlrev_b32_e32 {d}, 1, {d}")
             a.i(f"v_subrev_nc_u32_e32 {d}, {odd}, {d}")
             a.i(f"v_max_i32_e32 {d}, 0, {d}")
             a.i(f"v_lshlrev_b32_e32 {d}, 3, {d}")
-        sy.poll([Op(ml.sub(4 * i, 4), d, pml, oml) for i, d in enumerate(vms)] + [Op(me, vo, pml, oml)]
-                + [Op(o.sub(4 * i, 4), va0 if i == 0 else R.VL16, pop, oop + 512 * i) for i in range(16)], self.site(2))
+        sy.poll(
+            [Op(ml.sub(4 * i, 4), d, pml, oml) for i, d in enumerate(vms)]
+            + [Op(me, vo, pml, oml)]
+            + [Op(o.sub(4 * i, 4), va0 if i == 0 else R.VL16, pop, oop + 512 * i) for i in range(16)],
+            self.site(2),
+        )
         for i in range(4):
             a.i(f"v_max_num_f32_e32 {ml[4 * i]}, {ml[4 * i]}, {ml[4 * i + 2]}")
         a.i(f"v_max3_num_f32 {ml[0]}, {ml[0]}, {ml[4]}, {ml[8]}")
@@ -203,7 +226,7 @@ class Merge(Phase):
         a.c("g = l exp(m - mx) of the own units")
         across(a, "max_num_f32", ml[0], ml[1])
         a.i(f"v_sub_f32_e32 {me[0]}, {me[0]}, {ml[0]}")
-        a.i(f"v_mul_f32_e32 {me[0]}, 0x3fb8aa3b, {me[0]}")                    # log2 e
+        a.i(f"v_mul_f32_e32 {me[0]}, 0x3fb8aa3b, {me[0]}")  # log2 e
         a.i(f"v_exp_f32_e32 {me[0]}, {me[0]}")
         a.i(f"v_mul_f32_e32 {me[0]}, {me[1]}, {me[0]}")
         a.i(f"v_cndmask_b32_e64 {acc[8]}, 0, {me[0]}, {own}")
@@ -217,6 +240,7 @@ class Merge(Phase):
                     for h in range(2):
                         d = acc[2 * r + h]
                         a.i(f"v_fma_mix_f32_bf16 {d}, {o[4 * i + r]}, {g}, {d} op_sel:[{h},0,0] op_sel_hi:[1,0,0]")
+
         add(range(2))
         a.i(f"s_cmp_gt_u32 {S_}, 32")
         a.br("scc0", few)
@@ -231,7 +255,7 @@ class Merge(Phase):
             t, u = ml[0], ml[1]
             a.smov(T[0], 0x76543210)
             a.smov(T[1], 0xFEDCBA98)
-            for i in range(8):                                               # lanes 0-15 and 16-31 hold the same dims
+            for i in range(8):  # lanes 0-15 and 16-31 hold the same dims
                 a.i(f"v_permlanex16_b32 {o[i]}, {acc[i]}, {T[0]}, {T[1]}")
             for i in range(0, 8, 2):
                 a.i(f"v_pk_add_f32 {acc.sub(i, 2)}, {acc.sub(i, 2)}, {o.sub(i, 2)}")

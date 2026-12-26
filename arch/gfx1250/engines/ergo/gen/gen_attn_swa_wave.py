@@ -22,6 +22,7 @@ Method: a wave takes 2 NB tokens x 8 heads of one KV head (NB blocks of 16 rows)
 keys. All scores of the window fit in its registers, so the softmax has one maximum and no partial results: S = K Q^T page by
 page, softmax, O = V^T P^T page by page. Keys and values are loaded straight into registers, as far ahead as there are free ones.
 """
+
 import sys
 from pathlib import Path
 
@@ -30,9 +31,9 @@ from wave_asm import WaveAsm
 
 OUT = Path(sys.argv[1])
 NB = int(sys.argv[2]) // 16
-TW = 2 * NB                                  # tokens a wave
-NU = 8 // TW                                 # waves a (tile, kv head)
-NP = 34                                      # key pages: 512 + 3 keys, any alignment
+TW = 2 * NB  # tokens a wave
+NU = 8 // TW  # waves a (tile, kv head)
+NP = 34  # key pages: 512 + 3 keys, any alignment
 assert NB in (1, 2)
 
 S_OUT, S_Q, S_K, S_V, S_BT, S_TILES, S_MPR, S_WIN = 4, 8, 10, 12, 18, 20, 23, 24
@@ -41,19 +42,20 @@ S_XL, S_XH, S_C, S_NEG, S_NINF, S_PAGE1 = 33, 34, 35, 2, 3, 25
 S_TOK, S_POS, S_SLOT, S_M = 36, 37, 38, 39
 T0, T1, T2, T3, T4, T5 = 40, 41, 42, 43, 44, 45
 S_LOWK, S_LOWV = 46, 47
-S_BASE = [48 + 2 * i for i in range(10)]     # base addresses of pages, in turn
-S_PID = 68                                   # page ids: 36
+S_BASE = [48 + 2 * i for i in range(10)]  # base addresses of pages, in turn
+S_PID = 68  # page ids: 36
 
 V_L, V_R, V_H, V_KA, V_VA, V_OA, V_NINF, V_C = 1, 2, 3, 4, 5, 6, 7, 8
 V_QA = [9, 10]
-V_LO, V_HI = [11, 12], [13, 14]              # first and last key of the rows of block b, relative to the lane's first key
-V_LS, V_NM = [16, 18], [20, 22]              # sum of P, - maximum of block b
-V_T = 24                                     # 24..27
-V_MX = [28, 32]                              # row maxima, 4 a block
-B0, NBLK = 40, 123                           # blocks of 8 registers
+V_LO, V_HI = [11, 12], [13, 14]  # first and last key of the rows of block b, relative to the lane's first key
+V_LS, V_NM = [16, 18], [20, 22]  # sum of P, - maximum of block b
+V_T = 24  # 24..27
+V_MX = [28, 32]  # row maxima, 4 a block
+B0, NBLK = 40, 123  # blocks of 8 registers
 
 
-def blk(i): return V(B0 + 8 * i)
+def blk(i):
+    return V(B0 + 8 * i)
 
 
 class G(WaveAsm):
@@ -74,7 +76,9 @@ class G(WaveAsm):
 a = G()
 s = a.s
 VG = B0 + 8 * NBLK
-s(f"G1250_KERNEL_DESC_FULL 0, 0, 96, 0x{0xE00F0000 | ((VG + 15) // 16 - 1):08x}, 0x00000384, 0x00000010, 0x0408, 0x0000")
+s(
+    f"G1250_KERNEL_DESC_FULL 0, 0, 96, 0x{0xE00F0000 | ((VG + 15) // 16 - 1):08x}, 0x00000384, 0x00000010, 0x0408, 0x0000"
+)
 s("G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2")
 s("G1250_S_SETREG_IMM32_B32 HWREG(26, 2, 1), 0x1")
 s(f"G1250_S_LOAD_B512 {S_OUT}, 0, 0")
@@ -92,15 +96,15 @@ a.v2("R4_V_AND_B32_E32", V_L, "R_IMM(31)", 0)
 a.v2("R4_V_AND_B32_E32", V_R, "R_IMM(15)", V_L)
 a.v2("R4_V_LSHRREV_B32_E32", V_H, "R_IMM(4)", V_L)
 a.v2("R4_V_LSHLREV_B32_E32", V_KA, "R_IMM(9)", V_R)
-a.v3("G1250_V_LSHL_ADD_U32", V_KA, V(V_H), "R_IMM(5)", V(V_KA))                    # K: key * 512 + half * 32
+a.v3("G1250_V_LSHL_ADD_U32", V_KA, V(V_H), "R_IMM(5)", V(V_KA))  # K: key * 512 + half * 32
 a.v2("R4_V_AND_B32_E32", V_T, "R_IMM(7)", V_L)
 a.v2("R4_V_LSHRREV_B32_E32", V_T + 1, "R_IMM(3)", V_R)
 a.v3("G1250_V_LSHL_ADD_U32", V_VA, V(V_H), "R_IMM(3)", V(V_T))
 a.v2("R4_V_LSHLREV_B32_E32", V_VA, "R_IMM(9)", V_VA)
-a.v3("G1250_V_LSHL_ADD_U32", V_VA, V(V_T + 1), "R_IMM(4)", V(V_VA))                # V: (lane & 7 + 8 half) * 512 + 16 * bit 3
+a.v3("G1250_V_LSHL_ADD_U32", V_VA, V(V_T + 1), "R_IMM(4)", V(V_VA))  # V: (lane & 7 + 8 half) * 512 + 16 * bit 3
 a.v2("R4_V_LSHLREV_B32_E32", V_OA, "R_IMM(8)", V_T)
 a.v3("G1250_V_LSHL_ADD_U32", V_OA, V(V_T + 1), "R_IMM(12)", V(V_OA))
-a.v3("G1250_V_LSHL_ADD_U32", V_OA, V(V_H), "R_IMM(4)", V(V_OA))                    # output: token * 4096 + head * 256 + half * 16
+a.v3("G1250_V_LSHL_ADD_U32", V_OA, V(V_H), "R_IMM(4)", V(V_OA))  # output: token * 4096 + head * 256 + half * 16
 a.v1("R4_V_MOV_B32_E32", V_C, S_C)
 a.v1("R4_V_MOV_B32_E32", V_NINF, S_NINF)
 s("R4_S_WAIT_KMCNT 0")
@@ -126,7 +130,9 @@ s(f"R4_S_SUB_CO_U32 {T2}, {T2}, R_IMM(1)")
 s(f"R4_S_LSHR_B32 {S_HIPG}, {T2}, R_IMM(4)")
 s(f"R4_S_SUB_CO_U32 {S_CNT}, {S_HIPG}, {S_LOPG}                     ; pages - 1")
 s(f"R4_S_LSHL_B32 {T3}, {S_LOPG}, R_IMM(4)")
-s(f"R4_S_SUB_CO_U32 {S_REL}, {S_POS}, {T3}                          ; position of the first token, relative to the first page")
+s(
+    f"R4_S_SUB_CO_U32 {S_REL}, {S_POS}, {T3}                          ; position of the first token, relative to the first page"
+)
 s(f"R4_S_LSHR_B32 {S_PAGE1}, {S_REL}, R_IMM(4)                      ; from this page on keys lie after a row")
 s(f"R4_S_MUL_I32 {T4}, {S_SLOT}, {S_MPR}")
 # page ids. Only entries of the request's row of the table are read: near its end one by one, up to the last page
@@ -144,7 +150,7 @@ s(f"R4_S_SUB_CO_U32 {T1}, {S_M}, R_IMM(1)")
 s(f"R4_S_LSHL_B32 {T5}, {S_KVH}, R_IMM(3)")
 for b in range(NB):
     a.v2("R4_V_ADD_NC_U32_E32", V_T + 2, f"R_IMM({2 * b})", V_T + 1)
-    a.v2("G1250_V_MIN_U32_E32", V_T + 2, T1, V_T + 2)                              # rows past the tile: its last token (unused)
+    a.v2("G1250_V_MIN_U32_E32", V_T + 2, T1, V_T + 2)  # rows past the tile: its last token (unused)
     a.v2("R4_V_ADD_NC_U32_E32", V_T + 2, S_TOK, V_T + 2)
     a.v3("G1250_V_LSHL_ADD_U32", V_T + 2, V(V_T + 2), "R_IMM(4)", V(V_T))
     a.v2("R4_V_ADD_NC_U32_E32", V_T + 2, T5, V_T + 2)
@@ -154,7 +160,7 @@ for b in range(NB):
 # ---- registers: Q as loaded (its second half is free after the conversion), a pool for keys and values, S on top
 QF = [list(range(8 * b, 8 * b + 8)) for b in range(NB)]
 SB = [[NBLK - NB * NP + NB * p + b for p in range(NP)] for b in range(NB)]
-free = list(range(8 * NB, NBLK - NB * NP))   # free blocks, oldest first
+free = list(range(8 * NB, NBLK - NB * NP))  # free blocks, oldest first
 
 
 def release(blocks):
@@ -211,7 +217,7 @@ for b in range(NB):
         for g in range(4):
             a.load(blk(QF[b][2 * w]) + 4 * g, V_QA[b], S_Q, w * 128 + g * 16, ("q", b))
 s("R4_S_WAIT_KMCNT 0")
-for p in range(1, NP):                       # pages past the last one: that one again (their P is 0)
+for p in range(1, NP):  # pages past the last one: that one again (their P is 0)
     if p >= 32:
         s(f"R4_S_CMP_LT_U32 {S_CNT}, R_IMM({p})")
         s(f"G1250_S_CSELECT_B32 {S_PID + p}, {S_PID + p - 1}, {S_PID + p}")
@@ -249,12 +255,12 @@ for p in range(NP):
 # ---- mask: key 16 p + 8 half + i, valid in [first key of the row, its position]
 for b in range(NB):
     a.v2("R4_V_ADD_NC_U32_E32", V_HI[b], f"R_IMM({2 * b})", V_T + 1)
-    a.v2("R4_V_ADD_NC_U32_E32", V_LO[b], S_POS, V_HI[b])                           # position of the row
+    a.v2("R4_V_ADD_NC_U32_E32", V_LO[b], S_POS, V_HI[b])  # position of the row
     a.v2("R4_V_ADD_NC_U32_E32", V_LO[b], "R_IMM(1)", V_LO[b])
     a.cmp("R4_V_CMP_GT_U32_E32", S_WIN, V_LO[b])
     a.v2("G1250_V_SUBREV_NC_U32_E32", V_LO[b], S_WIN, V_LO[b])
     a.v1("R4_V_MOV_B32_E32", V_T + 2, "R_IMM(0)")
-    a.v2("R4_V_CNDMASK_B32_E32", V_LO[b], V(V_LO[b]), V_T + 2)                     # its first key
+    a.v2("R4_V_CNDMASK_B32_E32", V_LO[b], V(V_LO[b]), V_T + 2)  # its first key
     s(f"R4_S_LSHL_B32 {T0}, {S_LOPG}, R_IMM(4)")
     a.v2("R4_V_LSHLREV_B32_E32", V_T + 2, "R_IMM(3)", V_H)
     a.v2("R4_V_ADD_NC_U32_E32", V_HI[b], S_REL, V_HI[b])
@@ -307,8 +313,12 @@ for b in range(NB):
             for i in range(0, 8, 2):
                 r = V(y + i)
                 a.bank(r, V(V_C), r, V(V_NM[b]))
-                a.valu(f"dd 0x{0xCC1F0000 | (r & 255):08x}, 0x{0x10000000 | (256 + V_C) | ((256 + (r & 255)) << 9) | ((256 + V_NM[b]) << 18):08x}"
-                       "   ; v_pk_fma_f32 r, C, r, -m", [r, r + 1], [V_C, V_NM[b], r, r + 1])
+                a.valu(
+                    f"dd 0x{0xCC1F0000 | (r & 255):08x}, 0x{0x10000000 | (256 + V_C) | ((256 + (r & 255)) << 9) | ((256 + V_NM[b]) << 18):08x}"
+                    "   ; v_pk_fma_f32 r, C, r, -m",
+                    [r, r + 1],
+                    [V_C, V_NM[b], r, r + 1],
+                )
         for y in x:
             for i in range(8):
                 a.v1("R4_V_EXP_F32_E32", y + i, V(y + i))
@@ -318,7 +328,7 @@ for b in range(NB):
         for i in range(8):
             y = x[i >> 2] + 2 * (i & 3)
             a.v3("G1250_V_CVT_PK_BF16_F32", x[0] + i, V(y), V(y + 1))
-        if len(ob) < 8 * NB:                 # the odd blocks of S: O first, then values
+        if len(ob) < 8 * NB:  # the odd blocks of S: O first, then values
             ob.append(SB[b][2 * g + 1])
         else:
             release([SB[b][2 * g + 1]])
@@ -329,9 +339,9 @@ for b in range(NB):
     a.v2("R4_V_ADD_F32_E32", V_LS[b], V(t), t + 1)
     a.v1("R4_V_RCP_F32_E32", V_LS[b], V(V_LS[b]))
 # ---- O^T = V^T . P^T
-ob = [ob[8 * b:8 * b + 8] for b in range(NB)]
+ob = [ob[8 * b : 8 * b + 8] for b in range(NB)]
 for g in range(NP // 2):
-    while nextv < 2 * g + 2:                 # a pool this small: wait for registers
+    while nextv < 2 * g + 2:  # a pool this small: wait for registers
         n = nextv
         feed(0, 1)
         assert nextv > n
@@ -357,7 +367,7 @@ for b in range(NB):
     s(f"R4_S_CMP_LT_U32 R_IMM({2 * b}), {S_M}")
     a.br("R4_S_CBRANCH_SCC0 .end")
     s(f"R4_S_CMP_EQ_U32 {S_M}, R_IMM({2 * b + 1})")
-    s(f"G1250_S_CSELECT_B32 S_EXEC_LO, S_LIT32, R_NEG(1), 0x00ff00ff       ; the last block may hold one token")
+    s("G1250_S_CSELECT_B32 S_EXEC_LO, S_LIT32, R_NEG(1), 0x00ff00ff       ; the last block may hold one token")
     s(f"R4_S_ADD_CO_U32 {T0}, {S_TOK}, R_IMM({2 * b})")
     s(f"R4_S_LSHL_B32 {T0}, {T0}, R_IMM(1)")
     s(f"R4_S_ADD_CO_U32 {T0}, {T0}, {S_KVH}")
@@ -392,10 +402,13 @@ for p in range(NP):
     s(f"G1250_S_LOAD_B32 {S_PID + p}, {S_BT}, 0, {T0}")
 a.br("R4_S_BRANCH .ids")
 s("times 4096 dd 0xBF800000            ; instruction prefetch reads past s_endpgm")
-a.write(OUT, f"""; Copyright (C) 2026 Advanced Micro Devices, Inc.
+a.write(
+    OUT,
+    f"""; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 ; k_cb_attn_swa_w{16 * NB}_ergo.asm: sliding-window attention of a large step, {16 * NB} rows and the whole window a wave.
 ; Generated: python3 gen/gen_attn_swa_wave.py <this file> {16 * NB} (contract and method: see there).
 bits 64
 %include "gfx1250_ext.inc"
-""")
+""",
+)

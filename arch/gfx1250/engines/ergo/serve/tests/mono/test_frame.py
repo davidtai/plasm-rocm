@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """The frame of the generator (sync.py, belt.py, phase.py, build.py) on the CPU emulator, 4 GPUs.
@@ -14,6 +13,7 @@ fail  P5 without row 3 of ATT and with a time bound: the kernel must end by itse
 dense checksums of all QKV, RT, SU, SD cells of all CUs
 whole phases 1-14 with stubs beside P5 and P10: the reset points E1 and E2
 args  wrong cut word, M = 0 and M = 17: error of phase 0"""
+
 import os
 import sys
 import types
@@ -22,16 +22,16 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../kernels/gen")]
-import ref  # noqa: E402
-import spec  # noqa: E402
-from mono import belt as BL  # noqa: E402
-from mono import build as B  # noqa: E402
-from mono import lds as L  # noqa: E402
-from mono import phase as P  # noqa: E402
-from mono import regs as R  # noqa: E402
-from mono.asm import S  # noqa: E402
-from mono.boxes import BOX  # noqa: E402
-from mono.sync import Op  # noqa: E402
+import ref
+import spec
+from mono import belt as BL
+from mono import build as B
+from mono import lds as L
+from mono import phase as P
+from mono import regs as R
+from mono.asm import S
+from mono.boxes import BOX
+from mono.sync import Op
 
 
 class Nop(P.Phase):
@@ -44,6 +44,7 @@ class Nop(P.Phase):
 
 class CopyAtt(Nop):
     """task (row r, head j) = 16 r + j, one a CU: columns 128 j ..+127 of row r of x_bf16 -> ATT, 8 copies"""
+
     gives = ("ATT",)
 
     def run(self, a, sy, rf):
@@ -62,7 +63,7 @@ class CopyAtt(Nop):
         a.add64(x, x, t)
         a.smul(t, R.N, 256)
         a.add64(x, x, t)
-        a.i(f"v_lshrrev_b32_e32 {va}, 1, {R.VLANE}")               # lane: block lane >> 1, half lane & 1
+        a.i(f"v_lshrrev_b32_e32 {va}, 1, {R.VLANE}")  # lane: block lane >> 1, half lane & 1
         a.i(f"v_and_b32_e32 {vb}, 1, {R.VLANE}")
         a.i(f"v_lshlrev_b32_e32 {va}, 9, {va}")
         a.i(f"v_lshl_add_u32 {va}, {vb}, 4, {va}")
@@ -80,11 +81,11 @@ class CopyAtt(Nop):
         rf.free(p, x, q, r, v, va, vb)
 
     def resets(self, a, sy, rf, point, rows, par):
-        if point == "PX":                                          # wave w: blocks 16 w .. +15 of copy K, by the 32 CUs with this K: CU >> 3 = 0
+        if point == "PX":  # wave w: blocks 16 w .. +15 of copy K, by the 32 CUs with this K: CU >> 3 = 0
             no = a.newlabel("cr")
             a.i(f"s_cmp_ge_u32 {R.C}, 8")
             a.br("scc1", no)
-            sy.reset(BOX["ATT"], [dict(copy=R.K, block=(R.W, 16, 0))], n=16, lane="tile", exec=R.XT)
+            sy.reset(BOX["ATT"], [dict(copy=R.K, block=(R.W, 16, 0))], n=16, lane="tile", exec=R.XT)  # noqa: C408
             a.label(no)
 
 
@@ -101,20 +102,26 @@ class SumAr1(Nop):
         sy.karg(mine, "inbox")
         sy.karg(xh, "x_hidden")
         a.wait0("km")
-        a.i(f"s_lshl_b32 {t}, {R.RANK}, 1")                         # own inbox pointer
+        a.i(f"s_lshl_b32 {t}, {R.RANK}, 1")  # own inbox pointer
         for d in range(4):
             a.i(f"s_cmp_eq_u32 {R.RANK}, {d}")
             for i in range(2):
                 a.i(f"s_cselect_b32 {q[i]}, {mine[2 * d + i]}, {q[i]}")
-        a.i(f"v_lshrrev_b32_e32 {va}, 2, {R.VLANE}")                # lane: stripe lane >> 2, 16 bytes lane & 3
+        a.i(f"v_lshrrev_b32_e32 {va}, 2, {R.VLANE}")  # lane: stripe lane >> 2, 16 bytes lane & 3
         a.i(f"v_and_b32_e32 {vb}, 3, {R.VLANE}")
         a.i(f"v_mul_u32_u24_e32 {va}, 0x{box.stride['c']:x}, {va}")
         a.i(f"v_lshl_add_u32 {va}, {vb}, 4, {va}")
         o = box.addr(a, p, base=q, par=R.PAR, c=(R.W, 32, 0))
-        a.smul(t, R.C, 64)                                          # row = CU: row group C >> 3 (512 B) and row C & 7 (64 B)
+        a.smul(t, R.C, 64)  # row = CU: row group C >> 3 (512 B) and row C & 7 (64 B)
         a.add64(p, p, t)
-        sy.poll([Op(v.sub(4 * (4 * g + i), 4), va, p, o + g * box.stride["src"] + 8 * i * box.stride["c"], "SYS")
-                 for g in range(4) for i in range(4)], self.site(1))
+        sy.poll(
+            [
+                Op(v.sub(4 * (4 * g + i), 4), va, p, o + g * box.stride["src"] + 8 * i * box.stride["c"], "SYS")
+                for g in range(4)
+                for i in range(4)
+            ],
+            self.site(1),
+        )
         a.smul(t, R.C, 32768)
         a.add64(xh, xh, t)
         a.smul(t, R.W, 4096)
@@ -122,7 +129,7 @@ class SumAr1(Nop):
         for i in range(4):
             for k in range(4):
                 for h in range(2):
-                    e = f"v_lshlrev_b32_e32 {{}}, 16, {{}}" if h == 0 else "v_and_b32_e32 {}, 0xffff0000, {}"
+                    e = "v_lshlrev_b32_e32 {}, 16, {}" if h == 0 else "v_and_b32_e32 {}, 0xffff0000, {}"
                     a.i(e.format(y[2 * k + h], v[4 * i + k]))
                     for g in range(1, 4):
                         a.i(e.format(R.VS[0], v[4 * (4 * g + i) + k]))
@@ -141,6 +148,7 @@ class SumAr1(Nop):
 
 class KvStub:
     """(C & 3) + 1 lines, cells of 16 x 512 B from the QKV matrix: row 128 (C + 7 line) + 16 k"""
+
     name, lines = "KV", R.LKV
 
     def entry(self, a, rf):
@@ -166,6 +174,7 @@ class KvStub:
             a.i(f"s_and_b32 {t}, {t}, 0x1ffffff")
             a.add64(at, ptr, t)
             b.tdm(at, b.D1)
+
         b.step(self, i, issue, 1, 1, (BL.Dense.LAST,))
         a.sadd(i, i, 1)
         a.i(f"s_cmp_lt_u32 {i}, {self.lines}")
@@ -175,6 +184,7 @@ class KvStub:
 
 class W1Stub:
     """NEX = 5 lines; cell k of line i: two runs of 4 KiB at 64 KiB distance"""
+
     name, lines = "W1", R.NEX
 
     def load(self, b):
@@ -201,6 +211,7 @@ class W1Stub:
             b.tdm(at, d1)
             a.add64(at, at, 1 << 16)
             b.tdm(at, d1, 4096)
+
         b.step(self, i, issue, 1, 2, (4092, 8188))
         a.sadd(i, i, 1)
         a.i(f"s_cmp_lt_u32 {i}, {self.lines}")
@@ -245,7 +256,7 @@ class BeltPhase(Nop):
 
     def run(self, a, sy, rf):
         self.sums(a, sy, rf, "KV", R.LKV, "SPP", False)
-        for g in range(2):                                         # nobody needs these: they only have to pass
+        for g in range(2):  # nobody needs these: they only have to pass
             sy.release(sy.take("WO", g))
         a.smov(R.NEX, 5)
         sy.arrive("T8CNT")
@@ -254,8 +265,18 @@ class BeltPhase(Nop):
 
 class DensePhase(BeltPhase):
     """every dense cell of the CU: slot 0..7 = the lines below, a wave each; k = wave & mask"""
+
     cells = ("QKV", "RT", "SU", "SD")
-    LINES = (("QKV", 0, 7), ("QKV", 1, 7), ("QKV", 2, 3), ("RT", 0, 1), ("SU", 0, 7), ("SU", 1, 7), ("SD", 0, 7), ("SD", 1, 7))
+    LINES = (
+        ("QKV", 0, 7),
+        ("QKV", 1, 7),
+        ("QKV", 2, 3),
+        ("RT", 0, 1),
+        ("SU", 0, 7),
+        ("SU", 1, 7),
+        ("SD", 0, 7),
+        ("SD", 1, 7),
+    )
 
     def run(self, a, sy, rf):
         base, acc, x, va, k, t = rf.s(2), rf.v(4), rf.v(4), rf.v(), rf.s(), R.T[0]
@@ -280,16 +301,29 @@ class DensePhase(BeltPhase):
         rf.free(base, acc, x, va, k)
 
 
-def cellsum(w, stride, row, at, mul=np.array([3 ** (15 - n) & 0xFFFFFFFF for n in range(16)], np.uint32)[:, None]):
+def cellsum(w, stride, row, at, mul=np.array([3 ** (15 - n) & 0xFFFFFFFF for n in range(16)], np.uint32)[:, None]):  # noqa: B008
     """what the belt phases compute of 16 rows x 512 B: w = matrix as dwords, stride = dwords a row, at = first byte of the columns"""
-    x, lane = np.stack([w[(row + i) * stride + at // 4:][:128] for i in range(16)]), np.arange(32)
-    parts = np.stack([x[lane & 15][lane[:, None], ((n >> 1) * 64 + 32 * (n & 1) + 16 * (lane >> 4))[:, None] // 4 + np.arange(4)] for n in range(16)])
+    x, lane = np.stack([w[(row + i) * stride + at // 4 :][:128] for i in range(16)]), np.arange(32)
+    parts = np.stack(
+        [
+            x[lane & 15][lane[:, None], ((n >> 1) * 64 + 32 * (n & 1) + 16 * (lane >> 4))[:, None] // 4 + np.arange(4)]
+            for n in range(16)
+        ]
+    )
     return (parts.reshape(16, -1) * mul).sum(0, dtype=np.uint32)
 
 
 def t_dense(work, wc):
     ok, rng = True, np.random.default_rng(5)
-    W = {n: rng.integers(0, 1 << 32, s, np.uint32) for n, s in (("wqkv", 2560 * 4096), ("gate", 256 * 4096), ("shared_up", 2048 * 4096), ("shared_dn", 8192 * 1024))}
+    W = {
+        n: rng.integers(0, 1 << 32, s, np.uint32)
+        for n, s in (
+            ("wqkv", 2560 * 4096),
+            ("gate", 256 * 4096),
+            ("shared_up", 2048 * 4096),
+            ("shared_dn", 8192 * 1024),
+        )
+    }
     mod = types.ModuleType("mono.densestub")
     mod.PHASES = {5: DensePhase(5)}
     sys.modules[mod.__name__] = mod
@@ -299,7 +333,13 @@ def t_dense(work, wc):
         B.build(P.Cfg((5, 5), flag), img)
         m = spec.Mono(f"{work}/dense_{flag}", M=7, ngpu=1, flags=2)
         m.weights(W)
-        got = m.run(img, phases=(5, 5), dump=["SPP"]).raw("SPP").view(np.uint32).reshape(-1)[:256 * 8 * 8 * 128].reshape(256, 8, 8, 128)
+        got = (
+            m.run(img, phases=(5, 5), dump=["SPP"])
+            .raw("SPP")
+            .view(np.uint32)
+            .reshape(-1)[: 256 * 8 * 8 * 128]
+            .reshape(256, 8, 8, 128)
+        )
         bad = {}
         for c in range(256):
             n, h = c & 15, c >> 4
@@ -341,7 +381,7 @@ def t_cut(work, wc):
     for i, flag in enumerate(("readback", "plain", "barrier")):
         img = f"{work}/cut_{flag}.bin"
         B.build(P.Cfg((1, 6), flag), img)
-        for M in ((7, 1, 16) if i == 0 else (7,)):
+        for M in (7, 1, 16) if i == 0 else (7,):
             m = spec.Mono(f"{work}/cut_{flag}_{M}", M=M, ngpu=4, seq=6 + i, flags=2)
             x = ref.bf(rng.standard_normal((M, 8192), np.float32))
             for g in range(4):
@@ -353,9 +393,14 @@ def t_cut(work, wc):
             good = spec.check(f"cut A {flag} M={M}: sum of 4 GPUs", hid[0], want, rel=0.012, abs_=6e-3)
             good &= all(h.tobytes() == hid[0].tobytes() for h in hid)
             for g in range(4):
-                good &= (r.raw("ATT", g) == 0xFFFF).all() and (np.fromfile(r.outs[("inbox", g)], np.uint16) == 0xFFFF).all()
+                good &= (r.raw("ATT", g) == 0xFFFF).all() and (
+                    np.fromfile(r.outs[("inbox", g)], np.uint16) == 0xFFFF
+                ).all()
                 good &= (r.raw("END", g)[:, :M] == (m.seq & 0x7FFFFFFF)).all()
-            print("ok  " if good else "FAIL", f"cut A {flag} M={M}: 4 GPUs identical, ATT and inboxes empty again, END = seq")
+            print(
+                "ok  " if good else "FAIL",
+                f"cut A {flag} M={M}: 4 GPUs identical, ATT and inboxes empty again, END = seq",
+            )
             ok &= bool(good)
         if wc:
             ok &= m.waitcheck(img) == 0
@@ -391,10 +436,10 @@ class Mark(Clean):
         a.i(f"s_cmp_lg_u32 {R.W}, 0")
         a.br("scc1", no)
         if point == "E1":
-            sy.reset(BOX["QPP"], [dict(piece=self.num, row=r, h=R.N)])
+            sy.reset(BOX["QPP"], [dict(piece=self.num, row=r, h=R.N)])  # noqa: C408
         else:
-            sy.reset(BOX["SPP"], [dict(row=r, n=self.num, h=R.N)])
-        sy.reset(BOX["T8"], [dict(par=par, copy=self.num & 7, row=(r, 1, 32))], exec=0xF)
+            sy.reset(BOX["SPP"], [dict(row=r, n=self.num, h=R.N)])  # noqa: C408
+        sy.reset(BOX["T8"], [dict(par=par, copy=self.num & 7, row=(r, 1, 32))], exec=0xF)  # noqa: C408
         a.label(no)
         rf.free(r)
 
@@ -425,19 +470,36 @@ def t_whole(work, wc):
         good = True
         for d in range(4):
             for g in range(4):
-                good &= spec.check(f"P5 {g} -> {d}", ref.unbf(r.get("AR1", g=g, dst=d)), ref.unbf(ref.gemm32(x, W[g])), rel=0.012, abs_=2e-3, show=False)
-                good &= spec.check(f"P10 {g} -> {d}", ref.unbf(r.get("AR2a", g=g, dst=d)), ref.unbf(ref.gemm32(z, W2[g])), rel=0.012, abs_=2e-3, show=False)
+                good &= spec.check(
+                    f"P5 {g} -> {d}",
+                    ref.unbf(r.get("AR1", g=g, dst=d)),
+                    ref.unbf(ref.gemm32(x, W[g])),
+                    rel=0.012,
+                    abs_=2e-3,
+                    show=False,
+                )
+                good &= spec.check(
+                    f"P10 {g} -> {d}",
+                    ref.unbf(r.get("AR2a", g=g, dst=d)),
+                    ref.unbf(ref.gemm32(z, W2[g])),
+                    rel=0.012,
+                    abs_=2e-3,
+                    show=False,
+                )
             q, s, t = (r.raw(n, d).view(np.uint32) for n in ("QPP", "SPP", "T8"))
             wq, wsp, wt = (np.zeros_like(v) for v in (q, s, t))
             other = seq & 1 ^ 1
-            for n in (7, 8, 9, 11, 12, 13):                        # E1: rows of the layer before
+            for n in (7, 8, 9, 11, 12, 13):  # E1: rows of the layer before
                 wq[n, :prev] = 0xFFFFFFFF
-                wt[other, n & 7, 32:32 + prev] = 0xFFFFFFFF
+                wt[other, n & 7, 32 : 32 + prev] = 0xFFFFFFFF
             for n, rows, par in ((1, M, seq & 1), (2, M, seq & 1), (3, M, seq & 1), (4, M, seq & 1), (8, prev, other)):
                 wsp[:rows, n] = 0xFFFFFFFF
-                wt[par, n & 7, 32:32 + rows] = 0xFFFFFFFF
+                wt[par, n & 7, 32 : 32 + rows] = 0xFFFFFFFF
             good &= (q == wq).all() and (s == wsp).all() and (t == wt).all()
-        print("ok  " if good else "FAIL", f"1-14 M={M} M_prev={prev} seq={seq}: 32 inbox pieces, E1 / E2 reset what they should and nothing else")
+        print(
+            "ok  " if good else "FAIL",
+            f"1-14 M={M} M_prev={prev} seq={seq}: 32 inbox pieces, E1 / E2 reset what they should and nothing else",
+        )
         ok &= bool(good)
         if wc:
             ok &= m.waitcheck(img) == 0
@@ -454,24 +516,34 @@ def t_belt(work, wc):
     mul = np.array([3 ** (15 - n) & 0xFFFFFFFF for n in range(16)], np.uint32)[:, None]
     lane = np.arange(32)
     for flag in ("readback", "plain", "barrier"):
-        for flags in ((0, 2) if flag == "plain" else (2,)):
+        for flags in (0, 2) if flag == "plain" else (2,):
             img = f"{work}/belt_{flag}.bin"
             B.build(P.Cfg((5, 5), flag), img)
             m = spec.Mono(f"{work}/belt_{flag}{flags}", M=7, ngpu=1, flags=flags)
-            m.weights({"wqkv": w, "wo": w[:4096 * 2048]})
+            m.weights({"wqkv": w, "wo": w[: 4096 * 2048]})
             r = m.run(img, phases=(5, 5), dump=["SPP", "QPP"])
             kv = r.raw("SPP").view(np.uint32).reshape(256, 8, 8, 128)
-            w1 = r.raw("QPP").view(np.uint32).reshape(-1)[:256 * 8 * 8 * 128].reshape(256, 8, 8, 128)
+            w1 = r.raw("QPP").view(np.uint32).reshape(-1)[: 256 * 8 * 8 * 128].reshape(256, 8, 8, 128)
             bad = 0
             for c in range(256):
                 for k in range(8):
                     for i in range((c & 3) + 1):
-                        x = w[(((c + 7 * i) * 8 + k) * 16 * 16384 & 0x1FFFFFF) // 4:][:16 * 4096].reshape(16, 4096)[:, :128]
-                        parts = np.stack([x[lane & 15][lane[:, None], ((n >> 1) * 64 + 32 * (n & 1) + 16 * (lane >> 4))[:, None] // 4 + np.arange(4)] for n in range(16)])
+                        x = w[(((c + 7 * i) * 8 + k) * 16 * 16384 & 0x1FFFFFF) // 4 :][: 16 * 4096].reshape(16, 4096)[
+                            :, :128
+                        ]
+                        parts = np.stack(
+                            [
+                                x[lane & 15][
+                                    lane[:, None],
+                                    ((n >> 1) * 64 + 32 * (n & 1) + 16 * (lane >> 4))[:, None] // 4 + np.arange(4),
+                                ]
+                                for n in range(16)
+                            ]
+                        )
                         bad += (kv[c, i, k] != (parts.reshape(16, -1) * mul).sum(0, dtype=np.uint32)).any()
                     for i in range(5):
                         at = (i << 21) + (k << 17) + 256 * c
-                        x = np.concatenate([w[(at + (j << 16)) // 4:][:1024] for j in range(2)]).reshape(16, 128)
+                        x = np.concatenate([w[(at + (j << 16)) // 4 :][:1024] for j in range(2)]).reshape(16, 128)
                         bad += (w1[c, i, k] != (x * mul).sum(0, dtype=np.uint32)).any()
             print("ok  " if not bad else "FAIL", f"belt {flag} flags {flags}: {bad} cells with wrong data")
             ok &= not bad
@@ -492,28 +564,46 @@ def t_fail(work, wc):
     r = m.run(img, phases=(5, 5), dump=["AR1"], expect_err=True, timeout=120)
     rec = r.records()
     late = [x for x in rec if x[3][1] >> 16]
-    good = r.err == 0x90000000 | m.il << 8 | 5 and late and all(x[3][0] >> 4 == 5 and x[3][1] & 0xFFFF == m.il for x in rec)
-    print("ok  " if good else "FAIL", f"missing row: mono_err {r.err:#x}, {len(rec)} records, {len(late)} of waves whose own wait ended, first {rec[:1]}")
+    good = (
+        r.err == 0x90000000 | m.il << 8 | 5
+        and late
+        and all(x[3][0] >> 4 == 5 and x[3][1] & 0xFFFF == m.il for x in rec)
+    )
+    print(
+        "ok  " if good else "FAIL",
+        f"missing row: mono_err {r.err:#x}, {len(rec)} records, {len(late)} of waves whose own wait ended, first {rec[:1]}",
+    )
     return bool(good)
 
 
 def t_args(work, wc):
     img, ok = f"{work}/args.bin", True
     B.build(P.Cfg((5, 5)), img)
-    for name, kw, ph in (("cut word", dict(M=7), (5, 6)), ("M = 17", dict(M=17), (5, 5)), ("M = 0", dict(M=0), (5, 5))):
+    for name, kw, ph in (("cut word", dict(M=7), (5, 6)), ("M = 17", dict(M=17), (5, 5)), ("M = 0", dict(M=0), (5, 5))):  # noqa: C408
         m = spec.Mono(f"{work}/args", ngpu=1, **{**kw, "M": kw["M"] or 1})
         m.M = kw["M"]
         r = m.run(img, phases=ph, dump=[], expect_err=True, timeout=60)
         good = r.err == 0x90000000 | m.il << 8
-        print("ok  " if good else "FAIL", f"wrong {name}: mono_err {r.err:#x}, site {r.records()[0][3][0] if r.err else None}")
+        print(
+            "ok  " if good else "FAIL",
+            f"wrong {name}: mono_err {r.err:#x}, site {r.records()[0][3][0] if r.err else None}",
+        )
         ok &= good
     return ok
 
 
 if __name__ == "__main__":
-    work, names = sys.argv[1], [x for x in sys.argv[2:] if x[0] != "-"] or ["cut", "whole", "belt", "dense", "fail", "args"]
+    work, names = (
+        sys.argv[1],
+        [x for x in sys.argv[2:] if x[0] != "-"] or ["cut", "whole", "belt", "dense", "fail", "args"],
+    )
     os.makedirs(work, exist_ok=True)
     stubs()
-    res = [dict(cut=t_cut, whole=t_whole, belt=t_belt, dense=t_dense, fail=t_fail, args=t_args)[n](work, "--waitcheck" in sys.argv) for n in names]
+    res = [
+        dict(cut=t_cut, whole=t_whole, belt=t_belt, dense=t_dense, fail=t_fail, args=t_args)[n](  # noqa: C408
+            work, "--waitcheck" in sys.argv
+        )
+        for n in names
+    ]
     print("PASS" if all(res) else "FAIL")
     sys.exit(not all(res))

@@ -3,6 +3,7 @@
 """sync.py: waits, reductions, belt cells, stores into boxes (DESIGN.md 6.1, 6.2, 7). README.md lists what every macro clobbers.
 
 Every macro needs EXEC != 0 at its call, keeps EXEC unless noted, and may clobber MS, VS, VCC and SCC."""
+
 from dataclasses import dataclass
 
 from . import lds as L
@@ -10,7 +11,7 @@ from . import regs as R
 from .asm import S, V, inline
 from .boxes import BOX
 
-TRIES = 1 << 24                       # second bound of every wait loop, for bound = 0
+TRIES = 1 << 24  # second bound of every wait loop, for bound = 0
 FAIL, SEEN = ".mono_late", ".mono_dead"
 tries, miss, want, prev = R.MS[0], R.MS[1], R.MS[2], R.MS[3]
 now, tmp, site_r = S(R.MS[4], 2), R.MS[6], R.MS[7]
@@ -19,6 +20,7 @@ now, tmp, site_r = S(R.MS[4], 2), R.MS[6], R.MS[7]
 @dataclass(frozen=True)
 class Op:
     """one global load of a poll: v.n = 1, 2 or 4 registers a lane from sb + va + off"""
+
     v: V
     va: V
     sb: S
@@ -29,8 +31,8 @@ class Op:
 @dataclass(frozen=True)
 class CellRef:
     kind: str
-    base: S                            # LDS byte address of the cell
-    st: S                              # LDS byte address of its slot record
+    base: S  # LDS byte address of the cell
+    st: S  # LDS byte address of its slot record
 
 
 class Sync:
@@ -82,7 +84,7 @@ class Sync:
         a.wait0("load")
         a.smov(miss, 0)
         for k in range(0, n, 4):
-            g = [(R.VS[j], o.v) for j, o in enumerate(ops[k:k + 4])]
+            g = [(R.VS[j], o.v) for j, o in enumerate(ops[k : k + 4])]
             for t, v in g:
                 if v.n == 4:
                     a.i(f"v_max3_u32 {t}, {v[0]}, {v[1]}, {v[2]}")
@@ -97,7 +99,7 @@ class Sync:
                 a.i(f"s_add_co_ci_u32 {miss}, {miss}, {miss}")
         a.i(f"s_cmp_eq_u32 {miss}, 0")
         a.br("scc1", done)
-        if n > 4:                                      # probe the last missing op alone; when it is there, load all missing ones
+        if n > 4:  # probe the last missing op alone; when it is there, load all missing ones
             first, tk = a.newlabel("pf"), a.newlabel("pk")
             a.i(f"s_and_b32 {tmp}, {miss}, {prev}")
             a.br("scc1", tk)
@@ -209,6 +211,7 @@ class Sync:
         def fetch(p):
             for i in range(nb):
                 a.ds_load(where(p).sub(4 * i, 4), R.VS[1], p * size + ld[1][i], ("red", p))
+
         ahead = len(part) - 1
         for p in range(min(n, ahead + 1)):
             fetch(p)
@@ -225,7 +228,7 @@ class Sync:
                 fetch(p + ahead)
         a.wait0("ds")
         a.i(f"s_bfe_u32 {tmp}, {use}, {inline(16 << 16 | sh)}")
-        self._one(lambda: a.ds_store(R.VZERO, R.VS.sub(0, 2), rec), 0, tmp)         # {cnt = 0, gen + 1}: the bank is free
+        self._one(lambda: a.ds_store(R.VZERO, R.VS.sub(0, 2), rec), 0, tmp)  # {cnt = 0, gen + 1}: the bank is free
         a.wait0("ds")
         last()
         a.wait0("ds")
@@ -364,11 +367,13 @@ class Sync:
     def karg(self, d, name, n=None):
         """scalar load of d from the kernarg; results after a.wait0('km')"""
         from .boxes import KARG
+
         self.a.s_load(d, R.KARG, KARG[name])
 
     def ltab(self, d, name):
         """scalar load of d (2, 4, 8, 16 SGPRs: consecutive fields) from the descriptor of the layer"""
         from .boxes import LTAB
+
         self.a.s_load(d, R.LTE, LTAB[name])
 
 

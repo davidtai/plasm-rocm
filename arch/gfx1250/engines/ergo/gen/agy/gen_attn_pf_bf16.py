@@ -14,62 +14,66 @@ FP8 K/V stay FP8 in HBM and LDS; v_cvt_scale_pk8_bf16_fp8 (scale 2^0) converts f
 
 Usage: gen_attn_pf_bf16.py <out_dir> <name>
 """
+
 import sys
 from pathlib import Path
 
 OUT_DIR = Path(sys.argv[1])
-NAME    = sys.argv[2]
-PRIO    = ("--prio" in sys.argv)
+NAME = sys.argv[2]
+PRIO = "--prio" in sys.argv
 import os
-ABL = set(os.environ.get("ABL", "").split(","))  # timing ablations only (wrong results): nocvt, nosm, nowmma, nokcvt, novcvt
+
+ABL = set(
+    os.environ.get("ABL", "").split(",")
+)  # timing ablations only (wrong results): nocvt, nosm, nowmma, nokcvt, novcvt
 
 BQ, NW, MI = 16, 8, 1
 TN, HD, GQA, NQ, NKV = 128, 128, 8, 16, 2
 NST = 3
-Q_ROWS_WG   = BQ * GQA
+Q_ROWS_WG = BQ * GQA
 Q_ROWS_WAVE = Q_ROWS_WG // NW
-NJ          = TN // 16
+NJ = TN // 16
 
-KV_STR   = 144
-K_BYTES  = TN * KV_STR
-V_BYTES  = TN * KV_STR
+KV_STR = 144
+K_BYTES = TN * KV_STR
+V_BYTES = TN * KV_STR
 KS_BYTES = TN * 4
 VS_BYTES = TN * 4
-OFF_K    = 0
-OFF_V    = OFF_K + K_BYTES
-OFF_KS   = OFF_V + V_BYTES
-OFF_VS   = OFF_KS + KS_BYTES
-STAGE    = ((OFF_VS + VS_BYTES + 255) // 256) * 256  # 37888
-LDS      = NST * STAGE                                # 113664 B
+OFF_K = 0
+OFF_V = OFF_K + K_BYTES
+OFF_KS = OFF_V + V_BYTES
+OFF_VS = OFF_KS + KS_BYTES
+STAGE = ((OFF_VS + VS_BYTES + 255) // 256) * 256  # 37888
+LDS = NST * STAGE  # 113664 B
 
 TDM_DW0_PAD128_16 = 0x07100000
 
-V_Q     = 16          # Q bf16: 4 k-groups x 8 VGPRs (slot j of group w <-> d = 32 w + 16 half + j)
-V_F     = [48, 52, 56, 60]      # fp8 staging ring (K: ds_load_b128; V: 2x ds_load_tr8_b64)
-V_B     = [64, 72, 112, 120]    # bf16 fragment ring (WMMA A operand)
-V_KS    = 80          # ks (QK) / vs (PV) of 2 x 16 keys: 16 VGPRs
-V_TREE  = 96          # 4-way rowmax / 8-way row-sum accumulators
-V_QSC   = 104         # C_ATT
-V_M     = 105
-V_L     = 106
-V_E8    = 107         # 0x7F7F7F7F: E8M0 scale 2^0 for v_cvt_scale_pk8_bf16_fp8
-V_SCR   = 108         # 108..111
-S_BASE  = 128
-ACC_O   = 192
-VGPRS   = 256
+V_Q = 16  # Q bf16: 4 k-groups x 8 VGPRs (slot j of group w <-> d = 32 w + 16 half + j)
+V_F = [48, 52, 56, 60]  # fp8 staging ring (K: ds_load_b128; V: 2x ds_load_tr8_b64)
+V_B = [64, 72, 112, 120]  # bf16 fragment ring (WMMA A operand)
+V_KS = 80  # ks (QK) / vs (PV) of 2 x 16 keys: 16 VGPRs
+V_TREE = 96  # 4-way rowmax / 8-way row-sum accumulators
+V_QSC = 104  # C_ATT
+V_M = 105
+V_L = 106
+V_E8 = 107  # 0x7F7F7F7F: E8M0 scale 2^0 for v_cvt_scale_pk8_bf16_fp8
+V_SCR = 108  # 108..111
+S_BASE = 128
+ACC_O = 192
+VGPRS = 256
 
-S_O, S_ML, S_Q, S_K       = 4, 6, 8, 10
-S_V, S_KS, S_VS, S_BT     = 12, 14, 16, 18
-S_TILES, S_NPAGES, S_MPR  = 20, 22, 23
-S_WIN, S_MTOT, S_NSPLITS  = 24, 25, 26
+S_O, S_ML, S_Q, S_K = 4, 6, 8, 10
+S_V, S_KS, S_VS, S_BT = 12, 14, 16, 18
+S_TILES, S_NPAGES, S_MPR = 20, 22, 23
+S_WIN, S_MTOT, S_NSPLITS = 24, 25, 26
 S_WAVE, S_TILE, S_KVH, S_SPLIT = 28, 29, 30, 31
 S_TOK0, S_POS0, S_SLOT, S_TILEM = 32, 33, 34, 35
 S_A0, S_A1, S_NITER, S_IT = 36, 37, 38, 39
 S_D0, S_D1 = 40, 44
 S_BT_ROW = 52
 S_LASTPG = 54
-S_TCUR   = 55
-S_P0     = 56
+S_TCUR = 55
+S_P0 = 56
 S_T0, S_T1, S_T2, S_T3 = 60, 61, 62, 63
 S_T4, S_T5 = 64, 65
 S_WIN_MAX = 66
@@ -77,50 +81,71 @@ S_X16_LO, S_X16_HI = 76, 77
 S_CATT, S_F440, S_INV440, S_NEG1E30 = 78, 79, 80, 81
 
 out = []
+
+
 def e(s=""):
     out.append(s)
+
 
 WAIT_VA_VDST0 = "    G1250_S_WAIT_ALU 0x0f9f"
 WAIT_VM_VSRC0 = "    G1250_S_WAIT_ALU 0xff83"
 
+
 def emit_wmma128_zero(vdst, va, vb):
     e(f"    dd 0x{0xCC800000 | vdst:08x}, 0x{0x1A000000 | (256 + va) | ((256 + vb) << 9) | (0x80 << 18):08x}")
+
 
 def emit_ds_tr8(vdst, vaddr, off):
     e(f"    dd 0x{0xDBF40000 | (off & 0xFFFF):08x}, 0x{(vdst << 24) | vaddr:08x}")
 
+
 def emit_cvt_pk_fp8_lo(vdst, v0, v1):
     e(f"    dd 0x{0xD7690000 | vdst:08x}, 0x{0x02000000 | ((256 + v1) << 9) | (256 + v0):08x}")
+
 
 def emit_cvt_pk_fp8_hi(vdst, v0, v1):
     e(f"    dd 0x{0xD7694000 | vdst:08x}, 0x{0x02000000 | ((256 + v1) << 9) | (256 + v0):08x}")
 
+
 def emit_x16(vdst, vsrc):
     e(f"    dd 0x{0xD65C0000 | vdst:08x}, 0x{(256 + vsrc) | (76 << 9) | (77 << 18):08x}")
+
 
 def emit_max3(vdst, v0, v1, v2):
     e(f"    dd 0x{0xD62A0000 | vdst:08x}, 0x{(256 + v0) | ((256 + v1) << 9) | ((256 + v2) << 18):08x}")
 
+
 def emit_max3_abs(vdst, v0, v1, v2):
     e(f"    dd 0x{0xD62A0700 | vdst:08x}, 0x{(256 + v0) | ((256 + v1) << 9) | ((256 + v2) << 18):08x}")
+
 
 def emit_max_num(vdst, v0, v1):
     e(f"    dd 0x{0x2C000000 | (vdst << 17) | (v1 << 9) | (256 + v0):08x}")
 
+
 def emit_pk_mul(vdst, v0, v1):
     e(f"    dd 0x{0xCC284000 | vdst:08x}, 0x{0x1A000000 | (256 + v0) | ((256 + v1) << 9):08x}")
+
 
 def emit_pk_bcast_mul(vdst, vscalar, vvec):
     e(f"    dd 0x{0xCC284000 | vdst:08x}, 0x{0x12000000 | (256 + vscalar) | ((256 + vvec) << 9):08x}")
 
+
 def emit_pk_add(vdst, v0, v1):
     e(f"    dd 0x{0xCC294000 | vdst:08x}, 0x{0x1A000000 | (256 + v0) | ((256 + v1) << 9):08x}")
 
+
 def emit_pk_fma_bcast(vdst, vvec, vscalar):
-    e(f"    dd 0x{0xCC1F4000 | vdst:08x}, 0x{0x08000000 | (256 + vvec) | ((256 + vscalar) << 9) | ((256 + vdst) << 18):08x}")
+    e(
+        f"    dd 0x{0xCC1F4000 | vdst:08x}, 0x{0x08000000 | (256 + vvec) | ((256 + vscalar) << 9) | ((256 + vdst) << 18):08x}"
+    )
+
 
 def emit_pk_fma_scale_shift(vdst, vscalar1, vvec, vscalar2):
-    e(f"    dd 0x{0xCC1F0000 | vdst:08x}, 0x{0x10000000 | (256 + vscalar1) | ((256 + vvec) << 9) | ((256 + vscalar2) << 18):08x}")
+    e(
+        f"    dd 0x{0xCC1F0000 | vdst:08x}, 0x{0x10000000 | (256 + vscalar1) | ((256 + vvec) << 9) | ((256 + vscalar2) << 18):08x}"
+    )
+
 
 def emit_kv_load(st, t_sgpr):
     if "notdm" in ABL:
@@ -182,6 +207,7 @@ def emit_kv_load(st, t_sgpr):
     e("    G1250_ENC_VGLOBAL 0x60, 11, 12, 0, S_NULL, 0, 0")
     e(WAIT_VM_VSRC0)
 
+
 # ---------------------------------------------------------------------------------------------
 # BF16-compute inner loop (no deferred PV): per 128-key tile
 #   QK : 32x v_wmma_f32_16x16x32_bf16 (S[kt] (+)= K_bf16[kt, w] . Q_bf16[w]); K fp8 -> bf16 in registers
@@ -191,10 +217,13 @@ def emit_kv_load(st, t_sgpr):
 # ---------------------------------------------------------------------------------------------
 class DSQ:
     """In-order LDS completion tracker: need(tag) emits the smallest s_wait_dscnt that retires tag."""
+
     def __init__(self):
         self.q = []
+
     def issue(self, tag):
         self.q.append(tag)
+
     def need(self, tag):
         if tag not in self.q:
             return
@@ -202,13 +231,16 @@ class DSQ:
         after = len(self.q) - i - 1
         if "nods" not in ABL:
             e(f"    R4_S_WAIT_DSCNT {after}")
-        self.q = self.q[i + 1:]
+        self.q = self.q[i + 1 :]
+
     def drain(self):
         if self.q:
             e("    R4_S_WAIT_DSCNT 0")
         self.q = []
 
+
 DS = DSQ()
+
 
 def wmma_bf16(vd, va, vb, vc=None):
     if "nowmma" in ABL:
@@ -216,15 +248,19 @@ def wmma_bf16(vd, va, vb, vc=None):
     src2 = 0x80 if vc is None else 256 + vc
     e(f"    dd 0x{0xCC620000 | vd:08x}, 0x{0x18000000 | (src2 << 18) | ((256 + vb) << 9) | (256 + va):08x}")
 
+
 def cvt8(vdst, vsrc, kind=""):
     if "nocvt" in ABL or (kind and ("no" + kind + "cvt") in ABL):
         return
     e(f"    G1250_V_CVT_SCALE_PK8_BF16_FP8 {vdst}, R_VSRC({vsrc}), R_VSRC({V_E8})")
 
+
 def cvt_bf16(vdst, a, b):
     e(f"    G1250_V_CVT_PK_BF16_F32 {vdst}, R_VSRC({a}), R_VSRC({b})")
 
+
 QK_STEPS = [(j, w, 2 * j + h) for j in range(4) for w in range(4) for h in range(2)]
+
 
 def emit_ks_load(ksb, j):
     for h in range(2):
@@ -232,6 +268,7 @@ def emit_ks_load(ksb, j):
         e(f"    R4_DS_LOAD_B128 {V_KS + 8 * h},     {ksb}, {kt * 64}")
         e(f"    R4_DS_LOAD_B128 {V_KS + 8 * h + 4}, {ksb}, {kt * 64 + 16}")
     DS.issue(("ks", j))
+
 
 def emit_ks_apply(j):
     DS.need(("ks", j))
@@ -243,6 +280,7 @@ def emit_ks_apply(j):
         s0 = S_BASE + (2 * j + h) * 8
         for i, v in enumerate(range(0, 8, 2)):
             emit_max3(V_TREE + i, V_TREE + i, s0 + v, s0 + v + 1)
+
 
 def emit_qk(kb, ksb, tag):
     e(f"; ---- QK {tag}")
@@ -262,7 +300,7 @@ def emit_qk(kb, ksb, tag):
         e(f"    R4_V_MOV_B32_E32 {V_TREE + i}, {S_NEG1E30}")
 
     def kload(n):
-        j, w, kt = QK_STEPS[n]
+        j, w, kt = QK_STEPS[n]  # noqa: RUF059
         if "nods" not in ABL:
             e(f"    R4_DS_LOAD_B128 {V_F[n % 4]}, {kb}, {kt * 16 * KV_STR + w * 32}")
         DS.issue(("k", n))
@@ -272,7 +310,9 @@ def emit_qk(kb, ksb, tag):
         cvt8(V_B[n % 4], V_F[n % 4], "k")
         cvt8(V_B[n % 4] + 4, V_F[n % 4] + 2, "k")
 
-    kload(0); kload(1); kload(2)
+    kload(0)
+    kload(1)
+    kload(2)
     kcvt(0)
     for n in range(32):
         j, w, kt = QK_STEPS[n]
@@ -353,6 +393,7 @@ def emit_finish_rowmax_and_rescale(tag):
     for r in range(8):
         e(f"    R4_V_MOV_B32_E32 {V_TREE + r}, R_IMM(0)")
 
+
 def softmax_ops(w):
     """VALU ops turning S[2w], S[2w+1] (f32, *ks) into P_bf16[w] (8 VGPRs at S_BASE + 16 w); vs in V_KS."""
     ops = []
@@ -378,6 +419,7 @@ def softmax_ops(w):
         ops.append(("v", lambda p0=p0, i=i: cvt_bf16(p0 + i, p0 + 2 * i, p0 + 2 * i + 1)))
     return ops
 
+
 def run_ops(ops):
     if "nosm" in ABL:
         ops = [o for o in ops if o[0] == "vs"]
@@ -387,6 +429,7 @@ def run_ops(ops):
         else:
             f()
 
+
 def emit_vs_load(vsb, w):
     for h in range(2):
         kt = 2 * w + h
@@ -394,7 +437,9 @@ def emit_vs_load(vsb, w):
         e(f"    R4_DS_LOAD_B128 {V_KS + 8 * h + 4}, {vsb}, {kt * 64 + 16}")
     DS.issue(("vs", w))
 
+
 PV_STEPS = [(w, dt) for w in range(4) for dt in range(8)]
+
 
 def emit_pv(vb, vsb, tag):
     e(f"; ---- softmax + PV {tag}")
@@ -403,7 +448,7 @@ def emit_pv(vb, vsb, tag):
     def vload(n):
         w, dt = PV_STEPS[n]
         if "nods" not in ABL:
-            emit_ds_tr8(V_F[n % 4],     vb, (32 * w) * KV_STR + dt * 16)
+            emit_ds_tr8(V_F[n % 4], vb, (32 * w) * KV_STR + dt * 16)
             emit_ds_tr8(V_F[n % 4] + 2, vb, (32 * w + 16) * KV_STR + dt * 16)
         DS.issue(("v", n))
 
@@ -412,7 +457,9 @@ def emit_pv(vb, vsb, tag):
         cvt8(V_B[n % 4], V_F[n % 4], "v")
         cvt8(V_B[n % 4] + 4, V_F[n % 4] + 2, "v")
 
-    vload(0); vload(1); vload(2)
+    vload(0)
+    vload(1)
+    vload(2)
     vcvt(0)
     pending = []
     for n in range(32):
@@ -440,12 +487,14 @@ def emit_pv(vb, vsb, tag):
     e(f"    R4_V_ADD_F32_E32 {V_SCR}, R_VSRC({V_SCR}), {V_SCR + 3}")
     e(f"    R4_V_ADD_F32_E32 {V_L}, R_VSRC({V_L}), {V_SCR}")
 
+
 def emit_tile(kb, ksb, vb, vsb, tag):
     e(WAIT_VA_VDST0)
     emit_qk(kb, ksb, tag)
     emit_vs_load(vsb, 0)
     emit_finish_rowmax_and_rescale(tag)
     emit_pv(vb, vsb, tag)
+
 
 # ---- Emit Kernel ----
 e(f"; {NAME}.asm - gfx1250 prefill attention, BF16 compute (FP8 KV converted in registers)")
@@ -530,7 +579,7 @@ e(f"    R4_S_ADD_CO_U32 {S_T4}, {S_T3}, {S_T0}")
 e(f"    R4_S_SUB_CO_U32 {S_T4}, {S_T4}, R_IMM(1)")
 e(f"    R4_S_MOV_B32 {S_T5}, R_IMM(0)")
 e(f"    R4_S_MOV_B32 {S_P0}, R_IMM(0)")
-e(f"    R4_S_MOV_B32 57, R_IMM(15)")
+e("    R4_S_MOV_B32 57, R_IMM(15)")
 e(".div_cps:")
 e(f"    R4_S_LSHL_B32 {S_P0}, {S_P0}, R_IMM(1)")
 e(f"    R4_S_LSHR_B32 {S_TCUR}, {S_T4}, 57")
@@ -542,9 +591,9 @@ e(f"    R4_S_SUB_CO_U32 {S_P0}, {S_P0}, {S_T0}")
 e(f"    R4_S_LSHL_B32 {S_TCUR}, R_IMM(1), 57")
 e(f"    R4_S_OR_B32   {S_T5}, {S_T5}, {S_TCUR}")
 e(".div_cps_ns:")
-e(f"    R4_S_CMP_EQ_U32 57, R_IMM(0)")
+e("    R4_S_CMP_EQ_U32 57, R_IMM(0)")
 e("    R4_S_CBRANCH_SCC1 .div_cps_done")
-e(f"    R4_S_SUB_CO_U32 57, 57, R_IMM(1)")
+e("    R4_S_SUB_CO_U32 57, 57, R_IMM(1)")
 e("    R4_S_BRANCH .div_cps")
 e(".div_cps_done:")
 e(f"    R4_S_MUL_I32 {S_T4}, {S_SPLIT}, {S_T5}")

@@ -26,23 +26,24 @@ Method: a (tile, kv head) has 64 rows (8 tokens x 8 heads) and up to 34 key page
      merge, output. Their values are loaded while P is on its way to memory.
 P is a quarter of the size of the partial sums O_k that the split-KV kernel writes, and stores are what costs most here.
 """
+
 import os
 import sys
 
 OUT = sys.argv[1]
-CP = int(sys.argv[2])                        # pages a key split (even)
-NS = -(-34 // CP)                            # key splits
-NB = 2                                       # 16-row blocks a wave in phase 1
-NWV = 2 * NS                                 # waves a (tile, kv head)
+CP = int(sys.argv[2])  # pages a key split (even)
+NS = -(-34 // CP)  # key splits
+NB = 2  # 16-row blocks a wave in phase 1
+NWV = 2 * NS  # waves a (tile, kv head)
 RB = int(os.environ.get("AF_RB", "1" if CP == 4 else "2"))  # row blocks of a unit in phase 2
-NUR = 4 // RB                                # units along the rows
-NU = 4 * NUR                                 # units (16 RB rows, 32 dims): waves with work in phase 2
+NUR = 4 // RB  # units along the rows
+NU = 4 * NUR  # units (16 RB rows, 32 dims): waves with work in phase 2
 POLLS = int(os.environ.get("AF_POLLS", "4000"))  # 1: test builds that force takeovers
-PROF = int(os.environ.get("AF_PROF", "0"))   # 1: 100 MHz time stamps of every wave to counters + 512 KiB + wave * 64
-NP = NS * CP                                 # pages of all splits
-MLS = 8 * NS                                 # (m, l) of a row
-PS = CP * 512                                # P of 16 rows and a split
-PB = 4 * NS * PS + 64 * MLS                  # scratch bytes a (tile, kv head): P [row block][split], then (m, l) [row][split]
+PROF = int(os.environ.get("AF_PROF", "0"))  # 1: 100 MHz time stamps of every wave to counters + 512 KiB + wave * 64
+NP = NS * CP  # pages of all splits
+MLS = 8 * NS  # (m, l) of a row
+PS = CP * 512  # P of 16 rows and a split
+PB = 4 * NS * PS + 64 * MLS  # scratch bytes a (tile, kv head): P [row block][split], then (m, l) [row][split]
 assert CP % 2 == 0 and CP <= 6 and NU <= NWV <= 48 and NP <= 36 and RB * NS <= 12
 
 S_OUT, S_PART, S_Q, S_K, S_V, S_CNTB, S_BT, S_TILES, S_MPR, S_WIN = 4, 6, 8, 10, 12, 14, 18, 20, 23, 24
@@ -54,35 +55,57 @@ T0, T1, T2, T3, T4, T5 = 44, 45, 46, 47, 48, 49
 S_ST, S_OLD, S_TODO, S_CNT, S_MASK = 50, 52, 54, 56, 57
 S_PB, S_A = 58, 60
 S_XL, S_XH, S_C, S_NEG, S_NINF = 62, 63, 64, 65, 66
-S_KID = [16, 17, 22, 34, 35, 67]             # page ids of the wave's key split
-S_PID = 68                                   # page ids of all splits: NP
-S_P1, S_RET = 104, 105                       # phase 1 has work; the value loads return to: 0 phase 1, 1 phase 2
+S_KID = [16, 17, 22, 34, 35, 67]  # page ids of the wave's key split
+S_PID = 68  # page ids of all splits: NP
+S_P1, S_RET = 104, 105  # phase 1 has work; the value loads return to: 0 phase 1, 1 phase 2
 S_STAMP = [0, 1, 6, 7, 8, 9, 10, 11, 18]
 
 V_L, V_R, V_H, V_KA, V_VA, V_L16, V_MLA, V_Z = 0, 1, 2, 3, 4, 5, 6, 7
-V_QA = [8, 9]                                # query address of row block b
-V_OA, V_C, V_NM, V_T = 10, 12, 14, 16        # output address, C_ATT, scratch 16..63
-V_LO, V_HI = [22, 18], [23, 19]              # first and last key of the rows of block b, relative to the lane's first key
-V_M, V_LS = [64, 66], [65, 67]               # (m, l) of row block b, a pair
-V_ML, V_AC = 72, 96                          # (m, l) of the splits, output sums
-K0 = 128                                     # phase 1: keys, queries, scores / P
+V_QA = [8, 9]  # query address of row block b
+V_OA, V_C, V_NM, V_T = 10, 12, 14, 16  # output address, C_ATT, scratch 16..63
+V_LO, V_HI = [22, 18], [23, 19]  # first and last key of the rows of block b, relative to the lane's first key
+V_M, V_LS = [64, 66], [65, 67]  # (m, l) of row block b, a pair
+V_ML, V_AC = 72, 96  # (m, l) of the splits, output sums
+K0 = 128  # phase 1: keys, queries, scores / P
 Q0 = K0 + 32 * CP
 S0 = max(Q0 + 64 * NB, K0 + 8 * NP)
-V0 = K0                                      # phase 2: values (loaded while P is on its way to memory: clear of S0), P, sums O_k
+V0 = K0  # phase 2: values (loaded while P is on its way to memory: clear of S0), P, sums O_k
 P0 = V0 + 8 * NP
 O0 = P0 + 4 * NP * RB
 VG = max(S0 + 8 * CP * NB, O0 + 16 * NS * RB)
 assert VG <= 1024
 
 
-def KR(p, w): return K0 + 32 * p + 8 * w      # keys: page p, dims 32 w..
-def VR(g, d): return V0 + 16 * g + 8 * d      # values: key group g (2 pages), dims 16 d.. of the unit
-def QR(b, w): return Q0 + 64 * b + 8 * w
-def SR(b, p): return S0 + 8 * CP * b + 8 * p
-def PR(r, g): return P0 + 4 * NP * r + 8 * g  # P: row block r of the unit, key group g
-def OR(r, s, d): return O0 + 16 * (NS * r + s) + 8 * d   # O_k of split s
-def ML(r, s): return V_ML + 2 * (NS * r + s)
-def AC(r): return V_AC + 16 * r
+def KR(p, w):
+    return K0 + 32 * p + 8 * w  # keys: page p, dims 32 w..
+
+
+def VR(g, d):
+    return V0 + 16 * g + 8 * d  # values: key group g (2 pages), dims 16 d.. of the unit
+
+
+def QR(b, w):
+    return Q0 + 64 * b + 8 * w
+
+
+def SR(b, p):
+    return S0 + 8 * CP * b + 8 * p
+
+
+def PR(r, g):
+    return P0 + 4 * NP * r + 8 * g  # P: row block r of the unit, key group g
+
+
+def OR(r, s, d):
+    return O0 + 16 * (NS * r + s) + 8 * d  # O_k of split s
+
+
+def ML(r, s):
+    return V_ML + 2 * (NS * r + s)
+
+
+def AC(r):
+    return V_AC + 16 * r
 
 
 out, cur = [], 0
@@ -122,7 +145,8 @@ def br(s):
     e(f"    {s}")
 
 
-def lo(r): return r & 255
+def lo(r):
+    return r & 255
 
 
 VA, VS = "    G1250_S_WAIT_ALU 0x0f9f", "    G1250_S_WAIT_ALU 0xff83"
@@ -134,9 +158,16 @@ def vop3p(op, vd, a, b, c=None, mods=0x1A000000, hi=0x4000):
     e(f"    dd 0x{op | hi | lo(vd):08x}, 0x{w1:08x}")
 
 
-def pk_add(vd, a, b): vop3p(0xCC290000, vd, a, b)
-def pk_fma_scale_shift(vd, s1, vec, s2): vop3p(0xCC1F0000, vd, s1, vec, s2, mods=0x10000000, hi=0)
-def pk_fma_acc(vd, vec, s1): vop3p(0xCC1F0000, vd, vec, s1, vd, mods=0x08000000)
+def pk_add(vd, a, b):
+    vop3p(0xCC290000, vd, a, b)
+
+
+def pk_fma_scale_shift(vd, s1, vec, s2):
+    vop3p(0xCC1F0000, vd, s1, vec, s2, mods=0x10000000, hi=0)
+
+
+def pk_fma_acc(vd, vec, s1):
+    vop3p(0xCC1F0000, vd, vec, s1, vd, mods=0x08000000)
 
 
 def max3(vd, a, b, c):
@@ -181,18 +212,21 @@ def cvt(vd, a, b):
 
 def wmma(vd, a, b, acc):
     need(vd, a, b, vd if acc else None)
-    e(f"    dd 0x{0xCC620000 | lo(vd):08x}, 0x{0x18000000 | ((256 + lo(vd) if acc else 0x80) << 18) | ((256 + lo(b)) << 9) | (256 + lo(a)):08x}")
+    e(
+        f"    dd 0x{0xCC620000 | lo(vd):08x}, 0x{0x18000000 | ((256 + lo(vd) if acc else 0x80) << 18) | ((256 + lo(b)) << 9) | (256 + lo(a)):08x}"
+    )
 
 
 class LQ:
     """global loads return in order: need(tag) waits until tag has arrived"""
-    q = []
+
+    q = []  # noqa: RUF012
 
     def need(self, t):
         if t in self.q:
             i = len(self.q) - 1 - self.q[::-1].index(t)
-            e(f"    R4_S_WAIT_LOADCNT {min(62, len(self.q) - i - 1)}")     # 63, the end of the counter, never waits
-            self.q = self.q[i + 1:]
+            e(f"    R4_S_WAIT_LOADCNT {min(62, len(self.q) - i - 1)}")  # 63, the end of the counter, never waits
+            self.q = self.q[i + 1 :]
 
 
 L = LQ()
@@ -225,7 +259,9 @@ def stamp(i):
 
 
 def atomic64(vdst, vdata):
-    e(f"    G1250_ENC_VGLOBAL 0x43, {vdst or 0}, {V_Z}, {vdata}, {S_ST}, 0, M_SCOPE_DEV{'|M_TH(1)' if vdst else ''}   ; global_atomic_add_u64")
+    e(
+        f"    G1250_ENC_VGLOBAL 0x43, {vdst or 0}, {V_Z}, {vdata}, {S_ST}, 0, M_SCOPE_DEV{'|M_TH(1)' if vdst else ''}   ; global_atomic_add_u64"
+    )
     e(VS)
 
 
@@ -255,7 +291,7 @@ def arrive():
     br("R4_S_CBRANCH_SCC1 .fin")
     lit(S_CNT, POLLS)
     label(".poll")
-    e(VA)                                     # the load writes what the last v_readfirstlane reads
+    e(VA)  # the load writes what the last v_readfirstlane reads
     e(f"    G1250_GLOBAL_LOAD_B32 {V_T + 2}, {V_Z}, {S_ST}, 0, M_SCOPE_DEV")
     e("    R4_S_WAIT_LOADCNT 0")
     e(f"    R4_V_READFIRSTLANE_B32 {T1}, {V_T + 2}")
@@ -300,7 +336,7 @@ def arrive():
 
 
 # ------------------------------------------------------------------------------------------------ prologue
-S_UV = S_LOPG                                # this wave has a unit in phase 2 (shares S_LOPG, whose last use is before that)
+S_UV = S_LOPG  # this wave has a unit in phase 2 (shares S_LOPG, whose last use is before that)
 
 
 def splits_below_nc(s, target):
@@ -324,7 +360,9 @@ def unit_valid():
 
 e("; Copyright (C) 2026 Advanced Micro Devices, Inc.")
 e("; SPDX-License-Identifier: MIT")
-e(f"; k_cb_attn_swa_fused_p{CP}_ergo.asm: sliding-window attention of a small step, key splits and their merge in one dispatch.")
+e(
+    f"; k_cb_attn_swa_fused_p{CP}_ergo.asm: sliding-window attention of a small step, key splits and their merge in one dispatch."
+)
 e(f"; Generated: python3 gen/gen_attn_swa_fused.py <this file> {CP} (contract and method: see there).")
 e("bits 64")
 e('%include "gfx1250_ext.inc"')
@@ -370,11 +408,15 @@ e(f"    G1250_V_LSHL_ADD_U32 {V_VA}, R_VSRC({V_H}), R_IMM(3), R_VSRC({V_VA})")
 e(f"    R4_V_LSHLREV_B32_E32 {V_VA}, R_IMM(9), {V_VA}")
 e(f"    R4_V_LSHRREV_B32_E32 {V_T}, R_IMM(3), {V_L}")
 e(f"    R4_V_AND_B32_E32 {V_T}, R_IMM(1), {V_T}                    ; lane bit 3")
-e(f"    G1250_V_LSHL_ADD_U32 {V_VA}, R_VSRC({V_T}), R_IMM(4), R_VSRC({V_VA})      ; V: (lane & 7 + 8 half) * 512 + 16 * bit 3")
+e(
+    f"    G1250_V_LSHL_ADD_U32 {V_VA}, R_VSRC({V_T}), R_IMM(4), R_VSRC({V_VA})      ; V: (lane & 7 + 8 half) * 512 + 16 * bit 3"
+)
 e(f"    R4_V_AND_B32_E32 {V_OA}, R_IMM(7), {V_L}")
 e(f"    R4_V_LSHLREV_B32_E32 {V_OA}, R_IMM(8), {V_OA}")
 e(f"    G1250_V_LSHL_ADD_U32 {V_OA}, R_VSRC({V_T}), R_IMM(12), R_VSRC({V_OA})")
-e(f"    G1250_V_LSHL_ADD_U32 {V_OA}, R_VSRC({V_H}), R_IMM(4), R_VSRC({V_OA})      ; output: token * 4096 + head * 256 + half * 16")
+e(
+    f"    G1250_V_LSHL_ADD_U32 {V_OA}, R_VSRC({V_H}), R_IMM(4), R_VSRC({V_OA})      ; output: token * 4096 + head * 256 + half * 16"
+)
 lit(T1, MLS)
 e(f"    G1250_V_MUL_LO_U32 {V_MLA}, R_VSRC({V_R}), {T1}")
 e(f"    R4_V_MOV_B32_E32 {V_C}, {S_C}")
@@ -571,7 +613,7 @@ for b in range(NB):
     v2("R4_V_ADD_F32_E32", t, t, t + 1)
     x16(t + 1, t)
     v2("R4_V_ADD_F32_E32", V_LS[b], t, t + 1)
-    for n in range(4 * CP):                   # P of key group g at SR(b, 2 g) .. + 7
+    for n in range(4 * CP):  # P of key group g at SR(b, 2 g) .. + 7
         g, i = n // 8, n % 8
         cvt(SR(b, 2 * g) + i, SR(b, 2 * g) + 2 * i, SR(b, 2 * g) + 2 * i + 1)
 # ---- to memory: P [row block][split] as it lies in the registers, (m, l) [row][split]
@@ -591,7 +633,9 @@ for b in range(NB):
     for g in range(CP // 2):
         for i in range(2):
             need(None, V_L16, SR(b, 2 * g))
-            e(f"    G1250_GLOBAL_STORE_B128 {V_L16}, {lo(SR(b, 2 * g) + 4 * i)}, {S_A}, {g * 1024 + i * 512}, M_SCOPE_DEV")
+            e(
+                f"    G1250_GLOBAL_STORE_B128 {V_L16}, {lo(SR(b, 2 * g) + 4 * i)}, {S_A}, {g * 1024 + i * 512}, M_SCOPE_DEV"
+            )
     mode0()
     e(f"    G1250_S_MUL_I32 {T0}, {T4}, S_LIT32, {16 * MLS}")
     e(f"    R4_S_LSHL_B32 {T1}, {S_SPLIT}, R_IMM(3)")
@@ -601,9 +645,9 @@ for b in range(NB):
     e(f"    G1250_GLOBAL_STORE_B64 {V_MLA}, {V_M[b]}, {T2}, 0, M_SCOPE_DEV")
     e("    R4_S_MOV_B32 S_EXEC_LO, R_NEG(1)")
 # ------------------------------------------------------------------------------------------------ values of unit S_ROW, all splits
-label(".values")                             # waves without work in phase 1 come here at once
+label(".values")  # waves without work in phase 1 come here at once
 e("    R4_S_WAIT_KMCNT 0")
-for p in range(NP):                           # pages past the last one: that one again (their P is 0)
+for p in range(NP):  # pages past the last one: that one again (their P is 0)
     if p % CP:
         e(f"    R4_S_CMP_LT_U32 {S_CNT}, R_IMM({p})")
         e(f"    G1250_S_CSELECT_B32 {S_PID + p}, {S_PID + p - 1}, {S_PID + p}")
@@ -742,5 +786,5 @@ if PROF:
         e(f"    G1250_GLOBAL_STORE_B128 {V_Z}, {V_T + 4 * i}, {T2}, {16 * i}")
 e("    R4_S_ENDPGM")
 e("    times 4096 dd 0xBF800000   ; prefetch pad")
-open(OUT, "w").write("\n".join(out) + "\n")
+open(OUT, "w").write("\n".join(out) + "\n")  # noqa: SIM115
 print(f"CP {CP} NS {NS} NH 2: {NWV} waves a (tile, kv head), {VG} VGPRs, {PB} bytes of partials each, {NU} units")

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Test k_cb_lmhead_topk_hist_ergo against numpy and k_cb_lmhead_sample_topk_ergo.
@@ -10,6 +9,7 @@ put in front of the krun command (GPU locks). Candidates and m must match numpy 
 descending, equal y by ascending id); Z within 1e-5. The scale is rcp(T) of the GPU, so it is
 taken from the candidates: the float within 2 ulp of 1/T that reproduces all of them.
 """
+
 import argparse
 import os
 import re
@@ -21,7 +21,7 @@ import numpy as np
 
 V = 65536
 ROW = V * 4
-SLOT_STRIDE = 8 * ROW           # the drafter's request stride
+SLOT_STRIDE = 8 * ROW  # the drafter's request stride
 VOFF = 131072
 NEW, OLD = "k_cb_lmhead_topk_hist_ergo", "k_cb_lmhead_sample_topk_ergo"
 LDS = {NEW: 6720, OLD: 1536}
@@ -40,24 +40,49 @@ def edge_rows(rng):
     inf = np.float32(np.inf)
     n = lambda s=3.0: rng.normal(0, s, V).astype(np.float32)
     c = {"all zero": np.zeros(V), "all equal -7.25": np.full(V, -7.25), "all -inf": np.full(V, -inf)}
-    a = n(); a[1234] = 1000; c["one huge"] = a
-    a = n(); a[65535] = 1e30; c["one enormous, last id"] = a
-    a = n(); a[rng.choice(V, 100, False)] = 20; c["100 equal maxima"] = a
-    a = n(); a[rng.choice(V, 600, False)] = 20; c["600 equal maxima"] = a
-    a = n(); a[:3000] = 20; c["3000 equal maxima, low ids"] = a
-    a = n(); a[rng.random(V) < .3] = -inf; c["30% -inf"] = a
+    a = n()
+    a[1234] = 1000
+    c["one huge"] = a
+    a = n()
+    a[65535] = 1e30
+    c["one enormous, last id"] = a
+    a = n()
+    a[rng.choice(V, 100, False)] = 20
+    c["100 equal maxima"] = a
+    a = n()
+    a[rng.choice(V, 600, False)] = 20
+    c["600 equal maxima"] = a
+    a = n()
+    a[:3000] = 20
+    c["3000 equal maxima, low ids"] = a
+    a = n()
+    a[rng.random(V) < 0.3] = -inf
+    c["30% -inf"] = a
     for k in (1, 40, 63, 64, 65, 200):
-        a = np.full(V, -inf); a[rng.choice(V, k, False)] = rng.normal(0, 1, k); c[f"{k} finite"] = a
-    a = np.full(V, -3.0); a[[5, 70, 60000]] = [1, 2, 3]; c["3 above ties"] = a
-    a = n(); a[:400] += 15; c["clustered ids"] = a
-    a = n(); a[2048 * np.arange(32)] += 30; a[2048 * np.arange(32) + 1] += 30; c["one lane"] = a
+        a = np.full(V, -inf)
+        a[rng.choice(V, k, False)] = rng.normal(0, 1, k)
+        c[f"{k} finite"] = a
+    a = np.full(V, -3.0)
+    a[[5, 70, 60000]] = [1, 2, 3]
+    c["3 above ties"] = a
+    a = n()
+    a[:400] += 15
+    c["clustered ids"] = a
+    a = n()
+    a[2048 * np.arange(32)] += 30
+    a[2048 * np.arange(32) + 1] += 30
+    c["one lane"] = a
     c["tiny spread at 30"] = rng.normal(0, 1e-6, V) + 30
     c["all negative"] = rng.normal(0, 3e-3, V) - 50
     c["steps of 1/8"] = np.round(n() * 8) / 8
     c["uniform"] = rng.random(V)
-    c["signed zeros"] = np.where(rng.random(V) < .5, 0.0, -0.0)
-    a = np.minimum(n(), 0); a[a == 0] = np.where(rng.random((a == 0).sum()) < .5, 0.0, -0.0); c["max is +-0"] = a
-    a = n(); a[[9, 77, 4096]] = inf; c["3 +inf"] = a
+    c["signed zeros"] = np.where(rng.random(V) < 0.5, 0.0, -0.0)
+    a = np.minimum(n(), 0)
+    a[a == 0] = np.where(rng.random((a == 0).sum()) < 0.5, 0.0, -0.0)
+    c["max is +-0"] = a
+    a = n()
+    a[[9, 77, 4096]] = inf
+    c["3 +inf"] = a
     c["ascending"] = np.arange(V) * 1e-3
     c["descending"] = -np.arange(V) * 1e-3
     c["denormals"] = rng.random(V) * 1e-39
@@ -76,23 +101,41 @@ class Bench:
         p = self.path(name + ".spec")
         with open(p, "w") as f:
             f.write("gpus 1\non 0\n" + "\n".join(lines) + "\n")
-        r = subprocess.run(shlex.split(self.a.launch) + [self.a.krun, p], capture_output=True, text=True)
+        r = subprocess.run(shlex.split(self.a.launch) + [self.a.krun, p], capture_output=True, text=True)  # noqa: PLW1510
         if r.returncode:
-            sys.exit(f"{r.stdout}{r.stderr}\nkrun exit status {r.returncode}" +
-                     (" (GPU timeout)" if r.returncode == 2 else ""))
+            sys.exit(
+                f"{r.stdout}{r.stderr}\nkrun exit status {r.returncode}"
+                + (" (GPU timeout)" if r.returncode == 2 else "")
+            )
         return r.stdout
 
     def kernel(self, k, R, stride, K=64):
-        return [f"kernel {self.a.build}/{k}.bin", "block 1024", f"grid {R}", f"lds {LDS[k]}", "kargs 64",
-                "arg 0 ptr logits", "arg 8 ptr temps", "arg 16 ptr cand", "arg 24 ptr stats",
-                f"arg 32 u32 {stride}", f"arg 36 u32 {V}", f"arg 40 u32 {VOFF}", f"arg 44 u32 {R}", f"arg 48 u32 {K}"]
+        return [
+            f"kernel {self.a.build}/{k}.bin",
+            "block 1024",
+            f"grid {R}",
+            f"lds {LDS[k]}",
+            "kargs 64",
+            "arg 0 ptr logits",
+            "arg 8 ptr temps",
+            "arg 16 ptr cand",
+            "arg 24 ptr stats",
+            f"arg 32 u32 {stride}",
+            f"arg 36 u32 {V}",
+            f"arg 40 u32 {VOFF}",
+            f"arg 44 u32 {R}",
+            f"arg 48 u32 {K}",
+        ]
 
     def data(self, x, temps, rows):
         x.tofile(self.path("logits.f32"))
         np.asarray(temps, np.float32).tofile(self.path("temps.f32"))
-        return [f"buf logits {rows * ROW} file {self.path('logits.f32')}",
-                f"buf temps {4 * len(temps)} file {self.path('temps.f32')}",
-                f"bufgtt cand {rows * 512} fill 170", f"bufgtt stats {rows * 8} fill 170"]
+        return [
+            f"buf logits {rows * ROW} file {self.path('logits.f32')}",
+            f"buf temps {4 * len(temps)} file {self.path('temps.f32')}",
+            f"bufgtt cand {rows * 512} fill 170",
+            f"bufgtt stats {rows * 8} fill 170",
+        ]
 
 
 def scale_of(T, x, ids, y):
@@ -126,7 +169,7 @@ def check(x, T, K, cand, stats, exact_ids=True):
     if exact_ids and not (order == ids).all():
         return f"ids differ from rank {int(np.argmax(order != ids))}", 0
     gm, gz = stats
-    if not gm == m:
+    if not gm == m:  # noqa: SIM201
         return f"m {gm} expected {m}", 0
     ez = 0 if (np.isnan(Z) and np.isnan(gz)) else abs(gz - Z) / Z
     return (None if ez <= 1e-5 else f"Z {gz} expected {Z}"), ez
@@ -150,11 +193,19 @@ def main():
         rows = [r * stride // ROW for r in range(R)]
         L = b.data(x, temps, len(x))
         for i, k in enumerate(kernels):
-            L += b.kernel(k, R, stride, K) + ["run", f"dump cand {b.path(f'cand{i}')} 0 {R * K * 8}",
-                                              f"dump stats {b.path(f'stats{i}')} 0 {R * 8}"]
+            L += b.kernel(k, R, stride, K) + [
+                "run",
+                f"dump cand {b.path(f'cand{i}')} 0 {R * K * 8}",
+                f"dump stats {b.path(f'stats{i}')} 0 {R * 8}",
+            ]
         b.run("topk", L)
-        out = [(np.fromfile(b.path(f"cand{i}"), np.uint32).reshape(R, K, 2),
-                np.fromfile(b.path(f"stats{i}"), np.float32).reshape(R, 2)) for i in range(len(kernels))]
+        out = [
+            (
+                np.fromfile(b.path(f"cand{i}"), np.uint32).reshape(R, K, 2),
+                np.fromfile(b.path(f"stats{i}"), np.float32).reshape(R, 2),
+            )
+            for i in range(len(kernels))
+        ]
         ez, n = 0, 0
         for r in range(R):
             err, e = check(x[rows[r]], np.float32(temps[r]), K, out[0][0][r], out[0][1][r])
@@ -162,7 +213,7 @@ def main():
             if err is None and len(kernels) > 1 and np.isfinite(x[rows[r]]).sum() >= K:
                 if not (out[0][0][r, :, 0].view(np.float32) == out[1][0][r, :, 0].view(np.float32)).all():
                     err = "values differ from the old kernel"
-                elif not out[0][1][r, 0] == out[1][1][r, 0]:
+                elif not out[0][1][r, 0] == out[1][1][r, 0]:  # noqa: SIM201
                     err = "m differs from the old kernel"
             if err:
                 n += 1
@@ -176,7 +227,7 @@ def main():
         return bad != 0
     x = lm_rows(rng, 256)
     for R in (1, 3, 6, 10, 14, 20, 32):
-        compare("draft step", None, x[:8 * R], t(R), R, SLOT_STRIDE, 64)
+        compare("draft step", None, x[: 8 * R], t(R), R, SLOT_STRIDE, 64)
     for R in (7, 42, 98, 224):
         compare("contiguous rows", None, x[:R], t(R), R, ROW, 64)
     names, e = edge_rows(rng)
@@ -189,7 +240,7 @@ def main():
             for k in (OLD, NEW):
                 L += b.kernel(k, R, stride) + ["time 3 60"]
             tags.append((R, stride))
-        us = [float(v) for v in re.findall(r"^time[^:]*: ([0-9.]+) us", b.run("topk_time", L), re.M)]
+        us = [float(v) for v in re.findall(r"^time[^:]*: ([0-9.]+) us", b.run("topk_time", L), re.MULTILINE)]
         for i, (R, stride) in enumerate(tags):
             print(f"time R {R:3d} stride {stride // ROW} rows: old {us[2 * i]:6.2f} us, new {us[2 * i + 1]:6.2f} us")
     print("FAILED" if bad else "PASSED")

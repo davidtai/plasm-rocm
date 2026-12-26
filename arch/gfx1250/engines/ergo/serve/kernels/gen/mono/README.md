@@ -20,12 +20,15 @@ The module exports `PHASES = {num: object}` and, if it has cell kinds of its own
 ```python
 class Up(Phase):
     num, name = 11, "expert up"
-    needs, gives = ("XF8",), ("INTER",)       # boxes read / written
-    cells, lds = ("W1",), ("BANK0",)          # belt kinds; lds.AREAS (overlap inside a phase is refused)
-    prefetch_under = None                     # or the number of an earlier phase
+    needs, gives = ("XF8",), ("INTER",)  # boxes read / written
+    cells, lds = ("W1",), ("BANK0",)  # belt kinds; lds.AREAS (overlap inside a phase is refused)
+    prefetch_under = None  # or the number of an earlier phase
+
     def run(self, a, sy, rf): ...
-    def prefetch(self, a, sy, rf, under): ... # optional
+    def prefetch(self, a, sy, rf, under): ...  # optional
     def resets(self, a, sy, rf, point, rows, par): ...
+
+
 PHASES = {11: Up()}
 ```
 `run` is executed by the 8 C waves of all 256 CUs. Contract at entry and exit: EXEC = -1, dscnt 0, every register it took is freed. loadcnt, storecnt and

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
@@ -46,8 +45,15 @@ SHAPES = {
     "l0up": (8192, 8192, "relu2bf16"),
     "l0dn": (8192, 8192, "bf16"),
 }
-TEP4_IMG = {"qkv": "ergo_dense_qkv", "oproj": "ergo_dense_wo", "shup": "ergo_dense_shup", "shdn": "ergo_dense_shdn",
-            "router": "ergo_dense_router", "l0up": "ergo_dense_l0up", "l0dn": "ergo_dense_l0dn"}
+TEP4_IMG = {
+    "qkv": "ergo_dense_qkv",
+    "oproj": "ergo_dense_wo",
+    "shup": "ergo_dense_shup",
+    "shdn": "ergo_dense_shdn",
+    "router": "ergo_dense_router",
+    "l0up": "ergo_dense_l0up",
+    "l0dn": "ergo_dense_l0dn",
+}
 
 
 def bf16_encode(a):
@@ -82,8 +88,13 @@ def cur_plan(M, N, K, ob):
         mode = 2
     else:
         mode = 3
-    base = {5: cd(M, 16) * cd(N, 64), 4: cd(M, 64) * cd(N, 64), 3: cd(M, 64) * cd(N, 64),
-            2: cd(M, 64) * cd(N, 128), 0: cd(M, 16) * cd(N, 128)}[mode]
+    base = {
+        5: cd(M, 16) * cd(N, 64),
+        4: cd(M, 64) * cd(N, 64),
+        3: cd(M, 64) * cd(N, 64),
+        2: cd(M, 64) * cd(N, 128),
+        0: cd(M, 16) * cd(N, 128),
+    }[mode]
     sk = 1
     if (M * N) % 256 == 0:
         while True:
@@ -98,14 +109,42 @@ def cur_plan(M, N, K, ob):
             if M * N * sk * 8 > 96 * 1024 * 1024:
                 break
             sk *= 2
-    kn = {0: "k_gemm_bf16_wmma_n128_tdm", 1: "k_cb_gemm_bf16_m32_n128_tdm", 2: "k_cb_gemm_bf16_m64_n128_tdm",
-          3: "k_cb_gemm_bf16_m64_n64_tdm", 4: "k_cb_gemm_bf16_m64_n64_ab", 5: "k_cb_gemm_bf16_m16_n64_ab"}[mode]
+    kn = {
+        0: "k_gemm_bf16_wmma_n128_tdm",
+        1: "k_cb_gemm_bf16_m32_n128_tdm",
+        2: "k_cb_gemm_bf16_m64_n128_tdm",
+        3: "k_cb_gemm_bf16_m64_n64_tdm",
+        4: "k_cb_gemm_bf16_m64_n64_ab",
+        5: "k_cb_gemm_bf16_m16_n64_ab",
+    }[mode]
     if mode == 5 and sk > 1:
-        return mode, sk, [dict(k="k_cb_gemm_bf16_m16_n64_ab_sk", block=32, grid=base * sk, lds=34560, kargs=64,
-                               gemm=True,
-                               args=[(0, "ptr", "C"), (8, "ptr", "A"), (16, "ptr", "B"), (24, "u32", M),
-                                     (28, "u32", N), (32, "u32", K), (36, "u32", sk), (40, "u32", ob),
-                                     (44, "u32", 0), (48, "ptr", "part"), (56, "ptr", "tdone")])]
+        return (
+            mode,
+            sk,
+            [
+                dict(  # noqa: C408
+                    k="k_cb_gemm_bf16_m16_n64_ab_sk",
+                    block=32,
+                    grid=base * sk,
+                    lds=34560,
+                    kargs=64,
+                    gemm=True,
+                    args=[
+                        (0, "ptr", "C"),
+                        (8, "ptr", "A"),
+                        (16, "ptr", "B"),
+                        (24, "u32", M),
+                        (28, "u32", N),
+                        (32, "u32", K),
+                        (36, "u32", sk),
+                        (40, "u32", ob),
+                        (44, "u32", 0),
+                        (48, "ptr", "part"),
+                        (56, "ptr", "tdone"),
+                    ],
+                )
+            ],
+        )
     block, lds = {5: (32, 34560), 4: (32, 55296), 3: (64, 27648)}.get(mode, (128, 55296))
     if sk == 1 and mode != 0:
         c, fl = "C", ob
@@ -113,33 +152,81 @@ def cur_plan(M, N, K, ob):
         c, fl = "C", 0
     else:
         c, fl = "part", 0
-    d = [dict(k=kn, block=block, grid=base * sk, lds=lds, kargs=48, gemm=True,
-              args=[(0, "ptr", c), (8, "ptr", "A"), (16, "ptr", "B"), (24, "u32", M), (28, "u32", N),
-                    (32, "u32", K), (36, "u32", sk), (40, "u32", fl), (44, "u32", 0)])]
+    d = [
+        dict(  # noqa: C408
+            k=kn,
+            block=block,
+            grid=base * sk,
+            lds=lds,
+            kargs=48,
+            gemm=True,
+            args=[
+                (0, "ptr", c),
+                (8, "ptr", "A"),
+                (16, "ptr", "B"),
+                (24, "u32", M),
+                (28, "u32", N),
+                (32, "u32", K),
+                (36, "u32", sk),
+                (40, "u32", fl),
+                (44, "u32", 0),
+            ],
+        )
+    ]
     if sk > 1:
-        d.append(dict(k="k_cb_reduce_splitk", block=64, grid=cd(M * N, 256), lds=0, kargs=32,
-                      args=[(0, "ptr", "C"), (8, "ptr", "part"), (16, "u32", M * N), (20, "u32", sk),
-                            (24, "u32", ob), (28, "u32", 0)]))
+        d.append(
+            dict(  # noqa: C408
+                k="k_cb_reduce_splitk",
+                block=64,
+                grid=cd(M * N, 256),
+                lds=0,
+                kargs=32,
+                args=[
+                    (0, "ptr", "C"),
+                    (8, "ptr", "part"),
+                    (16, "u32", M * N),
+                    (20, "u32", sk),
+                    (24, "u32", ob),
+                    (28, "u32", 0),
+                ],
+            )
+        )
     elif mode == 0 and ob:
-        d.append(dict(k="k_f32_to_bf16", block=64, grid=M * N // 128, lds=0, kargs=32,
-                      args=[(0, "ptr", "C"), (8, "ptr", "part"), (16, "u32", M * N), (20, "u32", 0),
-                            (24, "u64", 0)]))
+        d.append(
+            dict(  # noqa: C408
+                k="k_f32_to_bf16",
+                block=64,
+                grid=M * N // 128,
+                lds=0,
+                kargs=32,
+                args=[(0, "ptr", "C"), (8, "ptr", "part"), (16, "u32", M * N), (20, "u32", 0), (24, "u64", 0)],
+            )
+        )
     return mode, sk, d
 
 
 def flat(kn, out, inp, n):
     """cb_disp_flat: relu2 (n/256 WGs of 64 threads), f32_to_bf16 (n/128 WGs of 64)."""
     g = n // 256 if kn == "k_ergo_relu2" else n // 128
-    return dict(k=kn, block=64, grid=g, lds=0, kargs=32,
-                args=[(0, "ptr", out), (8, "ptr", inp), (16, "u32", n), (20, "u32", 0), (24, "u64", 0)])
+    return dict(  # noqa: C408
+        k=kn,
+        block=64,
+        grid=g,
+        lds=0,
+        kargs=32,
+        args=[(0, "ptr", out), (8, "ptr", inp), (16, "u32", n), (20, "u32", 0), (24, "u64", 0)],
+    )
 
 
 # ------------------------------------------------------------------ Gluon images
 def iface(incpath):
     txt = Path(incpath).read_text()
     pre = Path(incpath).stem.upper() + "_"
-    return {m.group(1)[len(pre):]: int(m.group(2))
-            for m in re.finditer(r"^%define\s+(\w+)\s+(\d+)", txt, re.MULTILINE) if m.group(1).startswith(pre)}
+    return {
+        m.group(1)[len(pre) :]: int(m.group(2))
+        for m in re.finditer(r"^%define\s+(\w+)\s+(\d+)", txt, re.MULTILINE)
+        if m.group(1).startswith(pre)
+    }
 
 
 def geom(asmpath):
@@ -152,8 +239,15 @@ def gluon_plan(img_dir, bin_dir, name, M, N):
     k = iface(Path(img_dir) / f"{name}.inc")
     g = geom(Path(img_dir) / f"{name}.asm")
     tiles = cd(M, g["BLOCK_M"]) * (N // g["BLOCK_N"])
-    a = {"Y": ("ptr", "C"), "X": ("ptr", "A"), "W": ("ptr", "B"), "PART": ("ptr", "part"), "CNT": ("ptr", "tdone"),
-         "M": ("i32", M), "ROWS_PER_RANK": ("i32", M)}
+    a = {
+        "Y": ("ptr", "C"),
+        "X": ("ptr", "A"),
+        "W": ("ptr", "B"),
+        "PART": ("ptr", "part"),
+        "CNT": ("ptr", "tdone"),
+        "M": ("i32", M),
+        "ROWS_PER_RANK": ("i32", M),
+    }
     for i in range(4):
         a[f"INBOX{i}"] = ("ptr", "C")
     args = []
@@ -166,20 +260,38 @@ def gluon_plan(img_dir, bin_dir, name, M, N):
                 args.append((off, "null", None))
             else:
                 raise KeyError(nm)
-    return g["EPI"], [dict(k=str(Path(bin_dir) / f"{name}.bin"), block=k["BLOCK_X"], grid=tiles * g["SPLIT_K"],
-                           lds=k["LDS"], kargs=k["KARG_SIZE"], args=args, gemm=True)]
+    return g["EPI"], [
+        dict(  # noqa: C408
+            k=str(Path(bin_dir) / f"{name}.bin"),
+            block=k["BLOCK_X"],
+            grid=tiles * g["SPLIT_K"],
+            lds=k["LDS"],
+            kargs=k["KARG_SIZE"],
+            args=args,
+            gemm=True,
+        )
+    ]
 
 
-SITE_OF = {"qkv": "QKV", "oproj": "WO", "shup": "SHUP", "shdn": "SHDN", "router": "ROUTER", "l0up": "L0UP",
-           "l0dn": "L0DN"}
+SITE_OF = {
+    "qkv": "QKV",
+    "oproj": "WO",
+    "shup": "SHUP",
+    "shdn": "SHDN",
+    "router": "ROUTER",
+    "l0up": "L0UP",
+    "l0dn": "L0DN",
+}
 
 
 def sel_tables():
     """ergo_dense_sel.inc -> (geometry per CK_DG index, {site: [(M_max, dg index or None)]}, kernel names)."""
     txt = (HERE.parent / "ergo_dense_sel.inc").read_text()
     names = re.findall(r"^kn_dg_\d+: db '(\w+)\.bin'", txt, re.MULTILINE)
-    geo = [tuple(int(v) for v in m.group(1).split(",")[:5])
-           for m in re.finditer(r"^    dd ([\d, ]+?)\s+; \d+: k_cb_dense", txt, re.MULTILINE)]
+    geo = [
+        tuple(int(v) for v in m.group(1).split(",")[:5])
+        for m in re.finditer(r"^    dd ([\d, ]+?)\s+; \d+: k_cb_dense", txt, re.MULTILINE)
+    ]
     sel, cur = {}, None
     for ln in txt.splitlines():
         m = re.match(r"cb_dg_sel_(\w+):", ln)
@@ -200,11 +312,19 @@ def sel_plan(shape, M):
     if i is None:
         return None
     bm, nt, sk, lds, block = geo[i]
-    args = [(0, "ptr", "C"), (8, "ptr", "A"), (16, "ptr", "B")] + [(24 + 8 * j, "ptr", "C") for j in range(4)] + [
-        (56, "ptr", "part"), (64, "ptr", "tdone"), (72, "i32", M), (76, "i32", M), (80, "null", None),
-        (88, "null", None)]
-    return names[i], [dict(k=names[i], block=block, grid=cd(M, bm) * nt * sk, lds=lds, kargs=96, args=args,
-                           gemm=True)]
+    args = (
+        [(0, "ptr", "C"), (8, "ptr", "A"), (16, "ptr", "B")]
+        + [(24 + 8 * j, "ptr", "C") for j in range(4)]
+        + [
+            (56, "ptr", "part"),
+            (64, "ptr", "tdone"),
+            (72, "i32", M),
+            (76, "i32", M),
+            (80, "null", None),
+            (88, "null", None),
+        ]
+    )
+    return names[i], [dict(k=names[i], block=block, grid=cd(M, bm) * nt * sk, lds=lds, kargs=96, args=args, gemm=True)]  # noqa: C408
 
 
 def plan_for(impl, shape, M, vdir):
@@ -230,12 +350,17 @@ def plan_for(impl, shape, M, vdir):
 
 def emit(lines, disp, rot=None):
     kp = disp["k"] if disp["k"].startswith("/") else str(SERVE_B / (disp["k"] + ".bin"))
-    lines += [f"kernel {kp}", f"block {disp['block']}", f"grid {disp['grid']}", f"lds {disp['lds']}",
-              f"kargs {disp['kargs']}"]
+    lines += [
+        f"kernel {kp}",
+        f"block {disp['block']}",
+        f"grid {disp['grid']}",
+        f"lds {disp['lds']}",
+        f"kargs {disp['kargs']}",
+    ]
     for off, t, v in disp["args"]:
         lines.append(f"arg {off} null" if t == "null" else f"arg {off} {t} {v}")
     if rot:
-        boff = [off for off, t, v in disp["args"] if t == "ptr" and v == "B"][0]
+        boff = [off for off, t, v in disp["args"] if t == "ptr" and v == "B"][0]  # noqa: RUF015
         lines.append(f"rotate {boff} " + " ".join(rot))
 
 
@@ -243,8 +368,7 @@ def run_spec(tag, lines, gpu):
     d = WORK / tag
     spec = d / "spec.txt"
     spec.write_text("\n".join([f"gpu {gpu}"] + lines) + "\n")
-    r = subprocess.run(["flock", LOCK, str(KRUN), str(spec)], capture_output=True, text=True, check=False,
-                       timeout=1200)
+    r = subprocess.run(["flock", LOCK, str(KRUN), str(spec)], capture_output=True, text=True, check=False, timeout=1200)
     (d / "krun.out").write_text(r.stdout + r.stderr)
     if r.returncode:
         print(r.stdout[-3000:] + r.stderr[-3000:])
@@ -281,8 +405,12 @@ def main():
             lines.append(f"buf B {w.nbytes} file {d / 'B.in'}")
         else:
             lines.append(f"buf B {N * K * 2} u16 0x3c00")
-        lines += [f"buf C {Mmax * N * 4} zero", f"buf C2 {Mmax * N * 2} zero", f"buf part {640 << 20} zero",
-                  f"buf tdone {64 << 10} zero"]
+        lines += [
+            f"buf C {Mmax * N * 4} zero",
+            f"buf C2 {Mmax * N * 2} zero",
+            f"buf part {640 << 20} zero",
+            f"buf tdone {64 << 10} zero",
+        ]
         copies = min(64, max(2, cd(300_000_000, N * K * 2)))  # krun: <= 64 rotate buffers
         if not a.notime:
             lines += [f"buf B{c} {N * K * 2} u16 0x3c00" for c in range(1, copies)]
@@ -303,22 +431,32 @@ def main():
                     tl.append(len(lines) + 1)  # spec line number ("gpu" is line 1)
             meta.append((M, desc, fin, fdt, tl, len(disp)))
         so = run_spec(tag, lines, a.gpu)
-        tmap = {int(m.group(1)): float(m.group(2))
-                for m in re.finditer(r"time line (\d+): ([\d.]+) us", so)}
+        tmap = {int(m.group(1)): float(m.group(2)) for m in re.finditer(r"time line (\d+): ([\d.]+) us", so)}
         if a.check:
             wref = bf16_decode(np.fromfile(d / "B.in", np.uint16).reshape(N, K)).astype(np.float64)
             xref = bf16_decode(xa).astype(np.float64)
         for M, desc, fin, fdt, tl, nd in meta:
             ts = [tmap.get(li, float("nan")) for li in tl]
-            rec = dict(impl=a.impl, shape=shape, M=M, desc=desc, n_disp=nd, us=round(sum(ts), 2) if ts else None,
-                       parts=ts, floor=round(floor_us(M, N, K, "f32" if out == "f32" else "bf16"), 2))
+            rec = dict(  # noqa: C408
+                impl=a.impl,
+                shape=shape,
+                M=M,
+                desc=desc,
+                n_disp=nd,
+                us=round(sum(ts), 2) if ts else None,
+                parts=ts,
+                floor=round(floor_us(M, N, K, "f32" if out == "f32" else "bf16"), 2),
+            )
             if a.check:
                 ref = xref[:M] @ wref.T
                 if out == "relu2bf16":
                     ref = np.maximum(ref, 0) ** 2
                 raw = np.fromfile(d / f"out_M{M}.bin", np.float32 if fdt == "f32" else np.uint16)[: M * N]
-                got = raw.reshape(M, N).astype(np.float64) if fdt == "f32" else \
-                    bf16_decode(raw.reshape(M, N)).astype(np.float64)
+                got = (
+                    raw.reshape(M, N).astype(np.float64)
+                    if fdt == "f32"
+                    else bf16_decode(raw.reshape(M, N)).astype(np.float64)
+                )
                 err = np.abs(got - ref)
                 tol = 8e-3 * np.abs(ref) + 1e-3 * np.abs(ref).max()  # bf16 output rounding is 2^-9 relative
                 rec.update(maxrel=float(err.max() / np.abs(ref).max()), bad=int((err > tol).sum()), out=fdt)

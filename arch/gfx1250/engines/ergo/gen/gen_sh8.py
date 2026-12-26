@@ -39,6 +39,7 @@ cluster. Protocol, that of tep4/asm/mcast: wave 0 loads all rows of a step with 
 Checked on an instruction-level emulator against numpy (1 to 511 rows): results, bounds, waits, equal loads, paired barriers. It gives
 every member its own copy of a load and cannot show hangs. Dispatch: block 128 | CX << 16 (kfd_mgpu_enqueue), krun "cluster CX".
 """
+
 import os
 import subprocess
 import sys
@@ -46,11 +47,13 @@ import sys
 KIND, OUT = sys.argv[1], sys.argv[2]
 BF = KIND.startswith("bf16_")
 NAME = f"k_cb_sh16_{KIND[5:]}_ergo" if BF else f"k_cb_sh8_{KIND}_ergo"
-NSTEP, NST = (32, 4) if BF else (16, 6)      # K steps a slice, LDS stages
+NSTEP, NST = (32, 4) if BF else (16, 6)  # K steps a slice, LDS stages
 # Options for experiments, from the environment. No image of the build uses them.
-CX = int(os.environ.get("SH8_CX", "1"))      # > 1: clusters of CX workgroups load their common activations once, see above
-HINT = {"": ("", ""), "h": (", TDM_FLAG_TH_NT", ", TDM_FLAG_TH_HT")}[os.environ.get("SH8_HINT", "")]  # h: hints, stream W, keep x
-ROT = CX == 1 and int(os.environ.get("SH8_ROT", "0"))           # 1: workgroups start at different quarters of their K slice
+CX = int(os.environ.get("SH8_CX", "1"))  # > 1: clusters of CX workgroups load their common activations once, see above
+HINT = {"": ("", ""), "h": (", TDM_FLAG_TH_NT", ", TDM_FLAG_TH_HT")}[
+    os.environ.get("SH8_HINT", "")
+]  # h: hints, stream W, keep x
+ROT = CX == 1 and int(os.environ.get("SH8_ROT", "0"))  # 1: workgroups start at different quarters of their K slice
 XSTR = 144
 WPART = 128 * XSTR if BF else 8 * 2048
 STAGE = WPART + 256 * XSTR
@@ -70,24 +73,24 @@ T4, T5 = 62, 63
 T0, T1, T2, T3 = 72, 73, 74, 75
 X16L, X16H = 76, 77
 PB = [64, 66, 68]
-S_ROT, S_SAVE, S_BX, S_BW = 71, 80, 84, 92      # rotated K order
-S_STG, S_NXT, S_IT = 25, 27, 70           # BF16: LDS stages of this step and of the next one, loop counter
+S_ROT, S_SAVE, S_BX, S_BW = 71, 80, 84, 92  # rotated K order
+S_STG, S_NXT, S_IT = 25, 27, 70  # BF16: LDS stages of this step and of the next one, loop counter
 
 # VGPRs: bank 0 addresses, scales and the epilogue; bank 1 sums; bank 2 (and 3) weights, activations
 V_R, V_H, V_L16 = 1, 2, 3
-V_XSA = 40                              # 4: addresses of the activation scales, one a tile row
+V_XSA = 40  # 4: addresses of the activation scales, one a tile row
 V_0 = 26
-V_AW, V_AX = 8, 16                      # LDS addresses, one a slot
-XSR, WSR = 64, 128                      # 16 a row block / column pair: one a K step
+V_AW, V_AX = 8, 16  # LDS addresses, one a slot
+XSR, WSR = 64, 128  # 16 a row block / column pair: one a K step
 ACC = 256
 WB = [512, 640]
-if BF:                                  # 768 VGPRs and 221,184 bytes of LDS: an expert workgroup (256, 105,696) fits beside it on a CU
+if BF:  # 768 VGPRs and 221,184 bytes of LDS: an expert workgroup (256, 105,696) fits beside it on a CU
     VGPRS, XB, SUM = 768, [64, 128], 192
-    RED = [[512, 576, 640], [704, 64, 128]] * 2         # partials of 3 slices, 64 registers each, a tile row
+    RED = [[512, 576, 640], [704, 64, 128]] * 2  # partials of 3 slices, 64 registers each, a tile row
 else:
     VGPRS, XB, SUM = 1024, [768, 832], 128
     RED = [[512, 576, 640], [704, 768, 832], [896, 960, 64], [512, 576, 640]]
-AHEAD = 2 if BF else 3                  # tile rows of partials on their way
+AHEAD = 2 if BF else 3  # tile rows of partials on their way
 
 out = []
 cur = 0
@@ -185,13 +188,19 @@ def x16(d, a):
 def header(lds, vgprs, karg):
     e("; Copyright (C) 2026 Advanced Micro Devices, Inc.")
     e("; SPDX-License-Identifier: MIT")
-    e(f"; {NAME}.asm: shared expert in MXFP8. Generated: python3 gen/gen_sh8.py {KIND} <this file> (contract and method: see there).")
+    e(
+        f"; {NAME}.asm: shared expert in MXFP8. Generated: python3 gen/gen_sh8.py {KIND} <this file> (contract and method: see there)."
+    )
     e("bits 64")
     # INST_PREF: instructions fetched before a wave starts, in units of 128 bytes: the whole code (at most 255)
     e("; INST_PREF: see gen/gen_sh8.py")
-    e("%define INST_PREF (((code_end - code_start + 127) / 128 > 255 ? 255 : (code_end - code_start + 127) / 128) << 4)")
+    e(
+        "%define INST_PREF (((code_end - code_start + 127) / 128 > 255 ? 255 : (code_end - code_start + 127) / 128) << 4)"
+    )
     e('%include "gfx1250_ext.inc"')
-    e(f"    G1250_KERNEL_DESC_FULL {lds}, 0, {karg}, 0x{0xC00F0000 | (vgprs // 16 - 1):08x}, 0x00000384, INST_PREF, 0x0408, 0x0000")
+    e(
+        f"    G1250_KERNEL_DESC_FULL {lds}, 0, {karg}, 0x{0xC00F0000 | (vgprs // 16 - 1):08x}, 0x00000384, INST_PREF, 0x0408, 0x0000"
+    )
     e("code_start:")
 
 
@@ -250,9 +259,9 @@ def conv():
     lanes()
     quant_const()
     mul64(8, 2, 16 * 16384, T3)
-    addr64(8, 14)                                       # source rows
+    addr64(8, 14)  # source rows
     mul64(10, 2, 64 * 2048, T3)
-    addr64(10, 4)                                       # codes
+    addr64(10, 4)  # codes
     e("    R4_S_LSHR_B32 12, 2, R_IMM(1)")
     e("    R4_S_LSHL_B32 12, 12, R_IMM(13)")
     e("    R4_S_AND_B32 13, 2, R_IMM(1)")
@@ -312,7 +321,7 @@ def only0(*lines, other=()):
     """lines for wave 0, other for the other waves"""
     global nlab
     nlab += 1
-    mode0()                                             # (the disassembler forgets the register banks at a branch)
+    mode0()  # (the disassembler forgets the register banks at a branch)
     e(f"    R4_S_CMP_EQ_U32 {S_WAVE}, R_IMM(0)")
     e(f"    R4_S_CBRANCH_SCC0 .w{nlab}")
     for x in lines:
@@ -334,14 +343,16 @@ def tdm_x():
 
 def tdm(t, stage=None, later=False):
     """tensor loads of K step t: this wave's 2 weight tiles and 64 activation rows; stage: SGPR with the LDS offset"""
+
     def to(d, base):
         if stage:
             e(f"    R4_S_ADD_CO_U32 {d}, {base}, {stage}")
         else:
             addlit(d, base, (t % NST) * STAGE)
+
     to(DW0 + 1, S_LW)
     e(f"    G1250_TENSOR_LOAD_TO_LDS {DW0}, {DW1}{HINT[0]}")
-    to(DX0 + 1, S_LX)                                   # (kept for tdm_x)
+    to(DX0 + 1, S_LX)  # (kept for tdm_x)
     if CX > 1:
         only0("    G1250_S_BARRIER_SIGNAL 0xC3             ; cluster: this workgroup has left the stage")
         if not later:
@@ -351,7 +362,7 @@ def tdm(t, stage=None, later=False):
     e(f"    G1250_S_ADD_NC_U64 {DW0 + 2}, {DW0 + 2}, S_LIT32, {128 if BF else 2048}")
     if CX == 1:
         e(f"    G1250_S_ADD_NC_U64 {DX0 + 2}, {DX0 + 2}, S_LIT32, 128")
-    if ROT and (BF or t % 4 == 3):     # past the end of the slice: go on at its start
+    if ROT and (BF or t % 4 == 3):  # past the end of the slice: go on at its start
         e(f"    R4_S_ADD_CO_U32 {S_ROT}, {S_ROT}, R_IMM({1 if BF else 4})")
         e(f"    R4_S_CMP_EQ_U32 {S_ROT}, R_IMM({NSTEP})")
         e(f"    G1250_S_CSELECT_B32 {S_ROT}, R_IMM(0), {S_ROT}")
@@ -411,8 +422,10 @@ def wmma_row(t, i):
         d, w, x = ACC + 8 * (8 * i + j), WB[p] + 16 * j, XB[p] + 16 * i
         m = (["WS_A_SCALE_ROW1"] if j & 1 else []) + (["WS_B_REUSE"] if n < 7 else [])
         need(d, w, x, d)
-        e(f"    G1250_V_WMMA_SCALE_F32_16X16X128_F8F6F4 {lo(d)}, R_VSRC({lo(w)}), R_VSRC({lo(x)}), R_VSRC({lo(d)}), "
-          f"R_VSRC({WSR + 16 * (j >> 1) + t}), R_VSRC({XSR + 16 * i + t}), 0, {'|'.join(m) or '0'}")
+        e(
+            f"    G1250_V_WMMA_SCALE_F32_16X16X128_F8F6F4 {lo(d)}, R_VSRC({lo(w)}), R_VSRC({lo(x)}), R_VSRC({lo(d)}), "
+            f"R_VSRC({WSR + 16 * (j >> 1) + t}), R_VSRC({XSR + 16 * i + t}), 0, {'|'.join(m) or '0'}"
+        )
         yield
 
 
@@ -434,7 +447,7 @@ def signal(t):
 def scales():
     """scales of the whole slice"""
     e(f"    R4_S_SUB_CO_U32 {T0}, {S_NR}, R_IMM(1)")
-    for i in range(4):                                  # only rows < n are read
+    for i in range(4):  # only rows < n are read
         e(f"    R4_V_ADD_NC_U32_E32 {V_XSA + i}, R_IMM({16 * i}), {V_R}")
         e(f"    G1250_V_MIN_U32_E32 {V_XSA + i}, {T0}, {V_XSA + i}")
         e(f"    R4_V_LSHLREV_B32_E32 {V_XSA + i}, R_IMM(8), {V_XSA + i}")
@@ -506,7 +519,7 @@ def write_rows(up, mx, i):
 
 def gemm():
     up = KIND.endswith("up")
-    xb = 14 if BF else 13                               # log2 of an activation row's bytes
+    xb = 14 if BF else 13  # log2 of an activation row's bytes
     header(LDS, VGPRS, 72)
     e("    G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2")
     e("    R4_S_MOV_B32 2, S_TTMP9")
@@ -514,7 +527,7 @@ def gemm():
     e(f"    R4_S_LOAD_B256 {S_W}, 0, 32")
     e(f"    R4_S_LOAD_B32 {S_N}, 0, 64")
     e(f"    G1250_S_BFE_U32 {S_WAVE}, S_TTMP(8), S_LIT32, 0x50019")
-    if CX > 1:                                          # cluster mt 256 / CX + nt / CX 4 + slice, member nt % CX
+    if CX > 1:  # cluster mt 256 / CX + nt / CX 4 + slice, member nt % CX
         lc = CX.bit_length() - 1
         e(f"    R4_S_LSHR_B32 {S_MT}, 2, R_IMM({8 - lc})")
         e(f"    R4_S_AND_B32 {S_SL}, 2, R_IMM(3)")
@@ -553,11 +566,11 @@ def gemm():
     addr64(DX0 + 2, S_X)
     e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM({xb - 2})")
     add64(DX0 + 2, DX0 + 2, T1)
-    if CX > 1:                                          # wave 0 loads all the rows of the workgroup, for the whole cluster
+    if CX > 1:  # wave 0 loads all the rows of the workgroup, for the whole cluster
         e(f"    R4_S_SUB_CO_U32 {T1}, {S_N}, {S_R0}")
         e(f"    G1250_S_MIN_U32 {T1}, {T1}, S_LIT32, 256")
     desc(DX0, DX1, 128, T1 if CX > 1 else S_NR, 1 << xb, 0x07100000 | ((1 << CX) - 1 if CX > 1 else 0))
-    if ROT:                                             # start in quarter r of the slice: the CUs of an XCD read different columns
+    if ROT:  # start in quarter r of the slice: the CUs of an XCD read different columns
         for i, d in enumerate((DW0 + 2, DW0 + 3, DX0 + 2, DX0 + 3)):
             e(f"    R4_S_MOV_B32 {S_SAVE + i}, {d}")
         e(f"    R4_S_LSHR_B32 {T0}, {S_NT}, R_IMM(1)")
@@ -566,7 +579,7 @@ def gemm():
         e(f"    R4_S_AND_B32 {S_ROT}, {T0}, R_IMM(3)")
         e(f"    R4_S_LSHL_B32 {S_ROT}, {S_ROT}, R_IMM({3 if BF else 2})")
         if not BF:
-            e(f"    R4_S_MOV_B32 {S_IT}, {S_ROT}")       # for the scales
+            e(f"    R4_S_MOV_B32 {S_IT}, {S_ROT}")  # for the scales
         e(f"    R4_S_LSHL_B32 {T0}, {S_ROT}, R_IMM({7 if BF else 11})")
         add64(DW0 + 2, DW0 + 2, T0)
         e(f"    R4_S_LSHL_B32 {T0}, {S_ROT}, R_IMM(7)")
@@ -604,13 +617,14 @@ def gemm():
     for x in ds_loads(0):
         ds(x)
     e("    R4_S_WAIT_LOADCNT 0")
+
     def step(t):
         e(f"    ; K step {t}")
         e("    R4_S_WAIT_DSCNT 0")
         last = t == NSTEP - 1
         if not last:
             signal(t)
-            if BF:                                      # where step t + 1 lies in LDS
+            if BF:  # where step t + 1 lies in LDS
                 addlit(S_NXT, S_STG, STAGE)
                 e(f"    G1250_S_CMP_EQ_U32 {S_NXT}, S_LIT32, {LDS}")
                 e(f"    G1250_S_CSELECT_B32 {S_NXT}, R_IMM(0), {S_NXT}")
@@ -638,7 +652,7 @@ def gemm():
             e(f"    R4_S_MOV_B32 {S_STG}, {S_NXT}")
 
     first = 0
-    if BF:                                              # pairs of steps with tensor loads ahead: a loop, the code stays small
+    if BF:  # pairs of steps with tensor loads ahead: a loop, the code stays small
         first = (NSTEP - NST) // 2 * 2
         label(".k")
         step(0)
@@ -683,7 +697,7 @@ def gemm():
     e(f"    R4_S_CMP_LT_U32 {T4}, {S_N}")
     br("R4_S_CBRANCH_SCC0 .end")
     e("    R4_S_MOV_B32 S_EXEC_LO, R_NEG(1)")
-    for q in range(3):                                  # the other slices: ours ^ 1, ^ 2, ^ 3
+    for q in range(3):  # the other slices: ours ^ 1, ^ 2, ^ 3
         e(f"    R4_S_XOR_B32 {T0}, {S_SL}, R_IMM({q + 1})")
         e(f"    G1250_S_LSHL2_ADD_U32 {T0}, {S_GRP}, {T0}")
         e(f"    R4_S_LSHL_B32 {T0}, {T0}, R_IMM(17)")
@@ -696,14 +710,16 @@ def gemm():
         for q in range(3):
             for k in range(16):
                 need(RED[i][q] + 4 * k, V_L16)
-                e(f"    G1250_GLOBAL_LOAD_B128 {lo(RED[i][q] + 4 * k)}, {V_L16}, {PB[q]}, {(16 * i + k) * 512}, M_SCOPE_DEV")
+                e(
+                    f"    G1250_GLOBAL_LOAD_B128 {lo(RED[i][q] + 4 * k)}, {V_L16}, {PB[q]}, {(16 * i + k) * 512}, M_SCOPE_DEV"
+                )
         mode0()
 
     for i in range(AHEAD):
         fetch(i)
     # output addresses
     e(f"    R4_S_SUB_CO_U32 {T5}, {S_N}, {T4}               ; rows left")
-    mx = up and not BF                                  # MXFP8 output
+    mx = up and not BF  # MXFP8 output
     mul64(B1, T4, 8192 if mx else 16384, T0)
     addr64(B1, S_Y)
     e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM({7 if mx else 8})")
@@ -724,7 +740,9 @@ def gemm():
     e(f"    R4_V_MOV_B32_E32 {V_0}, R_IMM(0)")
     for i in range(4):
         e(f"    ; rows {16 * i} .. {16 * i + 15}")
-        e(f"    R4_S_WAIT_LOADCNT {min(62, 48 * (min(4, i + AHEAD) - i - 1))}             ; the later tile rows (the counter ends at 63)")
+        e(
+            f"    R4_S_WAIT_LOADCNT {min(62, 48 * (min(4, i + AHEAD) - i - 1))}             ; the later tile rows (the counter ends at 63)"
+        )
         for v in range(0, 64, 2):
             a, (r1, r2, r3) = ACC + 64 * i + v, RED[i]
             pk_add(a, a, r1 + v)
@@ -754,5 +772,14 @@ os.makedirs(os.path.dirname(os.path.abspath(OUT)), exist_ok=True)
 with open(OUT, "w") as f:
     f.write("\n".join(out) + "\n")
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../.."))
-subprocess.run([sys.executable, f"{ROOT}/toolchain/verify/g1250_hazard_fix.py", OUT, "--", "-w-unknown-warning",
-                f"-I{ROOT}/toolchain/isa/"], check=True)
+subprocess.run(
+    [
+        sys.executable,
+        f"{ROOT}/toolchain/verify/g1250_hazard_fix.py",
+        OUT,
+        "--",
+        "-w-unknown-warning",
+        f"-I{ROOT}/toolchain/isa/",
+    ],
+    check=True,
+)

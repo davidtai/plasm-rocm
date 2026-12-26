@@ -27,6 +27,7 @@ halves both per WMMA.  512 VGPRs (s_set_vgpr_msb): bank 0 = addresses, Q, K/V ri
 
 Usage: gen_attn_pf_bf16_r32.py <out_dir> <name>
 """
+
 import os
 import sys
 from pathlib import Path
@@ -35,10 +36,10 @@ OUT_DIR = Path(sys.argv[1])
 NAME = sys.argv[2]
 ABL = set(os.environ.get("ABL", "").split(","))  # timing ablations only (wrong results)
 
-BQ = 8                                 # tokens a tile; 32 rows a wave
+BQ = 8  # tokens a tile; 32 rows a wave
 NW = BQ * 8 // 32
 assert NW == 2
-NPG = 8 // NW                          # pages of a 128-key tile a wave loads: NPG * S_WAVE + 0 .. NPG - 1
+NPG = 8 // NW  # pages of a 128-key tile a wave loads: NPG * S_WAVE + 0 .. NPG - 1
 TN, HD, GQA, NKV = 128, 128, 8, 2
 NST = 2
 ROWS_WAVE = BQ * GQA // NW  # 32
@@ -54,19 +55,19 @@ TDM_DW0_PAD128_16 = 0x07100000
 # ---- VGPRs (absolute numbers; >= 256 is bank 1)
 V_LANE, V_ROW, V_HALF = 0, 1, 2
 V_KB0, V_VB0, V_KSB0, V_VSB0, V_ASYNC = 3, 4, 5, 6, 7
-Q_ = [16, 48]                   # Q bf16 of blocks a, b: 4 k-groups x 8 VGPRs (slot j of group w <-> d = 32 w + 16 half + j)
-V_F = [80, 84, 88, 92]          # fp8 staging ring
-V_B = [96, 104, 112, 120]       # bf16 fragment ring
-O_ = [128, 192]                 # O^T accumulators: 8 d-blocks x 8 VGPRs
-S_ = [256, 320]                 # S^T (f32, 8 key-blocks x 8 VGPRs); P_bf16 group w packed in place at S + 16 w
-V_KS = 384                      # ks / vs of 32 keys (16 VGPRs)
-TREE = [400, 408]               # 4-way rowmax / 8-way row-sum accumulators
+Q_ = [16, 48]  # Q bf16 of blocks a, b: 4 k-groups x 8 VGPRs (slot j of group w <-> d = 32 w + 16 half + j)
+V_F = [80, 84, 88, 92]  # fp8 staging ring
+V_B = [96, 104, 112, 120]  # bf16 fragment ring
+O_ = [128, 192]  # O^T accumulators: 8 d-blocks x 8 VGPRs
+S_ = [256, 320]  # S^T (f32, 8 key-blocks x 8 VGPRs); P_bf16 group w packed in place at S + 16 w
+V_KS = 384  # ks / vs of 32 keys (16 VGPRs)
+TREE = [400, 408]  # 4-way rowmax / 8-way row-sum accumulators
 V_QSC = 416
 V_M = [417, 418]
 V_L = [419, 420]
-SCR = [424, 428]                # 4 scratch a block; SCR+2 holds -m during the softmax
-V_AD = [(421, 422), (423, 0)]   # (LDS address, offset) of a part's two async loads; v0 is free after the prologue
-V_QTMP = 128                    # prologue: f32 Q rows (64 VGPRs) staged in O_[0] (bank 0), re-zeroed after
+SCR = [424, 428]  # 4 scratch a block; SCR+2 holds -m during the softmax
+V_AD = [(421, 422), (423, 0)]  # (LDS address, offset) of a part's two async loads; v0 is free after the prologue
+V_QTMP = 128  # prologue: f32 Q rows (64 VGPRs) staged in O_[0] (bank 0), re-zeroed after
 VGPRS = 432
 
 S_O, S_ML, S_Q, S_K = 4, 6, 8, 10
@@ -89,11 +90,11 @@ S_TLD = 70  # tile start key for the TDM loads
 S_SAVE = 68  # 68, 69: exec saves in the epilogue
 S_X16_LO, S_X16_HI = 76, 77
 S_CATT, S_NEG1E30 = 78, 81
-S_ID, S_ID2 = 84, 88          # page ids of the tile whose loads are issued next
-S_KBP, S_VBP = 92, 94         # K / V pool + kv head, as TDM base (flag bit set)
-S_LASTID = 96                 # id of the split's last page
-S_LKV = 97                    # this wave's first page: LDS offset of its keys
-S_KSP, S_VSP = 98, 100        # scale pools + kv head
+S_ID, S_ID2 = 84, 88  # page ids of the tile whose loads are issued next
+S_KBP, S_VBP = 92, 94  # K / V pool + kv head, as TDM base (flag bit set)
+S_LASTID = 96  # id of the split's last page
+S_LKV = 97  # this wave's first page: LDS offset of its keys
+S_KSP, S_VSP = 98, 100  # scale pools + kv head
 
 out = []
 
@@ -254,7 +255,7 @@ class DSQ:
         i = next((i for i, (t, _) in enumerate(self.q) if t == tag), None)
         if i is None:
             return
-        self.q = self.q[i + 1:]
+        self.q = self.q[i + 1 :]
         e(f"    R4_S_WAIT_DSCNT {sum(n for _, n in self.q)}")
 
     def drain(self):
@@ -271,7 +272,7 @@ def emit_ids(sreg, t_expr):
     """page ids of this wave's pages of the tile whose first key is t_expr(S_T0) -> sreg (async; s_wait_kmcnt before use)"""
     t_expr(S_T0)
     e(f"    R4_S_LSHR_B32 {S_T0}, {S_T0}, R_IMM(4)")
-    e(f"    G1250_S_LSHL2_ADD_U32 {S_T0}, {S_WAVE}, {S_T0}")          # + NPG * wave
+    e(f"    G1250_S_LSHL2_ADD_U32 {S_T0}, {S_WAVE}, {S_T0}")  # + NPG * wave
     e(f"    R4_S_LSHL_B32 {S_T0}, {S_T0}, R_IMM(2)")
     e(f"    R4_S_ADD_CO_U32    {S_T4}, {S_BT_ROW},     {S_T0}")
     e(f"    R4_S_ADD_CO_CI_U32 {S_T5}, {S_BT_ROW + 1}, R_IMM(0)")
@@ -327,7 +328,7 @@ def emit_part(st, val, sreg, ad=None):
         mode0()
 
 
-TC, AC = (0, 0) if "notdm" in ABL else (NPG, NPG // 2)     # tensor / async ops of a part
+TC, AC = (0, 0) if "notdm" in ABL else (NPG, NPG // 2)  # tensor / async ops of a part
 
 
 def emit_wait(parts):
@@ -344,6 +345,7 @@ def emit_barrier():
 def t_plus(n):
     def f(sr):
         e(f"    G1250_S_ADD_CO_I32 {sr}, {S_TCUR}, S_LIT32, {n}") if n else e(f"    R4_S_MOV_B32 {sr}, {S_TCUR}")
+
     return f
 
 
@@ -445,7 +447,7 @@ def emit_qk(kb, ksb, tag):
             vmov_s(TREE[b] + i, S_NEG1E30)
 
     def kload(n):
-        j, w, kt = QK_STEPS[n]
+        j, w, kt = QK_STEPS[n]  # noqa: RUF059
         if "nods" not in ABL:
             ds_b128(V_F[n % 4], kb, kt * 16 * KV_STR + w * 32)
         DS.issue(("k", n), 1)
@@ -808,10 +810,10 @@ emit_ids(S_ID2, t_plus(128))
 # lane address bases (bank 0)
 mode0()
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {KV_STR}")
-e(f"    R4_V_MUL_LO_U32 3, R_VSRC(1), {S_T0}")          # K: row (l & 15), byte 16 * half
+e(f"    R4_V_MUL_LO_U32 3, R_VSRC(1), {S_T0}")  # K: row (l & 15), byte 16 * half
 e("    R4_V_LSHLREV_B32_E32 11, R_IMM(4), 2")
 e("    R4_V_ADD_NC_U32_E32 3, R_VSRC(3), 11")
-e("    R4_V_AND_B32_E32 11, R_IMM(3), 0")                # V tr8: row (l & 3) + 4 bit3 + 8 half, byte 8 bit2
+e("    R4_V_AND_B32_E32 11, R_IMM(3), 0")  # V tr8: row (l & 3) + 4 bit3 + 8 half, byte 8 bit2
 e("    R4_V_LSHRREV_B32_E32 12, R_IMM(1), 0")
 e("    R4_V_AND_B32_E32 12, R_IMM(4), 12")
 e("    R4_V_OR_B32_E32  11, R_VSRC(11), 12")
@@ -824,17 +826,17 @@ e(f"    R4_V_MUL_LO_U32 11, R_VSRC(2), {S_T0}")
 e("    R4_V_ADD_NC_U32_E32 4, R_VSRC(4), 11")
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_V}")
 e(f"    R4_V_ADD_NC_U32_E32 4, {S_T0}, 4")
-e("    R4_V_LSHLREV_B32_E32 11, R_IMM(5), 2")           # ks/vs: 32 half
+e("    R4_V_LSHLREV_B32_E32 11, R_IMM(5), 2")  # ks/vs: 32 half
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_KS}")
 e(f"    R4_V_ADD_NC_U32_E32 5, {S_T0}, 11")
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_VS}")
 e(f"    R4_V_ADD_NC_U32_E32 6, {S_T0}, 11")
-e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_KS}")              # async ks/vs LDS destination
+e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_KS}")  # async ks/vs LDS destination
 e(f"    R4_S_MOV_B32_LIT {S_T1}, {OFF_VS}")
 e("    R4_V_CMP_EQ_U32_E32 R_IMM(0), 2")
 e(f"    R4_V_MOV_B32_E32 7, {S_T0}")
 e(f"    R4_V_CNDMASK_B32_E32 7, {S_T1}, 7")
-e(f"    R4_S_LSHL_B32 {S_T0}, {S_WAVE}, R_IMM(8)")        # LDS bytes of a scale: 256 wave + 64 half + 4 row
+e(f"    R4_S_LSHL_B32 {S_T0}, {S_WAVE}, R_IMM(8)")  # LDS bytes of a scale: 256 wave + 64 half + 4 row
 e("    R4_V_LSHLREV_B32_E32 7, R_IMM(6), 2")
 e(f"    R4_V_ADD_NC_U32_E32 7, {S_T0}, 7")
 e("    R4_V_LSHLREV_B32_E32 11, R_IMM(2), 1")
@@ -842,7 +844,9 @@ e("    R4_V_ADD_NC_U32_E32 7, R_VSRC(7), 11")
 
 e("    R4_S_WAIT_KMCNT 0")
 emit_clamp(S_ID, t_plus(0), "p0")
-PRO_AD = [[(V_B[0] + 4 * n + 2 * i, V_B[0] + 4 * n + 2 * i + 1) for i in range(2)] for n in range(3)]   # V_B: not in use yet
+PRO_AD = [
+    [(V_B[0] + 4 * n + 2 * i, V_B[0] + 4 * n + 2 * i + 1) for i in range(2)] for n in range(3)
+]  # V_B: not in use yet
 emit_part(0, 0, S_ID, PRO_AD[0])
 emit_part(0, 1, S_ID, PRO_AD[1])
 e(f"    R4_S_CMP_LT_U32 R_IMM(1), {S_NITER}")
@@ -892,23 +896,24 @@ for b in range(2):
 for r in range(V_QTMP, V_QTMP + 64):
     vmov_s(r, "R_IMM(0)")
 
-e("    G1250_S_WAIT_XCNT 0")                            # the first tile fills V_B, which held PRO_AD
+e("    G1250_S_WAIT_XCNT 0")  # the first tile fills V_B, which held PRO_AD
 e(f"    R4_S_MOV_B32 {S_IT}, R_IMM(0)")
 e(f"    R4_S_MOV_B32 {S_TCUR}, {S_A0}")
 # main loop, tile t in stage t % 2. Issue order of the parts: K0 V0 K1 | V1 K2 | V2 K3 | ..
 for st in range(NST):
-    def more(n, lbl):       # branch to lbl unless tile t + n exists
+
+    def more(n, lbl):  # branch to lbl unless tile t + n exists
         e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_IT}, R_IMM({n})")
         e(f"    R4_S_CMP_LT_U32 {S_T0}, {S_NITER}")
         br(f"R4_S_CBRANCH_SCC0 {lbl}")
 
     label(f".kv{st}")
     more(1, f".last_a{st}")
-    emit_wait(2)                                    # K(t) is in; V(t), K(t + 1) may be on the way
-    emit_barrier()                                  # both waves' keys; both are through with V(t - 1)
-    emit_part(st ^ 1, 1, S_ID)                      # V(t + 1)
+    emit_wait(2)  # K(t) is in; V(t), K(t + 1) may be on the way
+    emit_barrier()  # both waves' keys; both are through with V(t - 1)
+    emit_part(st ^ 1, 1, S_ID)  # V(t + 1)
     more(2, f".go_{st}")
-    emit_ids(S_ID, t_plus(256))                     # for K(t + 2) and V(t + 2)
+    emit_ids(S_ID, t_plus(256))  # for K(t + 2) and V(t + 2)
     br(f"R4_S_BRANCH .go_{st}")
     label(f".last_a{st}")
     emit_wait(1)
@@ -920,27 +925,27 @@ for st in range(NST):
         kb, vb, ksb, vsb = 11, 12, 13, 14
 
     def bases(which):
-        if st == 0:
+        if st == 0:  # noqa: B023
             return
         mode0()
-        e(f"    R4_S_MOV_B32_LIT {S_T0}, {st * STAGE}")
+        e(f"    R4_S_MOV_B32_LIT {S_T0}, {st * STAGE}")  # noqa: B023
         for r, b0 in ((11, 3), (13, 5)) if which == "k" else ((12, 4), (14, 6)):
             e(f"    R4_V_ADD_NC_U32_E32 {r}, {S_T0}, {b0}")
 
     def mid():
         mode0()
-        more(1, f".last_b{st}")
-        emit_wait(2)                                # V(t) is in; K(t + 1), V(t + 1) may be on the way
-        emit_barrier()                              # both waves are through with K(t)
-        more(2, f".mid_{st}")
+        more(1, f".last_b{st}")  # noqa: B023
+        emit_wait(2)  # V(t) is in; K(t + 1), V(t + 1) may be on the way
+        emit_barrier()  # both waves are through with K(t)
+        more(2, f".mid_{st}")  # noqa: B023
         e("    R4_S_WAIT_KMCNT 0")
-        emit_clamp(S_ID, t_plus(256), f"m{st}")
-        emit_part(st, 0, S_ID)                      # K(t + 2)
-        br(f"R4_S_BRANCH .mid_{st}")
-        label(f".last_b{st}")
+        emit_clamp(S_ID, t_plus(256), f"m{st}")  # noqa: B023
+        emit_part(st, 0, S_ID)  # K(t + 2)  # noqa: B023
+        br(f"R4_S_BRANCH .mid_{st}")  # noqa: B023
+        label(f".last_b{st}")  # noqa: B023
         emit_wait(0)
         emit_barrier()
-        label(f".mid_{st}")
+        label(f".mid_{st}")  # noqa: B023
         bases("v")
         e(WAIT_VA_VDST0)
 

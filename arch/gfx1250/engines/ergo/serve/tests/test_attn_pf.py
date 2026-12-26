@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
@@ -18,7 +17,6 @@ time: the mixed-step shape the c32 AgentX profile showed (one prefill chunk of -
 """
 
 import argparse
-import math
 import sys
 import tempfile
 from pathlib import Path
@@ -26,7 +24,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import kernel_tests as kt  # noqa: E402
+import kernel_tests as kt
 
 F32 = np.float32
 NQ, NKV, HD, PAGE = kt.NQ, kt.NKV, kt.HD, kt.PAGE
@@ -267,12 +265,14 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
     q = kt.make_q(b.M, rng)
     nt, M = len(b.tiles), b.M
     tag = f"pf_{name}_w{window}"
-    print(f"== {tag}: M={M}, {len(reqs)} requests, {nt} tiles, ctx {min(c for c, _ in reqs)}..{max(c + n for c, n in reqs)}")
+    print(
+        f"== {tag}: M={M}, {len(reqs)} requests, {nt} tiles, ctx {min(c for c, _ in reqs)}..{max(c + n for c, n in reqs)}"
+    )
     sp = kt.Spec(a.work, tag)
     kvp = bf16kv_pools(pool) if MATH == "bf16kv" else pool
     dq = MATH == "bf16kv" and a.dq
     bt_att = "bt"
-    ib = a.idbase                                   # page ids start here (0: small pool)
+    ib = a.idbase  # page ids start here (0: small pool)
     bt_dev = np.where(bt == 0xFFFFFFFF, bt, bt + np.uint32(ib)).astype(np.uint32)
     if dq:
         # engine path: FP8 pool -> k_cb_kv_dequant_bf16_ergo -> scratch pages + bt2 -> the bf16kv kernel
@@ -282,14 +282,33 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
         lst = np.array([[r, npg[r], base[r], 0] for r in range(len(reqs))], np.uint32)
         for k_, v_ in (("q", q), ("bt", bt_dev), ("tiles", b.tiles_arr), ("dql", lst)):
             sp.buf(k_, v_)
-        Pkc, Pvc, Pks, Pvs = (pool_buf(sp, n_, pool[k_], ib) for n_, k_ in (("kp8", "kc"), ("vp8", "vc"), ("ks", "ks"), ("vs", "vs")))
+        Pkc, Pvc, Pks, Pvs = (
+            pool_buf(sp, n_, pool[k_], ib) for n_, k_ in (("kp8", "kc"), ("vp8", "vc"), ("ks", "ks"), ("vs", "vs"))
+        )
         sp.buf("kp", nbytes=tot * PAGE * NKV * HD * 2, fill=0xFF)
         sp.buf("vp", nbytes=tot * PAGE * NKV * HD * 2, fill=0xFF)
         sp.buf("bt2", np.full_like(bt, 0xFFFFFFFF))
-        sp.dispatch(a, "k_cb_kv_dequant_bf16_ergo", 256, tot, 0, 80,
-                    [(0, "ptr", "bt"), (8, "ptr", "dql"), (16, "ptr", Pkc), (24, "ptr", Pvc), (32, "ptr", Pks),
-                     (40, "ptr", Pvs), (48, "ptr", "kp"), (56, "ptr", "vp"), (64, "ptr", "bt2"),
-                     (72, "u32", len(reqs)), (76, "u32", b.mpr)])
+        sp.dispatch(
+            a,
+            "k_cb_kv_dequant_bf16_ergo",
+            256,
+            tot,
+            0,
+            80,
+            [
+                (0, "ptr", "bt"),
+                (8, "ptr", "dql"),
+                (16, "ptr", Pkc),
+                (24, "ptr", Pvc),
+                (32, "ptr", Pks),
+                (40, "ptr", Pvs),
+                (48, "ptr", "kp"),
+                (56, "ptr", "vp"),
+                (64, "ptr", "bt2"),
+                (72, "u32", len(reqs)),
+                (76, "u32", b.mpr),
+            ],
+        )
         sp.dump("kp", np.uint16, (tot, PAGE, NKV, HD))
         sp.dump("vp", np.uint16, (tot, PAGE, NKV, HD))
         sp.dump("bt2", np.uint32, bt.shape)
@@ -298,7 +317,10 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
     else:
         for k_, v_ in (("q", q), ("bt", bt_dev), ("tiles", b.tiles_arr)):
             sp.buf(k_, v_)
-        Pkp, Pvp, Pks, Pvs = (pool_buf(sp, n_, v_, ib) for n_, v_ in (("kp", kvp["kc"]), ("vp", kvp["vc"]), ("ks", pool["ks"]), ("vs", pool["vs"])))
+        Pkp, Pvp, Pks, Pvs = (
+            pool_buf(sp, n_, v_, ib)
+            for n_, v_ in (("kp", kvp["kc"]), ("vp", kvp["vc"]), ("ks", pool["ks"]), ("vs", pool["vs"]))
+        )
     sp.buf("out0", nbytes=M * NQ * HD * 2, u16=0x7FC0)
     sp.buf("O1", nbytes=M * NQ * HD * 4, fill=0xFF)
     sp.buf("ml1", nbytes=M * NQ * 8, fill=0xFF)
@@ -307,12 +329,22 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
     sp.buf("outN", nbytes=M * NQ * HD * 2, u16=0x7FC0)
     lds = lds_of(a, a.kernel)
     for ns, Ob, mlb in ((1, "O1", "ml1"), (0, "out0", None), (ns_big, "ON", "mlN")):
-        sp.dispatch(a, a.kernel, 32 * nw, nt * NKV * max(ns, 1), lds, 112,
-                    pf_args(Ob, mlb, "q", Pkp, Pvp, Pks, Pvs, bt_att, "tiles", b.n_pool, b.mpr, window, M, ns))
+        sp.dispatch(
+            a,
+            a.kernel,
+            32 * nw,
+            nt * NKV * max(ns, 1),
+            lds,
+            112,
+            pf_args(Ob, mlb, "q", Pkp, Pvp, Pks, Pvs, bt_att, "tiles", b.n_pool, b.mpr, window, M, ns),
+        )
     sp.dispatch(a, kt.MRG_K, 32, M * NQ, 0, 48, kt.merge_args("outN", "ON", "mlN", M * NQ, ns_big))
     # work map: a split count per tile (some above the tile's 128-key chunk count), entries in random order; merge by row table
     ns_t = rng.integers(1, 8, nt)
-    ents = np.array([kvh | t << 1 | s << 11 | int(ns_t[t]) << 21 for t in range(nt) for s in range(ns_t[t]) for kvh in range(NKV)], np.uint32)
+    ents = np.array(
+        [kvh | t << 1 | s << 11 | int(ns_t[t]) << 21 for t in range(nt) for s in range(ns_t[t]) for kvh in range(NKV)],
+        np.uint32,
+    )
     rng.shuffle(ents)
     ns_row = np.concatenate([np.full(t[3], ns_t[i]) for i, t in enumerate(b.tiles)]).astype(np.uint32)
     nsm = int(ns_t.max())
@@ -321,8 +353,15 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
     sp.buf("OW", nbytes=nsm * M * NQ * HD * 4, fill=0xFF)
     sp.buf("mlW", nbytes=nsm * M * NQ * 8, fill=0xFF)
     sp.buf("outW", nbytes=M * NQ * HD * 2, u16=0x7FC0)
-    sp.dispatch(a, a.kernel, 32 * nw, len(ents), lds, 112,
-                pf_args("OW", "mlW", "q", Pkp, Pvp, Pks, Pvs, bt_att, "tiles", b.n_pool, b.mpr, window, M, nsm, "map"))
+    sp.dispatch(
+        a,
+        a.kernel,
+        32 * nw,
+        len(ents),
+        lds,
+        112,
+        pf_args("OW", "mlW", "q", Pkp, Pvp, Pks, Pvs, bt_att, "tiles", b.n_pool, b.mpr, window, M, nsm, "map"),
+    )
     sp.dispatch(a, kt.MRG_K, 32, M * NQ, 0, 48, kt.merge_args("outW", "OW", "mlW", M * NQ, nsm, "tab"))
     sp.dump("outW", np.uint16, (M, NQ, HD))
     sp.dump("O1", np.float32, (1, M, NQ, HD))
@@ -356,6 +395,7 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
         bt_bad = int((out["bt2"] != exp_bt2).sum())
         dq_ok = bad == 0 and bt_bad == 0
         print(f"  {'PASS' if dq_ok else 'FAIL'} dequant: {tot} pages, {bad} bf16 mismatches, {bt_bad} bt2 mismatches")
+
     def rl2(g, r, sel=None):
         g, r = np.asarray(g, np.float64), np.asarray(r, np.float64)
         if sel is not None:
@@ -363,12 +403,20 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
         return float(np.linalg.norm(g - r) / max(np.linalg.norm(r), 1e-30))
 
     live1, liveN = rml1[..., 1] > 0, rmlN[..., 1] > 0
-    stats = dict(
-        O1=rl2(out["O1"], rO1, live1), l1=rl2(out["ml1"][..., 1], rml1[..., 1]),
-        m1=float((np.abs(np.where(live1, out["ml1"][..., 0] - rml1[..., 0], 0))
-                  / (1e-3 + 1e-4 * np.abs(np.where(live1, rml1[..., 0], 0)))).max()),
-        fused=rl2(kt.bf16_decode(out["out0"]), rout), ON=rl2(out["ON"], rON, liveN),
-        merged=rl2(kt.bf16_decode(out["outN"]), routN), map=rl2(kt.bf16_decode(out["outW"]), routW))
+    stats = dict(  # noqa: C408
+        O1=rl2(out["O1"], rO1, live1),
+        l1=rl2(out["ml1"][..., 1], rml1[..., 1]),
+        m1=float(
+            (
+                np.abs(np.where(live1, out["ml1"][..., 0] - rml1[..., 0], 0))
+                / (1e-3 + 1e-4 * np.abs(np.where(live1, rml1[..., 0], 0)))
+            ).max()
+        ),
+        fused=rl2(kt.bf16_decode(out["out0"]), rout),
+        ON=rl2(out["ON"], rON, liveN),
+        merged=rl2(kt.bf16_decode(out["outN"]), routN),
+        map=rl2(kt.bf16_decode(out["outW"]), routW),
+    )
     print("  rel_L2 vs quantized reference: " + ", ".join(f"{k} {v:.3g}" for k, v in stats.items()))
     # Gate: the same computation up to FP8 rounding flips (hardware rcp / exp2 vs exact numpy): every output
     # within 1e-2 rel_L2 of the kernel-math reference (bf16 output rounding alone is ~2e-3), and every m within
@@ -381,11 +429,23 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
     ok = kt.check_partials(f"{tag} n_splits=1", out["O1"], out["ml1"], rO1, rml1)
     rms = np.sqrt(np.mean(rout**2))
     tol = kt.ATT_TOL["out_rel"]
-    ok &= kt.check(f"{tag} n_splits=0 fused BF16 O", kt.bf16_decode(out["out0"]), rout, tol * rms, tol,
-                   allow=max(4, rout.size // 20000))
+    ok &= kt.check(
+        f"{tag} n_splits=0 fused BF16 O",
+        kt.bf16_decode(out["out0"]),
+        rout,
+        tol * rms,
+        tol,
+        allow=max(4, rout.size // 20000),
+    )
     ok &= kt.check_partials(f"{tag} n_splits={ns_big} partials", out["ON"], out["mlN"], rON, rmlN)
-    ok &= kt.check(f"{tag} n_splits={ns_big} + merge BF16 O", kt.bf16_decode(out["outN"]), routN, tol * rms, tol,
-                   allow=max(4, rout.size // 20000))
+    ok &= kt.check(
+        f"{tag} n_splits={ns_big} + merge BF16 O",
+        kt.bf16_decode(out["outN"]),
+        routN,
+        tol * rms,
+        tol,
+        allow=max(4, rout.size // 20000),
+    )
     ok &= kt.report(f"{tag} fused O vs float64", kt.bf16_decode(out["out0"]), r64, gate=0.15)
     return ok
 
@@ -429,7 +489,7 @@ def engine_splits(n_tiles8, max_seq_pos, M, decode_only=False):
 
 
 def time_case(a, rng, ctx, chunk, decodes, sweep):
-    bq, tn, nw = cfg_of(a.kernel)
+    bq, tn, nw = cfg_of(a.kernel)  # noqa: RUF059
     reqs = [(ctx, chunk)] + [(int(c), 1) for c in rng.integers(int(a.dec_ctx * 0.5), int(a.dec_ctx * 1.5), decodes)]
     b = PfBatch(reqs, rng, a.ver_window, bq, spare=1.02)
     M = b.M
@@ -463,8 +523,22 @@ def time_case(a, rng, ctx, chunk, decodes, sweep):
         nt = len(tiles_arr)
         Mtot = M
         ns = engine_splits(nt, maxpos if label != "dec" else a.dec_ctx, Mtot)
-        args = kt.attn_args("O" if ns > 1 else "out", "q", "kp", "vp", "ml" if ns > 1 else None, b.mpr, nt, 0, Mtot,
-                            ns if ns > 1 else 0, "bt", tiles_name, "ks", "vs")
+        args = kt.attn_args(
+            "O" if ns > 1 else "out",
+            "q",
+            "kp",
+            "vp",
+            "ml" if ns > 1 else None,
+            b.mpr,
+            nt,
+            0,
+            Mtot,
+            ns if ns > 1 else 0,
+            "bt",
+            tiles_name,
+            "ks",
+            "vs",
+        )
         sp.lines.append(f"# OLD {label}: {nt} tiles, n_splits {ns}")
         sp.dispatch(a, "k_cb_gqa_pairv_fp8_ergo", 128, nt * max(ns, 1) * NKV, 18432, 112, args)
         if ns > 1:
@@ -478,7 +552,9 @@ def time_case(a, rng, ctx, chunk, decodes, sweep):
         labels.append("  merge")
     if decodes:
         ns2 = old("tiles8_all", b.tiles8_arr, "mixed")
-        labels.append(f"old pairv, chunk + {decodes} decodes ({len(b.tiles8_arr)} tiles x {ns2} splits) [engine dispatch]")
+        labels.append(
+            f"old pairv, chunk + {decodes} decodes ({len(b.tiles8_arr)} tiles x {ns2} splits) [engine dispatch]"
+        )
         if ns2 > 1:
             labels.append("  merge")
     if MATH == "bf16kv" and a.dq:
@@ -487,17 +563,55 @@ def time_case(a, rng, ctx, chunk, decodes, sweep):
         sp.buf("vp8", nbytes=b.n_pool * page_b, fill=0x30303030)
         sp.buf("dql", np.array([[0, npg, 0, 0]], np.uint32))
         sp.buf("bt2", np.full_like(b.bt, 0xFFFFFFFF))
-        sp.dispatch(a, "k_cb_kv_dequant_bf16_ergo", 256, npg, 0, 80,
-                    [(0, "ptr", "bt"), (8, "ptr", "dql"), (16, "ptr", "kp8"), (24, "ptr", "vp8"), (32, "ptr", "ks"),
-                     (40, "ptr", "vs"), (48, "ptr", "kp"), (56, "ptr", "vp"), (64, "ptr", "bt2"),
-                     (72, "u32", 1), (76, "u32", b.mpr)])
+        sp.dispatch(
+            a,
+            "k_cb_kv_dequant_bf16_ergo",
+            256,
+            npg,
+            0,
+            80,
+            [
+                (0, "ptr", "bt"),
+                (8, "ptr", "dql"),
+                (16, "ptr", "kp8"),
+                (24, "ptr", "vp8"),
+                (32, "ptr", "ks"),
+                (40, "ptr", "vs"),
+                (48, "ptr", "kp"),
+                (56, "ptr", "vp"),
+                (64, "ptr", "bt2"),
+                (72, "u32", 1),
+                (76, "u32", b.mpr),
+            ],
+        )
         labels.append(f"dequant {npg} pages ({npg * PAGE * NKV * HD * 6 / 1e6:.0f} MB moved)")
     lds = lds_of(a, a.kernel)
     nt = len(pf_tiles)
     for ns in sweep:
-        sp.dispatch(a, a.kernel, 32 * nw, nt * NKV * max(ns, 1), lds, 112,
-                    pf_args("O" if ns else "out", "ml" if ns else None, "q", "kp", "vp", "ks", "vs", "bt", "tiles_new",
-                            b.n_pool, b.mpr, a.ver_window, M, ns))
+        sp.dispatch(
+            a,
+            a.kernel,
+            32 * nw,
+            nt * NKV * max(ns, 1),
+            lds,
+            112,
+            pf_args(
+                "O" if ns else "out",
+                "ml" if ns else None,
+                "q",
+                "kp",
+                "vp",
+                "ks",
+                "vs",
+                "bt",
+                "tiles_new",
+                b.n_pool,
+                b.mpr,
+                a.ver_window,
+                M,
+                ns,
+            ),
+        )
         labels.append(f"NEW {a.kernel}, chunk only ({nt} tiles x {max(ns, 1)} splits = {nt * NKV * max(ns, 1)} WGs)")
         if ns > 1:
             sp.dispatch(a, kt.MRG_K, 32, M * NQ, 0, 48, kt.merge_args("out", "O", "ml", M * NQ, ns))
@@ -505,15 +619,17 @@ def time_case(a, rng, ctx, chunk, decodes, sweep):
     # roofline numbers for the chunk
     keys = sum(min(p0 + m, maxpos) for _, p0, _, m in pf_tiles.tolist()) / len(pf_tiles)
     flops = 4 * chunk * NQ * HD * (ctx + chunk / 2)
-    print(f"  chunk attention: {flops / 1e12:.3f} TFLOP (QK + PV) -> {flops / 8e15 * 1e6:.0f} us at 8 PF FP8, {flops / 3e15 * 1e6:.0f} us at 3 PF BF16; "
-          f"scores {chunk * NQ * (ctx + chunk / 2) / 1e9:.2f} G; mean keys a tile {keys:.0f}")
+    print(
+        f"  chunk attention: {flops / 1e12:.3f} TFLOP (QK + PV) -> {flops / 8e15 * 1e6:.0f} us at 8 PF FP8, {flops / 3e15 * 1e6:.0f} us at 3 PF BF16; "
+        f"scores {chunk * NQ * (ctx + chunk / 2) / 1e9:.2f} G; mean keys a tile {keys:.0f}"
+    )
     print("  dispatch order:", *[f"\n    [{i}] {l}" for i, l in enumerate(labels)])
     sp.run(a)
 
 
 def time_decode(a, rng, n_req, ctx, sweep):
     """Decode-only step: n_req one-row requests at ~ctx (0.5-1.5x): decodev (engine split rule) vs the new kernel."""
-    bq, tn, nw = cfg_of(a.kernel)
+    bq, tn, nw = cfg_of(a.kernel)  # noqa: RUF059
     reqs = [(int(c), 1) for c in rng.integers(int(ctx * 0.5), int(ctx * 1.5), n_req)]
     b = PfBatch(reqs, rng, 0, bq, spare=1.02)
     M = b.M
@@ -530,19 +646,35 @@ def time_decode(a, rng, n_req, ctx, sweep):
     sp.buf("ml", nbytes=64 * M * NQ * 8, fill=0)
     sp.buf("out", nbytes=M * NQ * HD * 2, fill=0)
     kv_bytes = sum(c + 1 for c, _ in reqs) * NKV * (2 * HD + 8)
-    print(f"== decode: {n_req} requests, ctx {min(c for c, _ in reqs)}..{max(c for c, _ in reqs)}, KV {kv_bytes / 1e9:.2f} GB "
-          f"-> {kv_bytes / 16.5e12 * 1e6:.0f} us at 16.5 TB/s")
+    print(
+        f"== decode: {n_req} requests, ctx {min(c for c, _ in reqs)}..{max(c for c, _ in reqs)}, KV {kv_bytes / 1e9:.2f} GB "
+        f"-> {kv_bytes / 16.5e12 * 1e6:.0f} us at 16.5 TB/s"
+    )
     nt = len(b.tiles8)
     ns = engine_splits(nt, max(c for c, _ in reqs) + 1, M, decode_only=True)
     labels = [f"old decodev ({nt} tiles x {ns} splits)"]
-    sp.dispatch(a, "k_cb_gqa_decodev_fp8_ergo", 32, nt * ns * NKV, 4608, 112,
-                kt.attn_args("O", "q", "kp", "vp", "ml", b.mpr, nt, 0, M, ns, "bt", "tiles", "ks", "vs"))
+    sp.dispatch(
+        a,
+        "k_cb_gqa_decodev_fp8_ergo",
+        32,
+        nt * ns * NKV,
+        4608,
+        112,
+        kt.attn_args("O", "q", "kp", "vp", "ml", b.mpr, nt, 0, M, ns, "bt", "tiles", "ks", "vs"),
+    )
     labels.append("  merge")
     sp.dispatch(a, kt.MRG_K, 32, M * NQ, 0, 48, kt.merge_args("out", "O", "ml", M * NQ, ns))
     lds = lds_of(a, a.kernel)
     for s_ in sweep:
-        sp.dispatch(a, a.kernel, 32 * nw, nt * NKV * s_, lds, 112,
-                    pf_args("O", "ml", "q", "kp", "vp", "ks", "vs", "bt", "tiles", b.n_pool, b.mpr, 0, M, s_))
+        sp.dispatch(
+            a,
+            a.kernel,
+            32 * nw,
+            nt * NKV * s_,
+            lds,
+            112,
+            pf_args("O", "ml", "q", "kp", "vp", "ks", "vs", "bt", "tiles", b.n_pool, b.mpr, 0, M, s_),
+        )
         labels.append(f"NEW {a.kernel} ({nt} tiles x {s_} splits = {nt * NKV * s_} WGs)")
     print("  dispatch order:", *[f"\n    [{i}] {l}" for i, l in enumerate(labels)])
     sp.run(a)
@@ -551,7 +683,7 @@ def time_decode(a, rng, n_req, ctx, sweep):
 def time_verify(a, rng, n_req, ctx, sweep, rows=7, window=0):
     """Spec-verify step: n_req requests of `rows` rows at ~ctx (0.5-1.5x): verify (global) / pairv vs the new kernel
     on the same <= 8-row tile list (the engine's CB_SM_ATTN_TILES)."""
-    bq, tn, nw = cfg_of(a.kernel)
+    bq, tn, nw = cfg_of(a.kernel)  # noqa: RUF059
     assert bq == 8
     reqs = [(int(c), rows) for c in rng.integers(int(ctx * 0.5), int(ctx * 1.5), n_req)]
     b = PfBatch(reqs, rng, window, bq, spare=1.02)
@@ -570,8 +702,10 @@ def time_verify(a, rng, n_req, ctx, sweep, rows=7, window=0):
     sp.buf("out", nbytes=M * NQ * HD * 2, fill=0)
     keys = [min(c + rows, window) if window else c + rows for c, _ in reqs]
     kv_bytes = sum(keys) * NKV * (2 * HD + 8)
-    print(f"== verify: {n_req} x {rows} rows, ctx {min(c for c, _ in reqs)}..{max(c for c, _ in reqs)}, window {window}, "
-          f"KV {kv_bytes / 1e9:.3f} GB -> {kv_bytes / 16.5e12 * 1e6:.0f} us at 16.5 TB/s")
+    print(
+        f"== verify: {n_req} x {rows} rows, ctx {min(c for c, _ in reqs)}..{max(c for c, _ in reqs)}, window {window}, "
+        f"KV {kv_bytes / 1e9:.3f} GB -> {kv_bytes / 16.5e12 * 1e6:.0f} us at 16.5 TB/s"
+    )
     nt = len(b.tiles8)
     eff = max(c for c, _ in reqs) + rows
     ns = engine_splits(nt, eff, M) if not window else 1
@@ -584,18 +718,60 @@ def time_verify(a, rng, n_req, ctx, sweep, rows=7, window=0):
     for kname, blk, lds in (("k_cb_gqa_verify_fp8_ergo", 32, 56832), ("k_cb_gqa_pairv_fp8_ergo", 128, 18432)):
         if window and "verify" in kname:
             continue
-        sp.dispatch(a, kname, blk, nt * ns * NKV, lds, 112,
-                    kt.attn_args("O" if ns > 1 else "out", "q", "kp", "vp", "ml" if ns > 1 else None, b.mpr, nt, window, M,
-                                 ns if ns > 1 else 0, "bt", "tiles", "ks", "vs"))
+        sp.dispatch(
+            a,
+            kname,
+            blk,
+            nt * ns * NKV,
+            lds,
+            112,
+            kt.attn_args(
+                "O" if ns > 1 else "out",
+                "q",
+                "kp",
+                "vp",
+                "ml" if ns > 1 else None,
+                b.mpr,
+                nt,
+                window,
+                M,
+                ns if ns > 1 else 0,
+                "bt",
+                "tiles",
+                "ks",
+                "vs",
+            ),
+        )
         labels.append(f"old {kname} ({nt} tiles x {ns} splits)")
         if ns > 1:
             sp.dispatch(a, kt.MRG_K, 32, M * NQ, 0, 48, kt.merge_args("out", "O", "ml", M * NQ, ns))
             labels.append("  merge")
     lds = lds_of(a, a.kernel)
     for s_ in sweep:
-        sp.dispatch(a, a.kernel, 32 * nw, nt * NKV * max(s_, 1), lds, 112,
-                    pf_args("O" if s_ else "out", "ml" if s_ else None, "q", "kp", "vp", "ks", "vs", "bt", "tiles",
-                            b.n_pool, b.mpr, window, M, s_))
+        sp.dispatch(
+            a,
+            a.kernel,
+            32 * nw,
+            nt * NKV * max(s_, 1),
+            lds,
+            112,
+            pf_args(
+                "O" if s_ else "out",
+                "ml" if s_ else None,
+                "q",
+                "kp",
+                "vp",
+                "ks",
+                "vs",
+                "bt",
+                "tiles",
+                b.n_pool,
+                b.mpr,
+                window,
+                M,
+                s_,
+            ),
+        )
         labels.append(f"NEW {a.kernel} ({nt} tiles x {max(s_, 1)} splits = {nt * NKV * max(s_, 1)} WGs)")
         if s_ > 1:
             sp.dispatch(a, kt.MRG_K, 32, M * NQ, 0, 48, kt.merge_args("out", "O", "ml", M * NQ, s_))
@@ -619,7 +795,9 @@ def main():
     ap.add_argument("--ctx", default="70000,100000,140000")
     ap.add_argument("--chunk", type=int, default=986)
     ap.add_argument("--decodes", type=int, default=0)
-    ap.add_argument("--idbase", type=int, default=0, help="check: first page id of the test's pages (ids of a large pool)")
+    ap.add_argument(
+        "--idbase", type=int, default=0, help="check: first page id of the test's pages (ids of a large pool)"
+    )
     ap.add_argument("--dq", action="store_true", help="bf16kv: FP8 pool through k_cb_kv_dequant_bf16_ergo first")
     ap.add_argument("--ver-rows", type=int, default=7)
     ap.add_argument("--ver-window", type=int, default=0)
@@ -627,8 +805,12 @@ def main():
     ap.add_argument("--splits", default="1,2,4,8,16")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--strict", action="store_true", help="also the element-wise kernel_tests tolerances")
-    ap.add_argument("--math", choices=["fp8", "bf16", "bf16kv"], default=None,
-                    help="reference math (default: bf16kv for tags containing 'bf16kv', bf16 for 'bf16', else fp8)")
+    ap.add_argument(
+        "--math",
+        choices=["fp8", "bf16", "bf16kv"],
+        default=None,
+        help="reference math (default: bf16kv for tags containing 'bf16kv', bf16 for 'bf16', else fp8)",
+    )
     a = ap.parse_args()
     global MATH
     MATH = a.math or ("bf16kv" if "bf16kv" in a.kernel else "bf16" if "bf16" in a.kernel else "fp8")

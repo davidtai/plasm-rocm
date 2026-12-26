@@ -10,14 +10,17 @@ A cell keeps the 32 rows of a page in that order, 16 B of padding behind every r
 
 Readers: the 4 C waves with w & 1 = b & 1. A page the table does not have is loaded from page 0 and masked by P3; so is the page behind
 the last one of the unit."""
+
 from . import regs as R
 from .asm import S
 from .boxes import KARG, LTAB
 
-ROW = (272, 144)                     # LDS stride of a KV row, by is_glob
-PAGE2 = 32 * 144                     # global: second page of a cell
+ROW = (272, 144)  # LDS stride of a KV row, by is_glob
+PAGE2 = 32 * 144  # global: second page of a cell
 READERS = 4
-REC = dict(head=0, page0=1, pages=2, pos=3)          # dwords of a unit record; head = slot | rows << 8 | first << 16 | last << 24
+REC = dict(  # noqa: C408
+    head=0, page0=1, pages=2, pos=3
+)  # dwords of a unit record; head = slot | rows << 8 | first << 16 | last << 24
 
 
 def unit_record(a, rec, units, glob, t):
@@ -61,7 +64,7 @@ class KV:
         a.i(f"s_cselect_b32 {R.LKV}, {n4}, {nb}")
 
     def load(self, b):
-        a, rf, sy = b.a, b.rf, b.sync
+        a, rf, sy = b.a, b.rf, b.sync  # noqa: F841
         done = a.newlabel("kv")
         a.i(f"s_cmp_eq_u32 {R.LKV}, 0")
         a.br("scc1", done)
@@ -82,7 +85,7 @@ class KV:
         a.sadd(nb, rec[REC["pages"]], 1)
         a.i(f"s_lshr_b32 {nb}, {nb}, 1")
         a.smov(i, 0)
-        a.i(f"s_sub_co_u32 {t[0]}, 1, {g}")                            # K or V: bit 0 of k (global) or bit 1
+        a.i(f"s_sub_co_u32 {t[0]}, 1, {g}")  # K or V: bit 0 of k (global) or bit 1
         a.i(f"s_lshr_b32 {t[0]}, {R.W}, {t[0]}")
         a.i(f"s_bitcmp1_b32 {t[0]}, 0")
         a.i(f"s_cselect_b64 {base}, {kv.sub(2, 2)}, {kv.sub(0, 2)}")
@@ -93,9 +96,9 @@ class KV:
         a.br("scc1", slide)
 
         def loop(glob):
-            per, sh = (4, 1) if glob else (2, 2)                       # blocks a line; block in the line = k >> sh
+            per, sh = (4, 1) if glob else (2, 2)  # blocks a line; block in the line = k >> sh
             blk, off = R.T[4], rf.s(name="byte offset of the next page id")
-            a.i(f"s_lshr_b32 {t[0]}, {R.W}, {sh}")                     # first block of this loader
+            a.i(f"s_lshr_b32 {t[0]}, {R.W}, {sh}")  # first block of this loader
             a.i(f"s_lshl_b32 {off}, {t[0]}, 3")
             if not glob:
                 a.i(f"s_and_b32 {t[1]}, {R.W}, 1")
@@ -112,9 +115,10 @@ class KV:
                 a.br("scc1", skip)
                 a.i(f"s_lshl_b32 {t[0]}, {line}, {(per * 8).bit_length() - 1}")
                 a.sadd(t[0], t[0], off)
-                a.add64(pa, row, t[0])                                 # stays as it is until the load is back
+                a.add64(pa, row, t[0])  # stays as it is until the load is back
                 a.s_load(pid if glob else pid[0], pa, 0)
                 a.label(skip)
+
             read_ids(fetch, i)
             a.label(top)
             a.i(f"s_lshr_b32 {t[0]}, {R.W}, {sh}")
@@ -124,7 +128,7 @@ class KV:
             a.wait0("km")
 
             cur = rf.s(2, name="page ids of this cell")
-            for p in range(2 if glob else 1):                          # no page: page 0
+            for p in range(2 if glob else 1):  # no page: page 0
                 a.i(f"s_cmp_eq_u32 {pid[p]}, -1")
                 a.i(f"s_cselect_b32 {cur[p]}, 0, {pid[p]}")
             ahead, line1 = a.newlabel("ka"), R.T[5]
@@ -136,6 +140,7 @@ class KV:
                     a.i(f"s_lshl_b32 {t[0]}, {cur[p]}, {12 if glob else 13}")
                     a.add64(t, base, t[0])
                     b.tdm(t, d1, p * PAGE2)
+
             last = 31 * ROW[glob] + (124 if glob else 252)
             b.step(self, i, issue, READERS, 2 if glob else 1, (last, PAGE2 + last) if glob else (last,))
             rf.free(cur)
@@ -147,6 +152,7 @@ class KV:
             a.i(f"s_cmp_lt_u32 {i}, {R.LKV}")
             a.br("scc1", top)
             rf.free(off)
+
         loop(1)
         a.br("", end)
         a.label(slide)

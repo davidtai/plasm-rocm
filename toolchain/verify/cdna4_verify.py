@@ -43,7 +43,9 @@ def nasm_bytes(inc: Path, body: str, tmp: Path) -> bytes:
     src.write_text(f'bits 64\n%include "{inc}"\n{body}\nt_next:\n')
     subprocess.run(
         [tool("nasm"), f"-I{inc.parent}/", f"-I{HERE / 'isa'}/", "-f", "bin", str(src), "-o", str(out)],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
     )
     return out.read_bytes()
 
@@ -170,7 +172,9 @@ def main():
     a = ap.parse_args()
     stem = {"gfx1030": "rdna2_gfx1030", "gfx942": "cdna3_gfx942", "gfx90a": "cdna2_gfx90a"}.get(a.mcpu, "cdna4_gfx950")
     inc = a.inc.resolve() if a.inc else HERE / "isa" / f"{stem}.inc"
-    tests = a.tests or HERE / "isa" / "tests" / ("rdna2_gfx1030_tests.asm" if a.mcpu == "gfx1030" else "cdna4_gfx950_tests.asm")
+    tests = a.tests or HERE / "isa" / "tests" / (
+        "rdna2_gfx1030_tests.asm" if a.mcpu == "gfx1030" else "cdna4_gfx950_tests.asm"
+    )
 
     ins, descs, rejects = [], [], []
     includes = ""

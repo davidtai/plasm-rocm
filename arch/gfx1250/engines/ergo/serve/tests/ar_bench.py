@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
@@ -12,8 +11,13 @@ does), so the time an all-reduce = iteration time / nslots (dispatch gaps includ
 overlapped). Correctness: GPU outputs vs numpy (2-hop: bf16 RNE of ((x0+x1)+x2)+x3 in f32;
 1-hop: the f32 sum), all 4 GPUs bit-identical, and every inbox back to the 0x8000 sentinel.
 """
-import argparse, os, subprocess, sys
+
+import argparse
+import os
+import subprocess
+import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -88,12 +92,14 @@ def main():
 
     L = ["gpus 4"]
     for g in range(4):
-        L += [f"on {g}",
-              f"bufp2p rs{g} {INBOX} u16 0x8000",
-              f"bufp2p ag{g} {INBOX} u16 0x8000",
-              f"buf a{g} {M * H * 2} file {wd / f'a{g}.bin'}",
-              f"buf b{g} {M * 4096 * 2} zero",
-              f"buf out{g} {M * H * 4} zero"]
+        L += [
+            f"on {g}",
+            f"bufp2p rs{g} {INBOX} u16 0x8000",
+            f"bufp2p ag{g} {INBOX} u16 0x8000",
+            f"buf a{g} {M * H * 2} file {wd / f'a{g}.bin'}",
+            f"buf b{g} {M * 4096 * 2} zero",
+            f"buf out{g} {M * H * 4} zero",
+        ]
     stages = []
 
     def disp(g, kern, block, grid, kargs, args):
@@ -109,34 +115,74 @@ def main():
         if a.variant == "base2":
             for g in range(4):
                 args = [(8 * p, "ptr", f"rs{p}") for p in range(4)] + [(8 * p, "null", 0) for p in range(4, 8)]
-                args += [(0x40, "ptr", f"a{g}"), (0x48, "u32", g), (0x4C, "u32", M), (0x50, "u32", 1),
-                         (0x54, "u32", slot), (0x58, "null", 0)]
+                args += [
+                    (0x40, "ptr", f"a{g}"),
+                    (0x48, "u32", g),
+                    (0x4C, "u32", M),
+                    (0x50, "u32", 1),
+                    (0x54, "u32", slot),
+                    (0x58, "null", 0),
+                ]
                 disp(g, "k_cb_lamp_push_rs_bf16.bin", 64, 4 * M, 96, args)
             for g in range(4):
                 args = [(8 * p, "ptr", f"ag{p}") for p in range(4)] + [(8 * p, "null", 0) for p in range(4, 8)]
-                args += [(0x40, "ptr", f"rs{g}"), (0x48, "ptr", f"a{g}"), (0x50, "ptr", f"b{g}"), (0x58, "u32", g),
-                         (0x5C, "u32", M), (0x60, "u32", 1), (0x64, "u32", slot), (0x68, "u32", slot),
-                         (0x6C, "u32", 0), (0x70, "null", 0)]
+                args += [
+                    (0x40, "ptr", f"rs{g}"),
+                    (0x48, "ptr", f"a{g}"),
+                    (0x50, "ptr", f"b{g}"),
+                    (0x58, "u32", g),
+                    (0x5C, "u32", M),
+                    (0x60, "u32", 1),
+                    (0x64, "u32", slot),
+                    (0x68, "u32", slot),
+                    (0x6C, "u32", 0),
+                    (0x70, "null", 0),
+                ]
                 disp(g, "k_cb_lamp_rs_push_ag_bf16.bin", 64, 4 * M, 128, args)
             for g in range(4):
-                args = [(0x00, "ptr", f"ag{g}"), (0x08, "ptr", f"b{g}"), (0x10, "ptr", f"out{g}"), (0x18, "u32", g),
-                        (0x1C, "u32", M), (0x20, "u32", slot), (0x24, "u32", 0), (0x28, "null", 0)]
+                args = [
+                    (0x00, "ptr", f"ag{g}"),
+                    (0x08, "ptr", f"b{g}"),
+                    (0x10, "ptr", f"out{g}"),
+                    (0x18, "u32", g),
+                    (0x1C, "u32", M),
+                    (0x20, "u32", slot),
+                    (0x24, "u32", 0),
+                    (0x28, "null", 0),
+                ]
                 disp(g, "k_cb_lamp_ag_8k_f32.bin", 128, 8 * M, 48, args)
             ndisp += 3
         elif a.variant == "base1":
             for g in range(4):
                 args = [(8 * p, "ptr", f"rs{p}") for p in range(4)] + [(8 * p, "null", 0) for p in range(4, 8)]
-                args += [(0x40, "ptr", f"a{g}"), (0x48, "ptr", f"out{g}"), (0x50, "u32", g), (0x54, "u32", M),
-                         (0x58, "u32", slot), (0x5C, "u32", 0), (0x60, "null", 0)]
+                args += [
+                    (0x40, "ptr", f"a{g}"),
+                    (0x48, "ptr", f"out{g}"),
+                    (0x50, "u32", g),
+                    (0x54, "u32", M),
+                    (0x58, "u32", slot),
+                    (0x5C, "u32", 0),
+                    (0x60, "null", 0),
+                ]
                 disp(g, "k_cb_lamp_ar1hop_8k_f32_fused_tp4.bin", 128, 8 * M, 112, args)
             ndisp += 1
         else:
             wg = new_wg(M, mode, a.wg)
             for g in range(4):
-                args = [(8 * p, "ptr", f"rs{p}") for p in range(4)] + [(0x20 + 8 * p, "ptr", f"ag{p}") for p in range(4)]
-                args += [(0x40, "ptr", f"a{g}"), (0x48, "ptr", f"out{g}"), (0x50, "u32", g), (0x54, "u32", 0 if a.empty else M),
-                         (0x58, "u32", slot), (0x5C, "u32", slot), (0x60, "null", 0), (0x68, "u32", wg),
-                         (0x6C, "u32", a.spin)]
+                args = [(8 * p, "ptr", f"rs{p}") for p in range(4)] + [
+                    (0x20 + 8 * p, "ptr", f"ag{p}") for p in range(4)
+                ]
+                args += [
+                    (0x40, "ptr", f"a{g}"),
+                    (0x48, "ptr", f"out{g}"),
+                    (0x50, "u32", g),
+                    (0x54, "u32", 0 if a.empty else M),
+                    (0x58, "u32", slot),
+                    (0x5C, "u32", slot),
+                    (0x60, "null", 0),
+                    (0x68, "u32", wg),
+                    (0x6C, "u32", a.spin),
+                ]
                 disp(g, a.kernel, 256, wg, 112, args)
             ndisp += 1
     L += stages
@@ -153,7 +199,7 @@ def main():
     if a.dry:
         print(spec)
         return
-    p = subprocess.run([str(KRUN), str(spec)], capture_output=True, text=True, timeout=900)
+    p = subprocess.run([str(KRUN), str(spec)], capture_output=True, text=True, timeout=900)  # noqa: PLW1510
     out = p.stdout + p.stderr
     if p.returncode != 0:
         print(out[-3000:])
@@ -165,7 +211,7 @@ def main():
     err = np.abs(outs[0].astype(np.float64) - ref)
     rel = err / np.maximum(np.abs(ref), 1e-3)
     exact = np.array_equal(outs[0].view(np.uint32), ref.view(np.uint32))
-    within = bool(np.all(err <= np.abs(ref) * 2.0 ** -8 * 1.0001 + 1e-30))
+    within = bool(np.all(err <= np.abs(ref) * 2.0**-8 * 1.0001 + 1e-30))
     clean = True
     for g in range(4):
         for nm in ("rs", "ag"):
@@ -178,9 +224,11 @@ def main():
                     bad = np.nonzero(d != 0x8000)[0]
                     print(f"  inbox {nm}{g} not clean: {bad.size} halfwords, first at byte {off + bad[0] * 2:#x}")
     gbps = (M * H * 2) / (us_ar * 1e-6) / 1e9
-    print(f"{tag} M={M} wg={new_wg(M, mode, a.wg) if a.variant == 'new' else '-'} us_per_AR={us_ar:.2f} "
-          f"algbw={gbps:.1f}GB/s exact={exact} within_halfulp={within} max_abs={err.max():.3g} "
-          f"max_rel={rel.max():.3g} gpus_identical={ident} inboxes_clean={clean}")
+    print(
+        f"{tag} M={M} wg={new_wg(M, mode, a.wg) if a.variant == 'new' else '-'} us_per_AR={us_ar:.2f} "
+        f"algbw={gbps:.1f}GB/s exact={exact} within_halfulp={within} max_abs={err.max():.3g} "
+        f"max_rel={rel.max():.3g} gpus_identical={ident} inboxes_clean={clean}"
+    )
     for g in range(4):
         (wd / f"out{g}.bin").unlink()
 

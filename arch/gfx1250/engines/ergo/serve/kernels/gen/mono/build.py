@@ -5,6 +5,7 @@
   cd serve/kernels/gen; python3 -m mono.build --phases 5-5 --out k.asm [--bin k.bin] [--flag plain|readback|barrier] [--no-drain D2,D3]
 
 --phases 1-14 = whole layer, 1-6 and 7-14 = the cuts of the engine (with PX), anything else = a test image without resets."""
+
 import argparse
 import importlib
 import os
@@ -93,7 +94,7 @@ class Build:
         a.t("    G1250_S_SETREG_IMM32_B32 HWREG(26, 2, 1), 0x1")
         a.s_load(k, R.KARG, 0)
         a.s_load(R.WS, R.KARG, KARG["ws"])
-        a.i(f"s_bfe_u32 {t}, ttmp8, 0x50019")                      # wave of the workgroup, 0..15
+        a.i(f"s_bfe_u32 {t}, ttmp8, 0x50019")  # wave of the workgroup, 0..15
         a.i(f"s_and_b32 {R.W}, {t}, 7")
         a.i(f"s_lshr_b32 {role}, {t}, 3")
         a.i(f"s_mov_b32 {R.C}, ttmp9")
@@ -134,13 +135,16 @@ class Build:
         a.add64(R.LTE, k.sub(0, 2), t)
         a.i(f"s_sendmsg_rtn_b64 {S(R.T[2], 2)}, sendmsg(MSG_RTN_GET_REALTIME)")
         a.wait0("km")
-        a.sadd(R.DEADLINE, R.T[2], k[12])                          # 0 = no clock
+        a.sadd(R.DEADLINE, R.T[2], k[12])  # 0 = no clock
         a.i(f"s_or_b32 {R.DEADLINE}, {R.DEADLINE}, 1")
         a.i(f"s_cmp_eq_u32 {k[12]}, 0")
         a.i(f"s_cselect_b32 {R.DEADLINE}, 0, {R.DEADLINE}")
-        for n, cond in ((1, (f"s_cmp_eq_u32 {k[11]}, 0x{self.cfg.cut_word:x}", "scc0")), (2, (f"s_sub_co_u32 {R.T[2]}, {R.M}, 1", None)),
-                        (3, (f"s_sub_co_u32 {R.T[2]}, {k[5]}, {k[4]}", None))):
-            a.smov(site, n)                                        # a wrong argument ends the kernel with an error of phase 0
+        for n, cond in (
+            (1, (f"s_cmp_eq_u32 {k[11]}, 0x{self.cfg.cut_word:x}", "scc0")),
+            (2, (f"s_sub_co_u32 {R.T[2]}, {R.M}, 1", None)),
+            (3, (f"s_sub_co_u32 {R.T[2]}, {k[5]}, {k[4]}", None)),
+        ):
+            a.smov(site, n)  # a wrong argument ends the kernel with an error of phase 0
             a.i(cond[0])
             if n == 2:
                 a.i(f"s_cmp_lt_u32 {R.T[2]}, 16")
@@ -178,7 +182,7 @@ class Build:
         a.smov(t[0], 0)
         a.label(".mono_rec")
         a.exec_(1)
-        a.wait0("load")                                            # prefetched loads of a later phase may be open: v8.. are used below
+        a.wait0("load")  # prefetched loads of a later phase may be open: v8.. are used below
         a.wait0("store")
         a.i(f"s_load_b32 {t[1]}, {R.KARG}, {KARG['L0']}")
         a.s_load(S(t[2], 2), R.KARG, KARG["mono_err"])
@@ -210,7 +214,7 @@ class Build:
         a.i(f"s_or_b32 {t[8]}, {t[2]}, {t[3]}")
         a.i(f"s_cmp_eq_u32 {t[8]}, 0")
         a.br("scc1", no_err)
-        a.i(f"s_cmp_eq_u32 {t[0]}, 0")                              # only the wave whose own wait ended
+        a.i(f"s_cmp_eq_u32 {t[0]}, 0")  # only the wave whose own wait ended
         a.br("scc1", no_err)
         a.i(f"s_lshl_b32 {t[8]}, {t[10]}, 16")
         a.i(f"s_lshl_b32 {t[1]}, {t[1]}, 8")
@@ -230,11 +234,20 @@ class Build:
         size = sum(ln.count("0x") for ln in (x.split(";")[0] for x in code) if "dd " in ln) * 4
         pref = min(255, (size * 21 // 20 + 127) // 128)
         lo, hi = self.cfg.phases
-        head = ["; Copyright (C) 2026 Advanced Micro Devices, Inc.", "; SPDX-License-Identifier: MIT",
-                f"; {name}: Ergo monokernel, phases {lo}..{hi}, 1..16 rows, landing flag '{self.cfg.flag}'", MARK, "bits 64",
-                '%include "gfx1250_ext.inc"',
-                f"    G1250_KERNEL_DESC_FULL {L.SIZE}, 0, {KARG_SIZE}, 0xC00F000F, 0x00000384, 0x{pref << 4:x}, 0x0408, 0"]
-        return "\n".join(head + code + ["mono_end:", "    times 4096 dd 0xBF800000            ; instruction prefetch reads past s_endpgm", ""])
+        head = [
+            "; Copyright (C) 2026 Advanced Micro Devices, Inc.",
+            "; SPDX-License-Identifier: MIT",
+            f"; {name}: Ergo monokernel, phases {lo}..{hi}, 1..16 rows, landing flag '{self.cfg.flag}'",
+            MARK,
+            "bits 64",
+            '%include "gfx1250_ext.inc"',
+            f"    G1250_KERNEL_DESC_FULL {L.SIZE}, 0, {KARG_SIZE}, 0xC00F000F, 0x00000384, 0x{pref << 4:x}, 0x0408, 0",
+        ]
+        return "\n".join(
+            head
+            + code
+            + ["mono_end:", "    times 4096 dd 0xBF800000            ; instruction prefetch reads past s_endpgm", ""]
+        )
 
 
 def fix_hazards(src, binary):
@@ -243,6 +256,7 @@ def fix_hazards(src, binary):
     sys.path.insert(0, f"{TOOL}/verify")
     import g1250_alu_hazards as hz
     import g1250_hazard_fix as fx
+
     hz.WAR_WINDOW_INS = 1 << 30
     objdump = os.environ.get("OBJDUMP", "/opt/rocm/llvm/bin/llvm-objdump")
     flags = [f"-I{TOOL}/isa/", "-w-all"]
@@ -275,7 +289,7 @@ def build(cfg, out, binary=None, verbose=True):
     """write the source and the image; out names either (k.asm or k.bin), the other one lies beside it. -> {bytes, vgprs}"""
     if out.endswith(".bin"):
         out, binary = out[:-4] + ".asm", out
-    if os.path.exists(out) and MARK not in open(out).read(4096):
+    if os.path.exists(out) and MARK not in open(out).read(4096):  # noqa: SIM115
         raise SystemExit(f"{out} exists and was not written by this generator")
     b = Build(cfg)
     name = os.path.splitext(os.path.basename(out))[0]
@@ -286,8 +300,10 @@ def build(cfg, out, binary=None, verbose=True):
     fix_hazards(out, binary)
     size = os.path.getsize(binary) - 256 - 16384
     if verbose:
-        print(f"{name}: {size} B of code, {b.vmax} VGPRs beside the {256 - len(R.V_FREE)} fixed ones, cells {[k.name for k in b.a and B.KINDS.values() if any(k.name in p.cells for p in b.phases)]}")
-    return dict(bytes=size, vgprs=b.vmax)
+        print(
+            f"{name}: {size} B of code, {b.vmax} VGPRs beside the {256 - len(R.V_FREE)} fixed ones, cells {[k.name for k in b.a and B.KINDS.values() if any(k.name in p.cells for p in b.phases)]}"
+        )
+    return dict(bytes=size, vgprs=b.vmax)  # noqa: C408
 
 
 def main():

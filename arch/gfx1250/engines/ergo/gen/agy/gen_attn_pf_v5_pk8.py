@@ -18,63 +18,64 @@ Two-phase full hardware overlap in 256 VGPRs (ZERO s_set_vgpr_msb, 2 WGs/CU = 16
 
 Usage: gen_attn_pf_v5.py <out_dir> <name> [--prio]
 """
+
 import sys
 from pathlib import Path
 
 OUT_DIR = Path(sys.argv[1])
-NAME    = sys.argv[2]
-PRIO    = ("--prio" in sys.argv)
+NAME = sys.argv[2]
+PRIO = "--prio" in sys.argv
 
 BQ, NW, MI = 16, 8, 1
 TN, HD, GQA, NQ, NKV = 128, 128, 8, 16, 2
 NST = 3
-Q_ROWS_WG   = BQ * GQA
+Q_ROWS_WG = BQ * GQA
 Q_ROWS_WAVE = Q_ROWS_WG // NW
-NJ          = TN // 16
+NJ = TN // 16
 
-KV_STR   = 144
-K_BYTES  = TN * KV_STR
-V_BYTES  = TN * KV_STR
+KV_STR = 144
+K_BYTES = TN * KV_STR
+V_BYTES = TN * KV_STR
 KS_BYTES = TN * 4
 VS_BYTES = TN * 4
-OFF_K    = 0
-OFF_V    = OFF_K + K_BYTES
-OFF_KS   = OFF_V + V_BYTES
-OFF_VS   = OFF_KS + KS_BYTES
-STAGE    = ((OFF_VS + VS_BYTES + 255) // 256) * 256  # 37888
-LDS      = NST * STAGE                                # 113664 B
+OFF_K = 0
+OFF_V = OFF_K + K_BYTES
+OFF_KS = OFF_V + V_BYTES
+OFF_VS = OFF_KS + KS_BYTES
+STAGE = ((OFF_VS + VS_BYTES + 255) // 256) * 256  # 37888
+LDS = NST * STAGE  # 113664 B
 
 TDM_DW0_PAD128_16 = 0x07100000
 
-V_Q     = 16
-V_KV    = [32, 48]
-V_PV    = [64, 72]
-V_SC    = [80, 88]
+V_Q = 16
+V_KV = [32, 48]
+V_PV = [64, 72]
+V_SC = [80, 88]
 # During QK: v[64:95] is a 4-deep ks ring buffer: V_KS_RING[0..3] = 64, 72, 80, 88
 V_KS_RING = [64, 72, 80, 88]
-V_P     = 96
-V_QSC   = 112
-V_M     = 113
-V_L     = 114
-V_PSC   = 115
-V_TREE  = 116
-V_SCR   = 124
-S_BASE  = 128
-ACC_O   = 192
-VGPRS   = 256
+V_P = 96
+V_QSC = 112
+V_M = 113
+V_L = 114
+V_PSC = 115
+V_TREE = 116
+V_SCR = 124
+S_BASE = 128
+ACC_O = 192
+VGPRS = 256
 
-S_O, S_ML, S_Q, S_K       = 4, 6, 8, 10
-S_V, S_KS, S_VS, S_BT     = 12, 14, 16, 18
-S_TILES, S_NPAGES, S_MPR  = 20, 22, 23
-S_WIN, S_MTOT, S_NSPLITS  = 24, 25, 26
+S_O, S_ML, S_Q, S_K = 4, 6, 8, 10
+S_V, S_KS, S_VS, S_BT = 12, 14, 16, 18
+S_TILES, S_NPAGES, S_MPR = 20, 22, 23
+S_WIN, S_MTOT, S_NSPLITS = 24, 25, 26
 S_WAVE, S_TILE, S_KVH, S_SPLIT = 28, 29, 30, 31
 S_TOK0, S_POS0, S_SLOT, S_TILEM = 32, 33, 34, 35
 S_A0, S_A1, S_NITER, S_IT = 36, 37, 38, 39
 S_D0, S_D1 = 40, 44
 S_BT_ROW = 52
 S_LASTPG = 54
-S_TCUR   = 55
-S_P0     = 56
+S_TCUR = 55
+S_P0 = 56
 S_T0, S_T1, S_T2, S_T3 = 60, 61, 62, 63
 S_T4, S_T5 = 64, 65
 S_WIN_MAX = 66
@@ -82,52 +83,74 @@ S_X16_LO, S_X16_HI = 76, 77
 S_CATT, S_F440, S_INV440, S_NEG1E30 = 78, 79, 80, 81
 
 out = []
+
+
 def e(s=""):
     out.append(s)
+
 
 WAIT_VA_VDST0 = "    G1250_S_WAIT_ALU 0x0f9f"
 WAIT_VM_VSRC0 = "    G1250_S_WAIT_ALU 0xff83"
 
+
 def emit_wmma128_zero(vdst, va, vb):
     e(f"    dd 0x{0xCC800000 | vdst:08x}, 0x{0x1A000000 | (256 + va) | ((256 + vb) << 9) | (0x80 << 18):08x}")
+
 
 def emit_ds_tr8(vdst, vaddr, off):
     e(f"    dd 0x{0xDBF40000 | (off & 0xFFFF):08x}, 0x{(vdst << 24) | vaddr:08x}")
 
+
 def emit_cvt_pk_fp8_lo(vdst, v0, v1):
     e(f"    dd 0x{0xD7690000 | vdst:08x}, 0x{0x02000000 | ((256 + v1) << 9) | (256 + v0):08x}")
+
 
 def emit_cvt_pk_fp8_hi(vdst, v0, v1):
     e(f"    dd 0x{0xD7694000 | vdst:08x}, 0x{0x02000000 | ((256 + v1) << 9) | (256 + v0):08x}")
 
+
 def emit_x16(vdst, vsrc):
     e(f"    dd 0x{0xD65C0000 | vdst:08x}, 0x{(256 + vsrc) | (76 << 9) | (77 << 18):08x}")
+
 
 def emit_max3(vdst, v0, v1, v2):
     e(f"    dd 0x{0xD62A0000 | vdst:08x}, 0x{(256 + v0) | ((256 + v1) << 9) | ((256 + v2) << 18):08x}")
 
+
 def emit_max3_abs(vdst, v0, v1, v2):
     e(f"    dd 0x{0xD62A0700 | vdst:08x}, 0x{(256 + v0) | ((256 + v1) << 9) | ((256 + v2) << 18):08x}")
+
 
 def emit_max_num(vdst, v0, v1):
     e(f"    dd 0x{0x2C000000 | (vdst << 17) | (v1 << 9) | (256 + v0):08x}")
 
+
 def emit_pk_mul(vdst, v0, v1):
     e(f"    dd 0x{0xCC284000 | vdst:08x}, 0x{0x1A000000 | (256 + v0) | ((256 + v1) << 9):08x}")
+
 
 def emit_pk_bcast_mul(vdst, vscalar, vvec):
     e(f"    dd 0x{0xCC284000 | vdst:08x}, 0x{0x12000000 | (256 + vscalar) | ((256 + vvec) << 9):08x}")
 
+
 def emit_pk_add(vdst, v0, v1):
     e(f"    dd 0x{0xCC294000 | vdst:08x}, 0x{0x1A000000 | (256 + v0) | ((256 + v1) << 9):08x}")
 
+
 def emit_pk_fma_bcast(vdst, vvec, vscalar):
-    e(f"    dd 0x{0xCC1F4000 | vdst:08x}, 0x{0x08000000 | (256 + vvec) | ((256 + vscalar) << 9) | ((256 + vdst) << 18):08x}")
+    e(
+        f"    dd 0x{0xCC1F4000 | vdst:08x}, 0x{0x08000000 | (256 + vvec) | ((256 + vscalar) << 9) | ((256 + vdst) << 18):08x}"
+    )
+
 
 def emit_pk_fma_scale_shift(vdst, vscalar1, vvec, vscalar2):
-    e(f"    dd 0x{0xCC1F0000 | vdst:08x}, 0x{0x10000000 | (256 + vscalar1) | ((256 + vvec) << 9) | ((256 + vscalar2) << 18):08x}")
+    e(
+        f"    dd 0x{0xCC1F0000 | vdst:08x}, 0x{0x10000000 | (256 + vscalar1) | ((256 + vvec) << 9) | ((256 + vscalar2) << 18):08x}"
+    )
+
 
 V_TR_OFFS = [0, 8 * KV_STR, 32 * KV_STR, 40 * KV_STR, 64 * KV_STR, 72 * KV_STR, 96 * KV_STR, 104 * KV_STR]
+
 
 def emit_kv_load(st, t_sgpr):
     st_off = st * STAGE
@@ -185,8 +208,9 @@ def emit_kv_load(st, t_sgpr):
     e(f"    R4_V_ADD_NC_U32_E32 11, {S_T0}, 7")
     e(WAIT_VA_VDST0)
     e("    G1250_ENC_VGLOBAL 0x60, 11, 12, 0, S_NULL, 0, 0")
-    e("    G1250_S_WAIT_XCNT 0")          # vm_vsrc does not cover the translation of v[12:13] (tools/gluon2plasm/xcnt_fix.py)
+    e("    G1250_S_WAIT_XCNT 0")  # vm_vsrc does not cover the translation of v[12:13] (tools/gluon2plasm/xcnt_fix.py)
     e(WAIT_VM_VSRC0)
+
 
 def emit_qk_ks_rowmax(k_base_v, ks_base_v, tag):
     """PHASE A: 8x QK WMMA OVERLAPPED with 4-deep ks ring buffer + 32x pk_mul(ks) + 4-way rowmax (on interior chunks)!"""
@@ -295,6 +319,7 @@ def emit_qk_ks_rowmax(k_base_v, ks_base_v, tag):
         emit_max3(t, t, S_BASE + k, S_BASE + k + 1)
     e(f".nomask_{tag}:")
 
+
 def emit_finish_rowmax_and_rescale(tag, rescale_o=True):
     """Reduce 4-way rowmax in V_TREE[0..3], update m_run, rescale l_run + O_acc + psc_prev if alpha != 1.0."""
     emit_max_num(V_TREE + 0, V_TREE + 0, V_TREE + 2)
@@ -327,6 +352,7 @@ def emit_finish_rowmax_and_rescale(tag, rescale_o=True):
     e(f"    R4_V_MOV_B32_E32 {V_SCR + 1}, R_IMM(0)")
     for r in range(8):
         e(f"    R4_V_MOV_B32_E32 {V_TREE + r}, R_IMM(0)")
+
 
 def emit_quant_p_and_split_bar(do_split_bar=False):
     emit_pk_add(V_TREE + 0, V_TREE + 0, V_TREE + 2)
@@ -376,6 +402,7 @@ def emit_quant_p_and_split_bar(do_split_bar=False):
         e(f"    R4_V_CNDMASK_B32_E32 {p0 + 3}, R_VSRC({p0 + 3}), {V_TREE + 1}")
     if do_split_bar:
         e("    G1250_S_BARRIER_WAIT 0xffff")
+
 
 def emit_pv_and_softmax_overlapped(v_base_pv, vs_base_qk):
     for j, off in enumerate(V_TR_OFFS):
@@ -434,6 +461,7 @@ def emit_pv_and_softmax_overlapped(v_base_pv, vs_base_qk):
     for v in range(0, 8, 2):
         emit_pk_fma_bcast(ACC_O + 7 * 8 + v, V_PV[1] + v, V_SCR)
 
+
 def emit_softmax_only(vs_base_qk):
     e(f"    R4_DS_LOAD_B128 {V_SC[0]},     {vs_base_qk}, 0")
     e(f"    R4_DS_LOAD_B128 {V_SC[0] + 4}, {vs_base_qk}, 16")
@@ -470,6 +498,7 @@ def emit_softmax_only(vs_base_qk):
         emit_max3(PVM[2], PVM[2], s0 + 4, s0 + 5)
         emit_max3(PVM[3], PVM[3], s0 + 6, s0 + 7)
 
+
 def emit_pv_only(v_base_pv):
     e(f"    R4_V_MOV_B32_E32 {V_SCR}, R_VSRC({V_PSC})")
     for j, off in enumerate(V_TR_OFFS):
@@ -491,6 +520,7 @@ def emit_pv_only(v_base_pv):
     e(WAIT_VA_VDST0)
     for v in range(0, 8, 2):
         emit_pk_fma_bcast(ACC_O + 7 * 8 + v, V_PV[1] + v, V_SCR)
+
 
 # ---- Emit Kernel ----
 e(f"; {NAME}.asm - gfx1250 global prefill attention v5")
@@ -575,7 +605,7 @@ e(f"    R4_S_ADD_CO_U32 {S_T4}, {S_T3}, {S_T0}")
 e(f"    R4_S_SUB_CO_U32 {S_T4}, {S_T4}, R_IMM(1)")
 e(f"    R4_S_MOV_B32 {S_T5}, R_IMM(0)")
 e(f"    R4_S_MOV_B32 {S_P0}, R_IMM(0)")
-e(f"    R4_S_MOV_B32 57, R_IMM(15)")
+e("    R4_S_MOV_B32 57, R_IMM(15)")
 e(".div_cps:")
 e(f"    R4_S_LSHL_B32 {S_P0}, {S_P0}, R_IMM(1)")
 e(f"    R4_S_LSHR_B32 {S_TCUR}, {S_T4}, 57")
@@ -587,9 +617,9 @@ e(f"    R4_S_SUB_CO_U32 {S_P0}, {S_P0}, {S_T0}")
 e(f"    R4_S_LSHL_B32 {S_TCUR}, R_IMM(1), 57")
 e(f"    R4_S_OR_B32   {S_T5}, {S_T5}, {S_TCUR}")
 e(".div_cps_ns:")
-e(f"    R4_S_CMP_EQ_U32 57, R_IMM(0)")
+e("    R4_S_CMP_EQ_U32 57, R_IMM(0)")
 e("    R4_S_CBRANCH_SCC1 .div_cps_done")
-e(f"    R4_S_SUB_CO_U32 57, 57, R_IMM(1)")
+e("    R4_S_SUB_CO_U32 57, 57, R_IMM(1)")
 e("    R4_S_BRANCH .div_cps")
 e(".div_cps_done:")
 e(f"    R4_S_MUL_I32 {S_T4}, {S_SPLIT}, {S_T5}")
@@ -762,7 +792,7 @@ emit_quant_p_and_split_bar(do_split_bar=False)
 e("    R4_S_BRANCH .pv_tail_0")
 
 for st_qk in (1, 2, 0):
-    st_pv  = (st_qk + 2) % 3
+    st_pv = (st_qk + 2) % 3
     st_tdm = (st_qk + 1) % 3
     e(f".kv{st_qk}:")
     e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_IT}, R_IMM(1)")

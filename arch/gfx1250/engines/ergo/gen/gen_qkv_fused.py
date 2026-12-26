@@ -29,20 +29,21 @@ Method: a workgroup computes one head over one of 12 K slices (10 or 11 stages o
 go out at once. Each wave multiplies 32 columns and stores f32 partial sums; when all slices of the head are in memory (see
 arrive()), the 48 waves of the head share its rows: sum of the 12 partials, norm, RoPE, output.
 """
+
 import os
 import sys
 
-OUT, NRB = sys.argv[1], int(sys.argv[2])     # one image a row-block count: M in 16 NRB - 15 .. 16 NRB
-S = 12                                       # K slices a head
+OUT, NRB = sys.argv[1], int(sys.argv[2])  # one image a row-block count: M in 16 NRB - 15 .. 16 NRB
+S = 12  # K slices a head
 NRB_MAX = 14
-POLLS = int(os.environ.get("QF_POLLS", "4000"))   # polls before a wave leaves its rows to the last one (1: test builds)
-KST = 64                                     # K a stage: 128-byte TDM rows
-STR = 144                                    # LDS row stride
+POLLS = int(os.environ.get("QF_POLLS", "4000"))  # polls before a wave leaves its rows to the last one (1: test builds)
+KST = 64  # K a stage: 128-byte TDM rows
+STR = 144  # LDS row stride
 NW = 4
 LDSMAX = 327680
-WB = 128 * STR                               # weight part of a stage
+WB = 128 * STR  # weight part of a stage
 NHEAD, NQ = 20, 16
-NSTU = 8192 // KST                           # K units over all slices
+NSTU = 8192 // KST  # K units over all slices
 NSMAX = -(-NSTU // S)
 assert NSTU // S >= NSMAX - 1
 
@@ -53,18 +54,18 @@ S_D0, S_D1 = 32, 40
 S_HEAD, S_SLICE, S_WAVE, S_NST = 36, 37, 38, 39
 S_K0, S_CNT, S_SLOT, S_STG, S_LEND = 48, 49, 50, 51, 52
 T0, T1, T2, T3, T4, T5 = 54, 55, 56, 57, 58, 59
-S_PARTP = 60          # store / load base of the partials
+S_PARTP = 60  # store / load base of the partials
 S_BTP = 62
-S_ROW = 64            # rows of this wave: 64..68
-S_POS = 70            # pos, slot of the rows: 70..79
-S_PG = 80             # pages 80..84
+S_ROW = 64  # rows of this wave: 64..68
+S_POS = 70  # pos, slot of the rows: 70..79
+S_PG = 80  # pages 80..84
 S_ABS, S_440, S_I440 = 86, 87, 88
 S_SAVE = 89
-S_A = 90              # 90..93 store addresses
+S_A = 90  # 90..93 store addresses
 S_IDX, S_E15 = 94, 95
-S_ST = 96             # arrival counters
+S_ST = 96  # arrival counters
 S_OLD = 98
-S_TODO = 100         # 100, 101: waves whose rows the last one takes over
+S_TODO = 100  # 100, 101: waves whose rows the last one takes over
 
 # VGPRs
 V_R, V_H = 1, 2
@@ -72,14 +73,14 @@ V_BW, V_BX = 3, 4
 V_AW, V_AX = [5, 6], [7, 8]
 V_ST = 9
 V_L16, V_L4, V_L8, V_Z, V_X16 = 10, 11, 12, 13, 14
-V_T = 48              # scratch 48..63
+V_T = 48  # scratch 48..63
 WBUF = [16, 32]
-V_ROPE = 64           # 4 a row: 64..83
-V_NW = 84             # norm weight, 4
+V_ROPE = 64  # 4 a row: 64..83
+V_NW = 84  # norm weight, 4
 XBUF = [256, 256 + 8 * NRB_MAX]
 ACC = 512
-PRT = 768             # partials of the epilogue: S * 4 a row
-RMAX = -(-NRB * 16 // (NW * S))               # rows a wave
+PRT = 768  # partials of the epilogue: S * 4 a row
+RMAX = -(-NRB * 16 // (NW * S))  # rows a wave
 VGPRS = 1024
 assert 1 <= NRB <= NRB_MAX and XBUF[1] + 8 * NRB_MAX <= 512 and ACC + 16 * NRB_MAX <= 768 and PRT + RMAX * S * 4 <= 1024
 
@@ -143,7 +144,7 @@ class DSQ:
         if t in self.q:
             i = len(self.q) - 1 - self.q[::-1].index(t)
             e(f"    R4_S_WAIT_DSCNT {len(self.q) - i - 1}")
-            self.q = self.q[i + 1:]
+            self.q = self.q[i + 1 :]
 
 
 DS = DSQ()
@@ -192,11 +193,13 @@ def add64(d, a, b32):
 # ------------------------------------------------------------------------------------------------ prologue
 e("; Copyright (C) 2026 Advanced Micro Devices, Inc.")
 e("; SPDX-License-Identifier: MIT")
-e(f"; k_cb_qkv_fused_r{NRB:02d}_ergo.asm: QKV GEMM, q/k norm, RoPE and paged KV write in one dispatch, {16 * NRB - 15} to {16 * NRB} rows. Generated:")
+e(
+    f"; k_cb_qkv_fused_r{NRB:02d}_ergo.asm: QKV GEMM, q/k norm, RoPE and paged KV write in one dispatch, {16 * NRB - 15} to {16 * NRB} rows. Generated:"
+)
 e(f"; python3 gen/gen_qkv_fused.py <this file> {NRB} (contract and method: see there).")
 e("bits 64")
 e('%include "gfx1250_ext.inc"')
-e(f"    dd 0, 0, 128, 0")
+e("    dd 0, 0, 128, 0")
 e("    dq 256")
 e("    times 20 db 0")
 e("    dd 0x00000010")
@@ -211,7 +214,7 @@ e(f"    G1250_S_LOAD_B64 {S_X}, 0, 0")
 e(f"    G1250_S_LOAD_B256 {S_W}, 0, 8")
 e(f"    G1250_S_LOAD_B128 {S_BT}, 0, 40")
 e(f"    G1250_S_LOAD_B64 {S_QOUT}, 0, 56")
-lit(T0, (2 ** 32 + S - 1) // S)
+lit(T0, (2**32 + S - 1) // S)
 e(f"    G1250_S_MUL_HI_U32 {S_HEAD}, S_TTMP9, {T0}        ; workgroup / S")
 e(f"    G1250_S_MUL_I32 {T1}, {S_HEAD}, S_LIT32, {S}")
 e(f"    R4_S_SUB_CO_U32 {S_SLICE}, S_TTMP9, {T1}          ; K slice")
@@ -228,7 +231,7 @@ for j in range(RMAX):
     e(f"    R4_S_LSHL_B32 {T0}, {S_ROW + j}, R_IMM(3)")
     e(f"    G1250_S_LOAD_B64 {S_POS + 2 * j}, {S_META}, 0, {T0}")
 # K range of the slice, in stages
-lit(T0, (2 ** 32 + S - 1) // S)
+lit(T0, (2**32 + S - 1) // S)
 e(f"    R4_S_LSHL_B32 {T1}, {S_SLICE}, R_IMM({NSTU.bit_length() - 1})")
 e(f"    G1250_S_MUL_HI_U32 {S_K0}, {T1}, {T0}")
 e(f"    G1250_S_ADD_CO_I32 {T1}, {T1}, S_LIT32, {NSTU}")
@@ -304,20 +307,80 @@ def setup(nrb):
     e(f"    G1250_S_MUL_I32 {T1}, {S_WAVE}, S_LIT32, {32 * STR}")
     e(f"    R4_V_ADD_NC_U32_E32 {V_BW}, {T1}, {V_BW}           ; weights: + the wave's 32 columns")
     e(f"    R4_V_LSHLREV_B32_E32 {V_ST}, R_IMM(12), {V_H}")
-    e(f"    G1250_V_LSHL_ADD_U32 {V_ST}, R_VSRC({V_R}), R_IMM(2), R_VSRC({V_ST})  ; partial store: half * 8 rows + n * 4")
+    e(
+        f"    G1250_V_LSHL_ADD_U32 {V_ST}, R_VSRC({V_R}), R_IMM(2), R_VSRC({V_ST})  ; partial store: half * 8 rows + n * 4"
+    )
     e(f"    R4_S_MOV_B32_LIT {S_ABS}, 0x7FFFFFFF")
     e(f"    R4_S_MOV_B32_LIT {S_440}, 0x43DC0000")
     e(f"    R4_S_MOV_B32_LIT {S_I440}, 0x3B14F209")
 
 
-FREQ = [0x3f800000, 0x3f4e4bad, 0x3f263de0, 0x3f05f6ee, 0x3ed7e89b, 0x3eadfd00, 0x3e8c3504, 0x3e61f836, 0x3e361888,
-        0x3e12bd91, 0x3dec7fd7, 0x3dbe94c7, 0x3d99940e, 0x3d778513, 0x3d47763f, 0x3d20bc1f, 0x3d0186e3, 0x3cd0c1a7,
-        0x3ca8398c, 0x3c879008, 0x3c5a7bf5, 0x3c301053, 0x3c0de12d, 0x3be4aa49, 0x3bb8449d, 0x3b947dae, 0x3b6f5211,
-        0x3b40dac6, 0x3b1b690c, 0x3afa78ee, 0x3ac9d761, 0x3aa2a6f9, 0x3a831270, 0x3a533f28, 0x3a2a3b42, 0x3a092e06,
-        0x39dd172a, 0x39b229fd, 0x398f9273, 0x39676491, 0x393a7759, 0x39164327, 0x38f22ce7, 0x38c327b7, 0x389d43a4,
-        0x387d75d3, 0x384c3fc4, 0x382497ae, 0x3804a2b5, 0x37d5c443, 0x37ac431d, 0x378ad0f2, 0x375fba55, 0x37344a0a,
-        0x371148e4, 0x36ea273c, 0x36bcb0c0, 0x36980e06, 0x3675106b, 0x36457bae, 0x361f23ec, 0x36003dec, 0x35ceaf80,
-        0x35a68e49]  # f32(1e6^(-2 i / 128)), as in k_cb_qkv_rope_paged_kv_fp8_ergo
+FREQ = [
+    0x3F800000,
+    0x3F4E4BAD,
+    0x3F263DE0,
+    0x3F05F6EE,
+    0x3ED7E89B,
+    0x3EADFD00,
+    0x3E8C3504,
+    0x3E61F836,
+    0x3E361888,
+    0x3E12BD91,
+    0x3DEC7FD7,
+    0x3DBE94C7,
+    0x3D99940E,
+    0x3D778513,
+    0x3D47763F,
+    0x3D20BC1F,
+    0x3D0186E3,
+    0x3CD0C1A7,
+    0x3CA8398C,
+    0x3C879008,
+    0x3C5A7BF5,
+    0x3C301053,
+    0x3C0DE12D,
+    0x3BE4AA49,
+    0x3BB8449D,
+    0x3B947DAE,
+    0x3B6F5211,
+    0x3B40DAC6,
+    0x3B1B690C,
+    0x3AFA78EE,
+    0x3AC9D761,
+    0x3AA2A6F9,
+    0x3A831270,
+    0x3A533F28,
+    0x3A2A3B42,
+    0x3A092E06,
+    0x39DD172A,
+    0x39B229FD,
+    0x398F9273,
+    0x39676491,
+    0x393A7759,
+    0x39164327,
+    0x38F22CE7,
+    0x38C327B7,
+    0x389D43A4,
+    0x387D75D3,
+    0x384C3FC4,
+    0x382497AE,
+    0x3804A2B5,
+    0x37D5C443,
+    0x37AC431D,
+    0x378AD0F2,
+    0x375FBA55,
+    0x37344A0A,
+    0x371148E4,
+    0x36EA273C,
+    0x36BCB0C0,
+    0x36980E06,
+    0x3675106B,
+    0x36457BAE,
+    0x361F23EC,
+    0x36003DEC,
+    0x35CEAF80,
+    0x35A68E49,
+]  # f32(1e6^(-2 i / 128)), as in k_cb_qkv_rope_paged_kv_fp8_ergo
 assert len(FREQ) == 64
 
 
@@ -353,7 +416,9 @@ def rope(rows):
 
 def atomic64(vdst, vdata):
     """64-bit add to the head's word; vdst None: no return value"""
-    e(f"    G1250_ENC_VGLOBAL 0x43, {vdst or 0}, {V_Z}, {vdata}, {S_ST}, 0, M_SCOPE_DEV{'|M_TH(1)' if vdst else ''}   ; global_atomic_add_u64")
+    e(
+        f"    G1250_ENC_VGLOBAL 0x43, {vdst or 0}, {V_Z}, {vdata}, {S_ST}, 0, M_SCOPE_DEV{'|M_TH(1)' if vdst else ''}   ; global_atomic_add_u64"
+    )
     e(VS)
 
 
@@ -383,7 +448,7 @@ def arrive(P):
     br(f"R4_S_CBRANCH_SCC1 .{P}_last")
     lit(S_CNT, POLLS)
     label(f".{P}_poll")
-    e(VA)                                     # the load writes what the last v_readfirstlane reads
+    e(VA)  # the load writes what the last v_readfirstlane reads
     e(f"    G1250_GLOBAL_LOAD_B32 {V_T + 2}, {V_Z}, {S_ST}, 0, M_SCOPE_DEV")
     e("    R4_S_WAIT_LOADCNT 0")
     e(f"    R4_V_READFIRSTLANE_B32 {T1}, {V_T + 2}")
@@ -433,7 +498,7 @@ def takeover(P, rows):
     e("    R4_S_WAIT_STORECNT 0")
     e("    R4_S_ENDPGM")
     label(f".{P}_take")
-    e(VA)                                     # the next loads write what the last sums read
+    e(VA)  # the next loads write what the last sums read
     e(VS)
     e(f"    dd 0x{0xBE800900 | (S_ROW << 16) | S_TODO:08x}   ; s_ctz_i32_b64")
     e(f"    dd 0x{0xBE801100 | (S_TODO << 16) | S_ROW:08x}   ; s_bitset0_b64")
@@ -453,7 +518,7 @@ def takeover(P, rows):
 
 
 def emit_size(nrb):
-    global cur
+    global cur  # noqa: PLW0602
     P = f"n{nrb}"
     ring = nring(nrb)
     stg = WB + nrb * 16 * STR
@@ -476,7 +541,7 @@ def emit_size(nrb):
         e(f"    G1250_S_SUB_CO_I32 {S_D0 + 1}, {S_D0 + 1}, S_LIT32, {ring * stg}")
     setup(nrb)
     # pages, norm weight
-    e(f"    R4_S_WAIT_KMCNT 0")
+    e("    R4_S_WAIT_KMCNT 0")
     pages(P, rows)
     e(f"    R4_S_CMP_GE_U32 {S_HEAD}, R_IMM({NQ + 2})")
     br(f"R4_S_CBRANCH_SCC1 .{P}_norope")
@@ -710,7 +775,9 @@ def epilogue(tag, c):
         e(f"    R4_V_AND_B32_E32 {u}, {S_ABS}, {x + i}")
         e(f"    R4_V_MAX_NUM_F32_E32 {a}, R_VSRC({a}), {u}")
     for ctl in (0x00B1, 0x004E, 0x0164, 0x0168):
-        e(f"    dd 0x{0x2C0000FA | (a << 17) | (a << 9):08x}, 0x{0xFF000000 | (ctl << 8) | a:08x}   ; v_max_num_f32 dpp")
+        e(
+            f"    dd 0x{0x2C0000FA | (a << 17) | (a << 9):08x}, 0x{0xFF000000 | (ctl << 8) | a:08x}   ; v_max_num_f32 dpp"
+        )
     e(VA)
     e(f"    R4_DS_BPERMUTE_B32 {u}, {V_X16}, {a}")
     e("    R4_S_WAIT_DSCNT 0")
@@ -740,7 +807,7 @@ def epilogue(tag, c):
     e(VA)
     e(f"    G1250_GLOBAL_STORE_B32 {V_L4}, {t + 5}, {S_A + 2}, 0")
     e(f"    R4_S_MOV_B32 {S_SAVE}, S_EXEC_LO")
-    e(f"    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)")
+    e("    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)")
     e(f"    R4_GLOBAL_STORE_B32 {V_Z}, {t + 2}, {S_PARTP}, 0")
     e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_SAVE}")
     e(VS)
@@ -749,5 +816,5 @@ def epilogue(tag, c):
 
 emit_size(NRB)
 e("    times 4096 dd 0xBF800000   ; prefetch pad")
-open(OUT, "w").write("\n".join(out) + "\n")
+open(OUT, "w").write("\n".join(out) + "\n")  # noqa: SIM115
 print("rows", 16 * NRB - 15, "to", 16 * NRB, "ring", nring(NRB), "lds", nring(NRB) * (WB + NRB * 16 * STR))

@@ -26,6 +26,7 @@ halves both per WMMA.  512 VGPRs (s_set_vgpr_msb): bank 0 = addresses, Q, K/V ri
 
 Usage: gen_attn_pf_bf16_r32.py <out_dir> <name>
 """
+
 import os
 import sys
 from pathlib import Path
@@ -35,7 +36,9 @@ NAME = sys.argv[2]
 ABL = set(os.environ.get("ABL", "").split(","))  # timing ablations only (wrong results)
 
 NB = int(os.environ.get("NB", "2"))  # 16-row blocks a wave: 2 (8 waves, 2 a SIMD) or 4 (4 waves in 1024-VGPR mode)
-BQ = int(os.environ.get("BQ", "32"))  # tokens a tile: 32 / 16 / 8 -> 8 / 4 / 2 waves (16 and 8: sliding-window layers on their BF16 KV pool)
+BQ = int(
+    os.environ.get("BQ", "32")
+)  # tokens a tile: 32 / 16 / 8 -> 8 / 4 / 2 waves (16 and 8: sliding-window layers on their BF16 KV pool)
 NW = BQ * 8 // (16 * NB)
 TN, HD, GQA, NKV = 128, 128, 8, 2
 NST = 3
@@ -43,20 +46,20 @@ ROWS_WAVE = BQ * GQA // NW  # 16 NB
 # LDS row strides chosen for conflict-free reads (measured): K ds_load_b128 of 16 rows wants 272 B (68 dwords:
 # 16 rows x 4 banks tile the 64 banks); V ds_load_tr16_b128 (8-lane groups at d and d+8 on the same 8 rows) wants
 # 288 B (72 dwords: rows 8 banks apart, so the d+8 group falls in the gaps) -- 0.43 -> 0.68 DS ops/ns per CU.
-KV_STR = 272                    # K: bf16 row (256 B) + 16 B pad
+KV_STR = 272  # K: bf16 row (256 B) + 16 B pad
 V_STR = int(os.environ.get("V_STR", "288"))  # V: bf16 row + 32 B pad
 OFF_K = 0
 OFF_V = OFF_K + TN * KV_STR
-STAGE = OFF_V + TN * V_STR      # 71680
+STAGE = OFF_V + TN * V_STR  # 71680
 LDS = NST * STAGE + int(os.environ.get("LDS_EXTRA", "0"))
 TDM_DW0_PAD256_16 = 0x07500000  # u8 elements, 16 B pad every 256 B
 TDM_DW0_PAD256_32 = 0x0F500000  # u8 elements, 32 B pad every 256 B
-PAGE_SHIFT = 13                 # bf16 page: 16 tokens x 2 kv heads x 256 B
+PAGE_SHIFT = 13  # bf16 page: 16 tokens x 2 kv heads x 256 B
 
 # ---- VGPRs (absolute numbers; >= 256 is bank 1)
 V_LANE, V_ROW, V_HALF = 0, 1, 2
 V_KB0, V_VB0, V_KSB0, V_VSB0, V_ASYNC = 3, 4, 5, 6, 7
-Q_ = [16, 48]                   # Q bf16 of blocks a, b: 4 k-groups x 8 VGPRs (slot j of group w <-> d = 32 w + 16 half + j)
+Q_ = [16, 48]  # Q bf16 of blocks a, b: 4 k-groups x 8 VGPRs (slot j of group w <-> d = 32 w + 16 half + j)
 NRING = int(os.environ.get("NRING", "6"))  # slots in bank 1 (NRING > 6) give wrong results: keep the ring in bank 0
 RING_ALL = [80 + 8 * i for i in range(6)] + [432 + 8 * i for i in range(10)]  # bank 0 80..127, bank 1 432..511
 QHI = int(os.environ.get("QHI", "0"))  # 1: Q in bank 1 (432..495; only WMMA reads it), ring in bank 0 16..127
@@ -64,16 +67,16 @@ if QHI:
     Q_ = [432, 464]
     RING_ALL = [16 + 8 * i for i in range(14)]
     assert NRING <= 14
-V_B = RING_ALL[:NRING]          # bf16 fragment ring; loads run NRING - 2 steps ahead
-O_ = [128, 192]                 # O^T accumulators: 8 d-blocks x 8 VGPRs
-S_ = [256, 320]                 # S^T (f32, 8 key-blocks x 8 VGPRs); P_bf16 group w packed in place at S + 16 w
-V_KS = 384                      # ks / vs of 32 keys (16 VGPRs)
-TREE = [400, 408]               # 4-way rowmax / 8-way row-sum accumulators
+V_B = RING_ALL[:NRING]  # bf16 fragment ring; loads run NRING - 2 steps ahead
+O_ = [128, 192]  # O^T accumulators: 8 d-blocks x 8 VGPRs
+S_ = [256, 320]  # S^T (f32, 8 key-blocks x 8 VGPRs); P_bf16 group w packed in place at S + 16 w
+V_KS = 384  # ks / vs of 32 keys (16 VGPRs)
+TREE = [400, 408]  # 4-way rowmax / 8-way row-sum accumulators
 V_QSC = 416
 V_M = [417, 418]
 V_L = [419, 420]
-SCR = [424, 428]                # 4 scratch a block; SCR+2 holds -m during the softmax
-V_QTMP = 128                    # prologue: f32 Q rows (64 VGPRs) staged in O_[0] (bank 0), re-zeroed after
+SCR = [424, 428]  # 4 scratch a block; SCR+2 holds -m during the softmax
+V_QTMP = 128  # prologue: f32 Q rows (64 VGPRs) staged in O_[0] (bank 0), re-zeroed after
 VGPRS = 496 if QHI else 432
 if NB == 4:
     # bank 0: misc, ring 16..127 (DS loads), O_[0..1]; bank 1: S_; bank 2: O_[2..3], Q_; bank 3: softmax state
@@ -274,7 +277,7 @@ class DSQ:
             return
         i = self.q.index(tag)
         e(f"    R4_S_WAIT_DSCNT {len(self.q) - i - 1}")
-        self.q = self.q[i + 1:]
+        self.q = self.q[i + 1 :]
 
     def drain(self):
         if self.q:
@@ -303,7 +306,10 @@ def emit_kv_load(st, t_sgpr, pg=0):
     e(f"    R4_S_LSHL_B32 {S_T2}, {S_KVH}, R_IMM(8)")
     e(f"    R4_S_ADD_CO_U32    {S_T0}, {S_T0}, {S_T2}")
     e(f"    R4_S_ADD_CO_CI_U32 {S_T1}, {S_T1}, R_IMM(0)")
-    for base, off, stride, dw0 in ((S_K, OFF_K, KV_STR, TDM_DW0_PAD256_16), (S_V, OFF_V, V_STR, TDM_DW0_PAD256_32 if V_STR == 288 else TDM_DW0_PAD256_16)):
+    for base, off, stride, dw0 in (
+        (S_K, OFF_K, KV_STR, TDM_DW0_PAD256_16),
+        (S_V, OFF_V, V_STR, TDM_DW0_PAD256_32 if V_STR == 288 else TDM_DW0_PAD256_16),
+    ):
         e(f"    R4_S_MOV_B32_LIT {S_T2}, {16 * stride}")
         if pg:
             e(f"    R4_S_ADD_CO_U32 {S_T3}, {S_WAVE}, R_IMM({pg})")
@@ -419,7 +425,7 @@ def emit_qk(kb, ksb, tag):
             vmov_s(TREE[b] + i, S_NEG1E30)
 
     def kload(n):
-        j, w, kt = QK_STEPS[n]
+        j, w, kt = QK_STEPS[n]  # noqa: RUF059
         if "nods" not in ABL:
             ds_b128(V_B[n % NRING], kb, kt * 16 * KV_STR + w * 64)
             ds_b128(V_B[n % NRING] + 4, kb, kt * 16 * KV_STR + w * 64 + 16)
@@ -437,7 +443,7 @@ def emit_qk(kb, ksb, tag):
             kload(n + NRING - 2)
         if n % 8 == 2 and n >= 8:
             emit_rowmax(j - 1)
-    e("    R4_V_NOP")                      # a WMMA result needs 4 VALU slots before a VALU reads it; the last 3 WMMAs are 3
+    e("    R4_V_NOP")  # a WMMA result needs 4 VALU slots before a VALU reads it; the last 3 WMMAs are 3
     emit_rowmax(3)
     emit_mask(tag)
 
@@ -732,10 +738,10 @@ e(f"    R4_S_MOV_B32     {S_D1 + 7}, R_IMM(0)")
 # lane address bases (bank 0)
 mode0()
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {KV_STR}")
-e(f"    R4_V_MUL_LO_U32 3, R_VSRC(1), {S_T0}")          # K b128: row (l & 15), byte 32 * half
+e(f"    R4_V_MUL_LO_U32 3, R_VSRC(1), {S_T0}")  # K b128: row (l & 15), byte 32 * half
 e("    R4_V_LSHLREV_B32_E32 11, R_IMM(5), 2")
 e("    R4_V_ADD_NC_U32_E32 3, R_VSRC(3), 11")
-e("    R4_V_AND_B32_E32 11, R_IMM(7), 0")                # V tr16: row (l & 7) + 8 half, byte 16 bit3
+e("    R4_V_AND_B32_E32 11, R_IMM(7), 0")  # V tr16: row (l & 7) + 8 half, byte 16 bit3
 e("    R4_V_LSHLREV_B32_E32 12, R_IMM(3), 2")
 e("    R4_V_ADD_NC_U32_E32 11, R_VSRC(11), 12")
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {V_STR}")

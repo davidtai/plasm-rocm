@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """spec.py: builds CPU-emulator (krun) specs for monokernel images, fills boxes from ref.py and reads them back.
@@ -18,6 +17,7 @@ Weights: m.weights(ref.rand_weights()), m.experts(ref.Experts(), ids). KV: kv = 
 returns what the kernel will see (use that in ref.p3_attn). build(phases) makes an image with mono.build.
 Environment: MONO_EXP (folder with probes/emu.sh, emu/rjkrun.py, tools/waitcheck.py; default: found next to the worktree),
 EMU_TMP (emulator state folder, must be below the folder the emulator's guard allows), THR (default 12)."""
+
 import os
 import shutil
 import subprocess
@@ -29,7 +29,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 SERVE = HERE.parents[1]
 sys.path.insert(0, str(HERE))
-import ref  # noqa: E402
+import ref
 
 MIB = 1 << 20
 
@@ -46,36 +46,85 @@ def _exp():
 F32, BF, U8, U32 = np.float32, np.uint16, np.uint8, np.uint32
 # name: (offset in the slab, shape in memory order, dtype)
 BOXES = {
-    "QPP":  (0x00000000, (20, 64, 16, 128), F32),
-    "QH":   (0x00A00000, (8, 64, 16, 128), BF),
-    "KVN":  (0x00C00000, (64, 4, 128), BF),
-    "OP":   (0x00C10000, (8, 16, 256, 128), BF),
-    "ML":   (0x01410000, (8, 16, 256, 2), F32),
-    "ATT":  (0x01450000, (8, 4, 128, 16, 16), BF),      # [copy][tile][block of 16 columns][16 rows][16]
-    "XQ":   (0x01650000, (4, 512, 16, 16), BF),
-    "XF":   (0x01750000, (4, 512, 16, 16), BF),
-    "XF8":  (0x01850000, (16, 64, 640), U8),
+    "QPP": (0x00000000, (20, 64, 16, 128), F32),
+    "QH": (0x00A00000, (8, 64, 16, 128), BF),
+    "KVN": (0x00C00000, (64, 4, 128), BF),
+    "OP": (0x00C10000, (8, 16, 256, 128), BF),
+    "ML": (0x01410000, (8, 16, 256, 2), F32),
+    "ATT": (0x01450000, (8, 4, 128, 16, 16), BF),  # [copy][tile][block of 16 columns][16 rows][16]
+    "XQ": (0x01650000, (4, 512, 16, 16), BF),
+    "XF": (0x01750000, (4, 512, 16, 16), BF),
+    "XF8": (0x01850000, (16, 64, 640), U8),
     "LOGP": (0x018F0000, (64, 16, 16, 16), F32),
-    "SPP":  (0x019F0000, (64, 16, 16, 128), F32),
-    "MID":  (0x021F0000, (8, 4, 128, 16, 16), BF),
-    "T8":   (0x023F0000, (2, 8, 64, 16), U32),          # f32 w[8], u32 e[8]
-    "UPP":  (0x02400000, (64, 8, 32, 16, 128), BF),
-    "INTER": (0x06400000, (64, 8, 8, 768), U8),         # codes 512, live 32 x u32, scales 16, pad
-    "DPP":  (0x06700000, (64, 8, 256, 8, 32), F32),
-    "SSQ":  (0x0E700000, (8, 64, 8, 256), F32),
-    "END":  (0x0EB00000, (8, 64, 32), U32),             # [copy][row], 128 B
+    "SPP": (0x019F0000, (64, 16, 16, 128), F32),
+    "MID": (0x021F0000, (8, 4, 128, 16, 16), BF),
+    "T8": (0x023F0000, (2, 8, 64, 16), U32),  # f32 w[8], u32 e[8]
+    "UPP": (0x02400000, (64, 8, 32, 16, 128), BF),
+    "INTER": (0x06400000, (64, 8, 8, 768), U8),  # codes 512, live 32 x u32, scales 16, pad
+    "DPP": (0x06700000, (64, 8, 256, 8, 32), F32),
+    "SSQ": (0x0E700000, (8, 64, 8, 256), F32),
+    "END": (0x0EB00000, (8, 64, 32), U32),  # [copy][row], 128 B
 }
 SLAB = 0x0EB10000
-INBOX = (3, 2, 4, 256, 8, 8, 32)                        # [kind][parity][source][stripe][row group][8 rows][32] BF16
+INBOX = (3, 2, 4, 256, 8, 8, 32)  # [kind][parity][source][stripe][row group][8 rows][32] BF16
 KINDS = {"AR1": 0, "AR2a": 1, "AR2b": 2}
 LDS, KARG = 327680, 256
-KA = dict(layer_tab=0x00, units=0x08, L0=0x10, L1=0x14, M=0x18, M_prev=0x1C, seq=0x20, rank=0x24, flags=0x28, cut=0x2C, bound=0x30,
-          sleep=0x34, mono_err=0x38, mono_dbg=0x40, ws=0x48, inbox=0x50, x_hidden=0x70, x_bf16=0x78, bt_full=0x80, bt_swa=0x88,
-          tok_meta=0x90, max_pages_req=0x98, nreq=0x9C, taps=0xA0, stamps=0xA8)
-LTAB = dict(wqkv=0x00, wo=0x08, q_norm=0x10, k_norm=0x18, K=0x20, V=0x28, Ks=0x30, Vs=0x38, post_attn_norm=0x40, attn_res_bc=0x48,
-            attn_res_rc=0x50, ffn_norm=0x58, gate=0x60, router_bias=0x68, shared_up=0x70, shared_dn=0x78, exp_up_w=0x80, exp_up_s=0x88,
-            exp_dn_w=0x90, exp_dn_s=0x98, exp_out_norm=0xA0, shared_out_norm=0xA8, post_ffn_norm=0xB0, ffn_res_bc=0xB8, ffn_res_rc=0xC0,
-            next_norm=0xC8, is_glob=0xD0)
+KA = dict(  # noqa: C408
+    layer_tab=0x00,
+    units=0x08,
+    L0=0x10,
+    L1=0x14,
+    M=0x18,
+    M_prev=0x1C,
+    seq=0x20,
+    rank=0x24,
+    flags=0x28,
+    cut=0x2C,
+    bound=0x30,
+    sleep=0x34,
+    mono_err=0x38,
+    mono_dbg=0x40,
+    ws=0x48,
+    inbox=0x50,
+    x_hidden=0x70,
+    x_bf16=0x78,
+    bt_full=0x80,
+    bt_swa=0x88,
+    tok_meta=0x90,
+    max_pages_req=0x98,
+    nreq=0x9C,
+    taps=0xA0,
+    stamps=0xA8,
+)
+LTAB = dict(  # noqa: C408
+    wqkv=0x00,
+    wo=0x08,
+    q_norm=0x10,
+    k_norm=0x18,
+    K=0x20,
+    V=0x28,
+    Ks=0x30,
+    Vs=0x38,
+    post_attn_norm=0x40,
+    attn_res_bc=0x48,
+    attn_res_rc=0x50,
+    ffn_norm=0x58,
+    gate=0x60,
+    router_bias=0x68,
+    shared_up=0x70,
+    shared_dn=0x78,
+    exp_up_w=0x80,
+    exp_up_s=0x88,
+    exp_dn_w=0x90,
+    exp_dn_s=0x98,
+    exp_out_norm=0xA0,
+    shared_out_norm=0xA8,
+    post_ffn_norm=0xB0,
+    ffn_res_bc=0xB8,
+    ffn_res_rc=0xC0,
+    next_norm=0xC8,
+    is_glob=0xD0,
+)
 
 
 def _frame():
@@ -84,21 +133,27 @@ def _frame():
     sys.path.insert(0, str(SERVE / "kernels" / "gen"))
     try:
         from mono import boxes as B
-    except Exception as e:                               # the package is missing or does not import
+    except Exception as e:  # the package is missing or does not import  # noqa: BLE001
         print(f"spec.py: mono/boxes.py not used ({type(e).__name__}: {e})", file=sys.stderr)
         return False
     for n, (off, shape, dt) in list(BOXES.items()):
         b = B.BOX[n]
-        assert b.size == int(np.prod(shape)) * np.dtype(dt).itemsize, f"box {n}: {b.size} bytes in boxes.py, spec.py packs another shape"
+        assert b.size == int(np.prod(shape)) * np.dtype(dt).itemsize, (
+            f"box {n}: {b.size} bytes in boxes.py, spec.py packs another shape"
+        )
         BOXES[n] = (b.at, shape, dt)
-    assert B.INBOX_SIZE >= int(np.prod(INBOX)) * 2 and all(B.BOX[n].at == i * (B.INBOX_SIZE // 3) for n, i in KINDS.items())
+    assert B.INBOX_SIZE >= int(np.prod(INBOX)) * 2 and all(
+        B.BOX[n].at == i * (B.INBOX_SIZE // 3) for n, i in KINDS.items()
+    )
     SLAB, KA, LTAB = max(B.WS_SIZE, SLAB), dict(B.KARG), dict(B.LTAB)
     return True
+
+
 NORMS_A = ("q_norm", "k_norm")
 
 
 def boxbytes(n):
-    off, shape, dt = BOXES[n]
+    off, shape, dt = BOXES[n]  # noqa: RUF059
     return int(np.prod(shape)) * np.dtype(dt).itemsize
 
 
@@ -144,7 +199,18 @@ def check(name, got, want, rel=0.0, abs_=0.0, show=True):
 def build(phases=(1, 14), out=None, nrb=1, workdir=".", extra=()):
     """python3 -m mono.build -> image path (runs only if the frame package exists)"""
     out = Path(out or Path(workdir) / f"mono_{phases[0]}_{phases[1]}_t{nrb}.bin").resolve()
-    cmd = [sys.executable, "-m", "mono.build", "--nrb", str(nrb), "--out", str(out), "--phases", f"{phases[0]}-{phases[1]}", *extra]
+    cmd = [
+        sys.executable,
+        "-m",
+        "mono.build",
+        "--nrb",
+        str(nrb),
+        "--out",
+        str(out),
+        "--phases",
+        f"{phases[0]}-{phases[1]}",
+        *extra,
+    ]
     subprocess.run(cmd, cwd=SERVE / "kernels" / "gen", check=True)
     return out
 
@@ -153,27 +219,51 @@ FRAME = _frame()
 
 
 class Mono:
-    def __init__(s, workdir, M=7, ngpu=1, reqs=None, il=2, is_glob=False, seq=0, M_prev=0, flags=2 | 4, bound=0, sleep=0, ranks=None,
-                 kv_positions=None):
+    def __init__(
+        s,
+        workdir,
+        M=7,
+        ngpu=1,
+        reqs=None,
+        il=2,
+        is_glob=False,
+        seq=0,
+        M_prev=0,
+        flags=2 | 4,
+        bound=0,
+        sleep=0,
+        ranks=None,
+        kv_positions=None,
+    ):
         s.dir = Path(workdir).resolve()
         s.dir.mkdir(parents=True, exist_ok=True)
-        s.M, s.ngpu, s.il, s.is_glob, s.seq, s.M_prev, s.flags, s.bound, s.sleep = M, ngpu, il, is_glob, seq, M_prev, flags, bound, sleep
+        s.M, s.ngpu, s.il, s.is_glob, s.seq, s.M_prev, s.flags, s.bound, s.sleep = (
+            M,
+            ngpu,
+            il,
+            is_glob,
+            seq,
+            M_prev,
+            flags,
+            bound,
+            sleep,
+        )
         s.ranks = list(ranks) if ranks is not None else list(range(ngpu))
-        if reqs is None:                                  # default: one request per 8 rows, 1000 tokens
+        if reqs is None:  # default: one request per 8 rows, 1000 tokens
             reqs = [(1000, min(8, M - i)) for i in range(0, M, 8)]
         assert sum(n for _, n in reqs) == M and all(1 <= n <= 8 for _, n in reqs)
         s.reqs = reqs
         s.pos = np.concatenate([p + np.arange(n) for p, n in reqs])
         s.slot = np.concatenate([np.full(n, i) for i, (_, n) in enumerate(reqs)])
         s.units = ref.plan(reqs, is_glob)
-        s.boxes = [dict() for _ in range(ngpu)]           # name -> memory-shape array
+        s.boxes = [dict() for _ in range(ngpu)]  # name -> memory-shape array  # noqa: C408
         s.inbox = [None] * 4
-        s.files, s.wfiles, s.expert = {}, [dict() for _ in range(ngpu)], [dict() for _ in range(ngpu)]
+        s.files, s.wfiles, s.expert = {}, [dict() for _ in range(ngpu)], [dict() for _ in range(ngpu)]  # noqa: C408
         s.xb = [None] * ngpu
         s.xh = [None] * ngpu
         s.kvdata = None
         s.kv_pages = None
-        s.bt_missing = ()                                 # (slot, page) pairs without a page
+        s.bt_missing = ()  # (slot, page) pairs without a page
         s.n = 0
 
     def _gs(s, g):
@@ -220,14 +310,14 @@ class Mono:
                     cols = np.asarray(v).shape[1]
                     t = a if name in ("XQ", "XF") else a[0]
                     for r in range(M):
-                        t[r // 16, :cols // 16, r % 16] = np.asarray(v[r]).reshape(cols // 16, 16)
+                        t[r // 16, : cols // 16, r % 16] = np.asarray(v[r]).reshape(cols // 16, 16)
                     if name in ("ATT", "MID"):
                         a[1:] = a[0]
             elif name == "XF8":
-                q, sc = v                                  # codes [M, 8192], scales [M, 256]
+                q, sc = v  # codes [M, 8192], scales [M, 256]
                 for h in range(16):
-                    a[h, :M, :512] = q[:, 512 * h:512 * h + 512]
-                    a[h, :M, 512:528] = sc[:, 16 * h:16 * h + 16]
+                    a[h, :M, :512] = q[:, 512 * h : 512 * h + 512]
+                    a[h, :M, 512:528] = sc[:, 16 * h : 16 * h + 16]
                     a[h, :M, 528:] = 0
             elif name == "LOGP":
                 a[:M] = np.asarray(v).reshape(M, 16, 16, 16)
@@ -235,20 +325,20 @@ class Mono:
                 a[:M] = v
             elif name in ("OP", "ML"):
                 a[...] = v
-            elif name == "T8":                             # v = (weights [M, 8], ids [M, 8]); parity of seq unless given
+            elif name == "T8":  # v = (weights [M, 8], ids [M, 8]); parity of seq unless given
                 w, ids = v
                 p = s.seq & 1 if parity is None else parity
-                a[p, :, :len(w), :8] = np.asarray(w, F32).view(U32)
-                a[p, :, :len(w), 8:] = ids
+                a[p, :, : len(w), :8] = np.asarray(w, F32).view(U32)
+                a[p, :, : len(w), 8:] = ids
             elif name == "UPP":
                 for (r, q), u in v.items():
                     a[r, q] = u
-            elif name == "INTER":                          # v = {(row, q): (codes 4096, scales 128, live 256)}
+            elif name == "INTER":  # v = {(row, q): (codes 4096, scales 128, live 256)}
                 for (r, q), (c, sc, live) in v.items():
                     for kp in range(8):
-                        a[r, q, kp, :512] = c[512 * kp:512 * kp + 512]
-                        a[r, q, kp, 512:640] = np.ascontiguousarray(live[32 * kp:32 * kp + 32], U32).view(U8)
-                        a[r, q, kp, 640:656] = sc[16 * kp:16 * kp + 16]
+                        a[r, q, kp, :512] = c[512 * kp : 512 * kp + 512]
+                        a[r, q, kp, 512:640] = np.ascontiguousarray(live[32 * kp : 32 * kp + 32], U32).view(U8)
+                        a[r, q, kp, 640:656] = sc[16 * kp : 16 * kp + 16]
                         a[r, q, kp, 656:] = 0
             elif name == "SSQ":
                 for (r, q), x in v.items():
@@ -258,7 +348,7 @@ class Mono:
 
     def _rowsel(s, name, rows):
         axis = {"QPP": 1, "QH": 1, "XF8": 1, "T8": 2, "SSQ": 1}.get(name, 0)
-        if name in ("ATT", "MID"):                          # whole tiles only past M's tile
+        if name in ("ATT", "MID"):  # whole tiles only past M's tile
             return (slice(None), slice((s.M + 15) // 16, None))
         if name in ("XQ", "XF"):
             return (slice((s.M + 15) // 16, None),)
@@ -269,7 +359,7 @@ class Mono:
     def put_inbox(s, kind, parts, g=None, nan=False):
         """parts: 4 source partials [M, 8192] BF16 codes, the same for the inbox of every GPU in g"""
         parity = s.seq & 1
-        for k in (range(4) if g is None else [g]):
+        for k in range(4) if g is None else [g]:
             a = s._inbox(k)[KINDS[kind], parity]
             for src, p in enumerate(parts):
                 for r in range(64 if nan else s.M):
@@ -305,9 +395,9 @@ class Mono:
             out = {}
             for side, N, K in (("up", 4096, 8192), ("dn", 8192, 4096)):
                 c, sc = w[side], w[side + "s"]
-                packed = (c[:, 0::2] | (c[:, 1::2] << 4)).astype(U8)                      # [N, K/2]
-                codes = packed.reshape(N // 16, 16, K // 32, 16).transpose(0, 2, 1, 3)    # [n][c][16 rows][16 B]
-                scales = sc.reshape(N // 32, 32, K // 128, 4).transpose(0, 2, 1, 3)       # [np][kq][32 rows][4 B]
+                packed = (c[:, 0::2] | (c[:, 1::2] << 4)).astype(U8)  # [N, K/2]
+                codes = packed.reshape(N // 16, 16, K // 32, 16).transpose(0, 2, 1, 3)  # [n][c][16 rows][16 B]
+                scales = sc.reshape(N // 32, 32, K // 128, 4).transpose(0, 2, 1, 3)  # [np][kq][32 rows][4 B]
                 out[side + "_w"] = s._file(f"x{len(s.files)}_{e}_{side}w", codes)
                 out[side + "_s"] = s._file(f"x{len(s.files)}_{e}_{side}s", scales)
             s.files[key] = out
@@ -358,10 +448,10 @@ class Mono:
                         continue
                     a, b = pg * 16, min(pos, pg * 16 + 16)
                     for (c, sc), P, S in zip(enc, (K, V), (Ks, Vs)):
-                        P[page, :b - a] = c[a:b]
+                        P[page, : b - a] = c[a:b]
                         if sc is not None:
-                            S[page, :, :b - a] = sc[a:b].T
-        s.kv_pages = dict(bt=bt, K=K, V=V, Ks=Ks, Vs=Vs, mpr=mpr)
+                            S[page, :, : b - a] = sc[a:b].T
+        s.kv_pages = dict(bt=bt, K=K, V=V, Ks=Ks, Vs=Vs, mpr=mpr)  # noqa: C408
         return s.kv_pages
 
     # ------------------------------------------------------------ the spec
@@ -407,10 +497,37 @@ class Mono:
             buf("buf", f"xb{g}", x.nbytes, "fill 0xff", s._file(f"xb{g}", x))
             buf("buf", f"xh{g}", h.nbytes, "fill 0xff", s._file(f"xh{g}", h))
             W = s.wfiles[g]
-            sizes = dict(wqkv=2560 * 8192 * 2, wo=8192 * 2048 * 2, gate=256 * 8192 * 2, router_bias=1024, shared_up=2048 * 8192 * 2,
-                         shared_dn=8192 * 2048 * 2, q_norm=512, k_norm=512, exp_out_norm=64 * 8192 * 4)
-            for n in ("wqkv", "wo", "gate", "router_bias", "shared_up", "shared_dn", "q_norm", "k_norm", "post_attn_norm", "attn_res_bc",
-                      "attn_res_rc", "ffn_norm", "shared_out_norm", "post_ffn_norm", "ffn_res_bc", "ffn_res_rc", "next_norm", "exp_out_norm"):
+            sizes = dict(  # noqa: C408
+                wqkv=2560 * 8192 * 2,
+                wo=8192 * 2048 * 2,
+                gate=256 * 8192 * 2,
+                router_bias=1024,
+                shared_up=2048 * 8192 * 2,
+                shared_dn=8192 * 2048 * 2,
+                q_norm=512,
+                k_norm=512,
+                exp_out_norm=64 * 8192 * 4,
+            )
+            for n in (
+                "wqkv",
+                "wo",
+                "gate",
+                "router_bias",
+                "shared_up",
+                "shared_dn",
+                "q_norm",
+                "k_norm",
+                "post_attn_norm",
+                "attn_res_bc",
+                "attn_res_rc",
+                "ffn_norm",
+                "shared_out_norm",
+                "post_ffn_norm",
+                "ffn_res_bc",
+                "ffn_res_rc",
+                "next_norm",
+                "exp_out_norm",
+            ):
                 size = sizes.get(n, 32768)
                 buf("buf", f"{n}{g}", size, "none" if size > MIB else "fill 0", W[n][0] if n in W else None)
                 if n not in W and size > MIB:
@@ -427,10 +544,14 @@ class Mono:
             buf("buf", f"taps{g}", 64 * 81920)
             # layer table: DESIGN.md section 2, the same descriptor at every layer number
             tap = {1: 0, 16: 1, 31: 2, 46: 3, 61: 4}
-            desc = []                                        # (offset in the table, buffer)
+            desc = []  # (offset in the table, buffer)
             for il in L:
                 o = il * 256
-                ptrs = {n.replace("exp_up", "up").replace("exp_dn", "dn"): off for n, off in LTAB.items() if n not in ("is_glob", "il", "tap", "w2_layout")}
+                ptrs = {
+                    n.replace("exp_up", "up").replace("exp_dn", "dn"): off
+                    for n, off in LTAB.items()
+                    if n not in ("is_glob", "il", "tap", "w2_layout")
+                }
                 desc += [(o + off, f"{n}{g}") for n, off in ptrs.items()]
             lines.append(f"buf ltab{g} {64 * 256} fill 0")
             tail = np.zeros((64, 4), U32)
@@ -438,15 +559,41 @@ class Mono:
                 tail[il] = [int(s.is_glob), il, tap.get(il, 0xFFFFFFFF), 0]
                 lines.append(f"loadat ltab{g} {il * 256 + LTAB['is_glob']} {s._file(f'ltail{il}', tail[il])}")
             lines += [f"ptrat ltab{g} {off} {b}" for off, b in desc]
-        ka = [("layer_tab", "ptr", "ltab{g}"), ("units", "ptr", "units{g}"), ("L0", "u32", L[0]), ("L1", "u32", L[-1] + 1), ("M", "u32", M),
-              ("M_prev", "u32", s.M_prev), ("seq", "u32", s.seq), ("rank", "u32", "rank"), ("flags", "u32", s.flags),
-              ("cut", "u32", phases[0] | phases[1] << 8), ("bound", "u32", s.bound), ("sleep", "u32", s.sleep), ("mono_err", "ptr", "err"),
-              ("mono_dbg", "ptr", "dbg"), ("ws", "ptr", "ws{g}"), ("x_hidden", "ptr", "xh{g}"), ("x_bf16", "ptr", "xb{g}"),
-              ("bt_full", "ptr", "bt{g}"), ("bt_swa", "ptr", "bt{g}"), ("tok_meta", "ptr", "tok{g}"), ("max_pages_req", "u32", s._kvmpr),
-              ("nreq", "u32", len(s.reqs)), ("taps", "ptr", "taps{g}")]
+        ka = [
+            ("layer_tab", "ptr", "ltab{g}"),
+            ("units", "ptr", "units{g}"),
+            ("L0", "u32", L[0]),
+            ("L1", "u32", L[-1] + 1),
+            ("M", "u32", M),
+            ("M_prev", "u32", s.M_prev),
+            ("seq", "u32", s.seq),
+            ("rank", "u32", "rank"),
+            ("flags", "u32", s.flags),
+            ("cut", "u32", phases[0] | phases[1] << 8),
+            ("bound", "u32", s.bound),
+            ("sleep", "u32", s.sleep),
+            ("mono_err", "ptr", "err"),
+            ("mono_dbg", "ptr", "dbg"),
+            ("ws", "ptr", "ws{g}"),
+            ("x_hidden", "ptr", "xh{g}"),
+            ("x_bf16", "ptr", "xb{g}"),
+            ("bt_full", "ptr", "bt{g}"),
+            ("bt_swa", "ptr", "bt{g}"),
+            ("tok_meta", "ptr", "tok{g}"),
+            ("max_pages_req", "u32", s._kvmpr),
+            ("nreq", "u32", len(s.reqs)),
+            ("taps", "ptr", "taps{g}"),
+        ]
         ka = [(KA[n], t, v) for n, t, v in ka] + [(KA["inbox"] + 8 * d, "ptr", f"in{d}") for d in range(4)]
         for g in range(s.ngpu):
-            lines += [f"on {g}", f"kernel {Path(image).resolve()}", "block 512", "grid 256", f"lds {LDS}", f"kargs {KARG}"]
+            lines += [
+                f"on {g}",
+                f"kernel {Path(image).resolve()}",
+                "block 512",
+                "grid 256",
+                f"lds {LDS}",
+                f"kargs {KARG}",
+            ]
             for off, ty, v in ka:
                 v = s.ranks[g] if v == "rank" else v.format(g=g) if isinstance(v, str) else v
                 lines.append(f"arg {off} {ty} {v}")
@@ -499,8 +646,10 @@ class Mono:
         """rjkrun.py with three more directives: loadat BUF OFF FILE, ptrat BUF OFF TARGET, init 'none'"""
         src = (_exp() / "emu" / "rjkrun.py").read_text()
         a = '    elif d == "load": init(*bufs[t[1]], ["file", t[2]])'
-        b = ('    elif d == "loadat":\n        x = np.fromfile(t[3], np.uint8); assert n64(t[2]) + len(x) <= bufs[t[1]][1], line; view(bufs[t[1]][0] + n64(t[2]), len(x))[:] = x\n'
-             '    elif d == "ptrat": ctypes.c_uint64.from_address(bufs[t[1]][0] + n64(t[2])).value = bufs[t[3]][0]\n')
+        b = (
+            '    elif d == "loadat":\n        x = np.fromfile(t[3], np.uint8); assert n64(t[2]) + len(x) <= bufs[t[1]][1], line; view(bufs[t[1]][0] + n64(t[2]), len(x))[:] = x\n'
+            '    elif d == "ptrat": ctypes.c_uint64.from_address(bufs[t[1]][0] + n64(t[2])).value = bufs[t[3]][0]\n'
+        )
         c = '    if how[0] == "zero": v[:] = 0'
         assert a in src and c in src, "rjkrun.py changed"
         src = src.replace(a, b + a).replace(c, '    if how[0] == "none": return\n' + c)
@@ -510,13 +659,28 @@ class Mono:
 
     def run(s, image, phases=(1, 14), dump=(), layers=None, timeout=300, expect_err=False):
         path, outs = s.spec(image, phases, dump, layers)
-        env = dict(os.environ, NGPU=str(s.ngpu), THR=os.environ.get("THR", "12"), RJK=str(s._runner()), RJ_TIMEOUT=str(timeout), RJ_ITERS="1",
-                   CPUS=os.environ.get("CPUS", "32-63,128-159"))
+        env = dict(
+            os.environ,
+            NGPU=str(s.ngpu),
+            THR=os.environ.get("THR", "12"),
+            RJK=str(s._runner()),
+            RJ_TIMEOUT=str(timeout),
+            RJ_ITERS="1",
+            CPUS=os.environ.get("CPUS", "32-63,128-159"),
+        )
         env.setdefault("EMU_TMP", str(s.dir / "emu"))
-        r = subprocess.run([str(_exp() / "probes" / "emu.sh"), str(path)], env=env, capture_output=True, text=True, timeout=timeout + 60)
+        r = subprocess.run(  # noqa: PLW1510
+            [str(_exp() / "probes" / "emu.sh"), str(path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout + 60,
+        )
         (s.dir / "run.log").write_text(r.stdout + r.stderr)
         if r.returncode:
-            raise RuntimeError(f"emulator exit {r.returncode} (log {s.dir}/run.log):\n{r.stderr[-1500:]}\n{r.stdout[-500:]}")
+            raise RuntimeError(
+                f"emulator exit {r.returncode} (log {s.dir}/run.log):\n{r.stderr[-1500:]}\n{r.stdout[-500:]}"
+            )
         res = Result(s, outs)
         if res.err and not expect_err:
             raise RuntimeError(f"mono_err = {res.err:#x}; records {res.records()[:5]}")
@@ -524,8 +688,19 @@ class Mono:
 
     def waitcheck(s, image, args=(), quiet=False):
         """waitcheck.py on the last spec -> exit status (0 = pass)"""
-        r = subprocess.run([sys.executable, str(_exp() / "tools" / "waitcheck.py"), str(image), "--spec", str(s.last[0]), "--lds-flags", *args],
-                           capture_output=True, text=True)
+        r = subprocess.run(  # noqa: PLW1510
+            [
+                sys.executable,
+                str(_exp() / "tools" / "waitcheck.py"),
+                str(image),
+                "--spec",
+                str(s.last[0]),
+                "--lds-flags",
+                *args,
+            ],
+            capture_output=True,
+            text=True,
+        )
         if not quiet:
             print(r.stdout + r.stderr)
         return r.returncode
@@ -568,7 +743,10 @@ class Result:
         a = s.raw(name, g)
 
         def same(x):
-            assert all(np.array_equal(x[0], x[i], equal_nan=False) or x[0].tobytes() == x[i].tobytes() for i in range(1, len(x))), f"{name}: copies differ"
+            assert all(
+                np.array_equal(x[0], x[i], equal_nan=False) or x[0].tobytes() == x[i].tobytes()
+                for i in range(1, len(x))
+            ), f"{name}: copies differ"
             return x[0]
 
         if name == "QPP":
@@ -594,8 +772,14 @@ class Result:
         if name == "UPP":
             return {(r, q): a[r, q] for r, q in keys}
         if name == "INTER":
-            return {(r, q): (a[r, q, :, :512].reshape(4096), a[r, q, :, 640:656].reshape(128),
-                             a[r, q, :, 512:640].reshape(-1).view(U32)) for r, q in keys}
+            return {
+                (r, q): (
+                    a[r, q, :, :512].reshape(4096),
+                    a[r, q, :, 640:656].reshape(128),
+                    a[r, q, :, 512:640].reshape(-1).view(U32),
+                )
+                for r, q in keys
+            }
         if name == "SSQ":
             return {(r, q): same(a[:, r, q]) for r, q in keys}
         raise KeyError(name)
@@ -608,7 +792,13 @@ class Result:
         for r in range(s.m.M):
             page = p["bt"][s.m.slot[r], s.m.pos[r] >> 4]
             i = int(s.m.pos[r] & 15)
-            out.append(None if page == 0xFFFFFFFF else tuple((planes[n][page, i], planes[n + "s"][page, :, i] if s.m.is_glob else None) for n in ("K", "V")))
+            out.append(
+                None
+                if page == 0xFFFFFFFF
+                else tuple(
+                    (planes[n][page, i], planes[n + "s"][page, :, i] if s.m.is_glob else None) for n in ("K", "V")
+                )
+            )
         return out
 
 

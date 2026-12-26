@@ -1,6 +1,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """phase.py: build options, the base class of the phases, the exit phase PX of the two cuts (DESIGN.md 12.2, 12.4)."""
+
 from dataclasses import dataclass, field
 
 from . import lds as L
@@ -9,16 +10,30 @@ from .asm import S
 from .boxes import BOX
 
 # phase number -> module; every module has PHASES = {number: object} and may have CELLS = [cell kinds]
-MODULES = {1: "qkv", 2: "heads", 3: "attn", 4: "merge", 5: "gemm32", 6: "tail", 7: "front", 8: "route", 9: "shmid", 10: "gemm32", 11: "up",
-           12: "down", 13: "fold", 14: "tail"}
+MODULES = {
+    1: "qkv",
+    2: "heads",
+    3: "attn",
+    4: "merge",
+    5: "gemm32",
+    6: "tail",
+    7: "front",
+    8: "route",
+    9: "shmid",
+    10: "gemm32",
+    11: "up",
+    12: "down",
+    13: "fold",
+    14: "tail",
+}
 WHOLE, CUT_A, CUT_B = (1, 14), (1, 6), (7, 14)
 
 
 @dataclass(frozen=True)
 class Cfg:
-    phases: tuple                                  # (first, last)
-    flag: str = "readback"                         # landing flag: plain | readback | barrier
-    nodrain: frozenset = field(default_factory=frozenset)   # test builds: drains left out
+    phases: tuple  # (first, last)
+    flag: str = "readback"  # landing flag: plain | readback | barrier
+    nodrain: frozenset = field(default_factory=frozenset)  # test builds: drains left out
     T: int = 1
 
     @property
@@ -37,19 +52,19 @@ class Cfg:
 
 class Phase:
     num, name, waves = 0, "", "C"
-    needs = gives = ()                             # box names
-    cells = ()                                     # names of belt cell kinds
-    lds = ()                                       # names of lds.AREAS used
-    prefetch_under = None                          # number of the earlier phase in whose wait prefetch() runs
-    build = None                                   # set by build.py: .cfg, .phases
-    holds = frozenset()                            # names its prefetch() has put into rf.hold
+    needs = gives = ()  # box names
+    cells = ()  # names of belt cell kinds
+    lds = ()  # names of lds.AREAS used
+    prefetch_under = None  # number of the earlier phase in whose wait prefetch() runs
+    build = None  # set by build.py: .cfg, .phases
+    holds = frozenset()  # names its prefetch() has put into rf.hold
 
     @property
     def cfg(self):
         return self.build.cfg
 
     def site(self, n):
-        assert 0 <= n < 15                         # 15: take()
+        assert 0 <= n < 15  # 15: take()
         return self.num * 16 + n
 
     def run(self, a, sy, rf):
@@ -94,12 +109,13 @@ class Phase:
 class ExitPhase(Phase):
     """PX: only in the cuts 1-6 and 7-14. CU r says in END[r] that its tail has read everything; every C wave waits for all M rows,
     then empties the boxes of its half, so the host passes M_prev = 0"""
+
     num, name = 15, "exit"
     needs = gives = ("END",)
 
     def run(self, a, sy, rf):
         end = BOX["END"]
-        done = R.T[3]                                              # seq without its top bit: never the empty mark 0xFFFFFFFF
+        done = R.T[3]  # seq without its top bit: never the empty mark 0xFFFFFFFF
         no_tail, not_last, others, go = (a.newlabel(x) for x in ("xa", "xb", "xc", "xd"))
         p, t = S(R.T[0], 2), R.T[2]
         a.i(f"s_and_b32 {done}, {R.SEQ}, 0x7fffffff")
@@ -113,7 +129,7 @@ class ExitPhase(Phase):
         o = end.addr(a, p, row=R.C)
         for i in range(4):
             a.i(f"v_mov_b32_e32 {R.VS[i]}, {done}")
-        a.exec_(0xFF)                                              # the whole line; it says "row r has read", nothing about stores
+        a.exec_(0xFF)  # the whole line; it says "row r has read", nothing about stores
         for c in range(8):
             a.store(R.VL16, R.VS, p, o + c * end.stride["copy"], "DEV")
         a.vsrc()

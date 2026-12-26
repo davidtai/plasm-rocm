@@ -30,6 +30,7 @@ the 4 S waves of the head share its rows, in groups of 4: sum of the S partials,
 [128 columns][4 rows], so a register holds 32 columns of one row on both sides.
 The code is loops where it can be: while the tensor loads run, instructions that are not cached yet arrive slowly.
 """
+
 import os
 import sys
 from pathlib import Path
@@ -38,51 +39,71 @@ from gen_dsp_attn_bf16 import V
 from wave_asm import WaveAsm
 
 OUT, MT, S = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-POLLS = int(os.environ.get("QT_POLLS", "4000"))   # polls before a wave leaves its rows to the last one (1: test builds)
+POLLS = int(os.environ.get("QT_POLLS", "4000"))  # polls before a wave leaves its rows to the last one (1: test builds)
 NRB = MT // 16
-R2, B2 = NRB // 2, 4                         # blocks of 16 rows and of 16 columns a wave
-STR = 144                                    # LDS row: 128 bytes (64 K) + 16 of padding
-WB = 128 * STR                               # weight part of a stage
+R2, B2 = NRB // 2, 4  # blocks of 16 rows and of 16 columns a wave
+STR = 144  # LDS row: 128 bytes (64 K) + 16 of padding
+WB = 128 * STR  # weight part of a stage
 STG = WB + MT * STR
 RING = min(8, 327680 // STG)
-NHEAD, NQ, NSTU = 20, 16, 128                # heads, Q heads, stages over all of K
+NHEAD, NQ, NSTU = 20, 16, 128  # heads, Q heads, stages over all of K
 NSMAX = -(-NSTU // S)
-NWH = 4 * S                                  # waves a head
-NG = -(-(MT // 4) // NWH)                    # groups of 4 rows a wave has in the epilogue
-NSET = -(-NG // 8)                           # registers of 32 lanes for its rows
-assert MT % 32 == 0 and 128 <= MT <= 352 and NWH <= 48 and NSTU // S >= NSMAX - 1 and 4 <= RING < NSMAX - 3 and 2 <= NG <= 16
+NWH = 4 * S  # waves a head
+NG = -(-(MT // 4) // NWH)  # groups of 4 rows a wave has in the epilogue
+NSET = -(-NG // 8)  # registers of 32 lanes for its rows
+assert (
+    MT % 32 == 0
+    and 128 <= MT <= 352
+    and NWH <= 48
+    and NSTU // S >= NSMAX - 1
+    and 4 <= RING < NSMAX - 3
+    and 2 <= NG <= 16
+)
 
 # SGPRs
 S_X, S_W, S_PART, S_M, S_FULL, S_META, S_BT, S_MPR, S_QSC, S_QOUT = 2, 4, 6, 8, 9, 10, 12, 14, 15, 16
 S_KP, S_VP, S_KSC, S_VSC, S_QNW, S_KNW = 20, 22, 24, 26, 28, 30
-S_D0, S_D1 = 32, 40                          # TDM descriptor: 32..35, 40..47
+S_D0, S_D1 = 32, 40  # TDM descriptor: 32..35, 40..47
 S_HEAD, S_SLICE, S_WAVE, S_NST, S_TH = 36, 37, 38, 39, 48
 S_K0, S_SLOT, S_LEND, S_LEFT, S_CNT = 49, 50, 51, 52, 53
 T0, T1, T2, T3, T4, T5 = 54, 55, 56, 57, 58, 59
-S_PARTP, S_A, S_AD = 60, 62, 64              # partials of the wave, of the wave's first group; output address
+S_PARTP, S_A, S_AD = 60, 62, 64  # partials of the wave, of the wave's first group; output address
 S_ST, S_OLD, S_TODO = 66, 68, 70
-S_E, S_ROWB, S_RJ = 72, 73, 74               # wave of the head, first row of the tile, first row of the group
+S_E, S_ROWB, S_RJ = 72, 73, 74  # wave of the head, first row of the tile, first row of the group
 S_ABS, S_440, S_I440, S_XL, S_XH, S_E15, S_IDX, S_KVH = 75, 76, 77, 78, 79, 80, 81, 82
-S_SCP = 84                                   # address of a scale
-S_END, S_LN = 86, 87                         # end of the tile's rows; lane of the group's first row in V_PG, V_POS, V_PF
-S_POOL, S_SPOOL = 88, 90                     # the head's pool and scale pool
+S_SCP = 84  # address of a scale
+S_END, S_LN = 86, 87  # end of the tile's rows; lane of the group's first row in V_PG, V_POS, V_PF
+S_POOL, S_SPOOL = 88, 90  # the head's pool and scale pool
 
 # VGPRs
 V_L, V_R, V_H, V_BW, V_BX, V_ST, V_L16, V_L4, V_L2, V_Z, V_SG = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 V_AW, V_AX = [12, 13], [14, 15]
-V_PG, V_PF, V_POS = [16, 21], [17, 22], [18, 34]          # of the wave's rows, 4 lanes a group: page, position in f32, (position, slot)
-V_NW, V_FQ = 24, 28                          # norm weight and RoPE frequency of a column: 4 registers of 32 columns
-V_T = 36                                     # scratch 36..63
-BUF = 64                                     # 4 buffers of a half stage: 4 weight and R2 activation fragments
+V_PG, V_PF, V_POS = (
+    [16, 21],
+    [17, 22],
+    [18, 34],
+)  # of the wave's rows, 4 lanes a group: page, position in f32, (position, slot)
+V_NW, V_FQ = 24, 28  # norm weight and RoPE frequency of a column: 4 registers of 32 columns
+V_T = 36  # scratch 36..63
+BUF = 64  # 4 buffers of a half stage: 4 weight and R2 activation fragments
 NBUF = 8 * (B2 + R2)
-ACC = [i for i in range(BUF + 4 * NBUF, 1024, 8) if not 512 <= i < 576][:R2 * B2]     # clear of the address registers in g1250_alu_hazards.py
-PRT = 64                                     # epilogue, over the buffers: S * 16 a group, then the sums, 16 a group
+ACC = [i for i in range(BUF + 4 * NBUF, 1024, 8) if not 512 <= i < 576][
+    : R2 * B2
+]  # clear of the address registers in g1250_alu_hazards.py
+PRT = 64  # epilogue, over the buffers: S * 16 a group, then the sums, 16 a group
 assert PRT + 16 * S * NG <= 512 and ACC[-1] + 8 <= 1024 and len(ACC) == R2 * B2
 
 
-def WR(p, kh, b): return BUF + NBUF * (2 * p + kh) + 8 * b
-def XR(p, kh, r): return BUF + NBUF * (2 * p + kh) + 8 * (B2 + r)
-def AR(r, b): return ACC[B2 * r + b]
+def WR(p, kh, b):
+    return BUF + NBUF * (2 * p + kh) + 8 * b
+
+
+def XR(p, kh, r):
+    return BUF + NBUF * (2 * p + kh) + 8 * (B2 + r)
+
+
+def AR(r, b):
+    return ACC[B2 * r + b]
 
 
 a = WaveAsm()
@@ -97,12 +118,12 @@ s(f"G1250_S_LOAD_B64 {S_QOUT}, 0, 56")
 s(f"G1250_S_LOAD_B256 {S_KP}, 0, 64")
 s(f"G1250_S_LOAD_B128 {S_QNW}, 0, 96")
 s(f"G1250_S_LOAD_B64 {S_ST}, 0, 112")
-a.smov(T0, (2 ** 32 + S - 1) // S)
+a.smov(T0, (2**32 + S - 1) // S)
 # [tile][head][slice]
 s(f"G1250_S_MUL_HI_U32 {S_TH}, S_TTMP9, {T0}                 ; tile * 20 + head")
 s(f"G1250_S_MUL_I32 {T1}, {S_TH}, S_LIT32, {S}")
 s(f"R4_S_SUB_CO_U32 {S_SLICE}, S_TTMP9, {T1}                 ; K slice")
-a.smov(T2, (2 ** 32 + NHEAD - 1) // NHEAD)
+a.smov(T2, (2**32 + NHEAD - 1) // NHEAD)
 s(f"G1250_S_MUL_HI_U32 {S_ROWB}, {S_TH}, {T2}")
 s(f"G1250_S_MUL_I32 {T1}, {S_ROWB}, S_LIT32, {NHEAD}")
 s(f"R4_S_SUB_CO_U32 {S_HEAD}, {S_TH}, {T1}")
@@ -158,7 +179,7 @@ def tdm():
     s(f"G1250_S_ADD_NC_U64 {S_D0 + 2}, {S_D0 + 2}, S_LIT32, 128")
 
 
-a.sadd(S_LEND, S_D0 + 1, RING * STG)         # end of the ring for this wave's part
+a.sadd(S_LEND, S_D0 + 1, RING * STG)  # end of the ring for this wave's part
 
 
 def first_loads():
@@ -176,29 +197,87 @@ for r, n in ((V_L16, 4), (V_L4, 2), (V_L2, 1)):
     a.v2("R4_V_LSHLREV_B32_E32", r, f"R_IMM({n})", V_L)
 a.v1("R4_V_MOV_B32_E32", V_Z, "R_IMM(0)")
 a.v2("R4_V_XOR_B32_E32", V_SG, "R_IMM(1)", V_L)
-a.v2("R4_V_LSHLREV_B32_E32", V_SG, "R_IMM(31)", V_SG)                              # sign bit in the even lanes
+a.v2("R4_V_LSHLREV_B32_E32", V_SG, "R_IMM(31)", V_SG)  # sign bit in the even lanes
 a.smov(T0, STR)
 a.v3("G1250_V_MUL_LO_U32", V_BX, V(V_R), T0)
-a.v3("G1250_V_LSHL_ADD_U32", V_BX, V(V_H), "R_IMM(5)", V(V_BX))                    # r * 144 + half * 32
+a.v3("G1250_V_LSHL_ADD_U32", V_BX, V(V_H), "R_IMM(5)", V(V_BX))  # r * 144 + half * 32
 s(f"R4_S_AND_B32 {T1}, {S_WAVE}, R_IMM(1)")
 s(f"G1250_S_MUL_I32 {T1}, {T1}, S_LIT32, {64 * STR}")
-a.v2("R4_V_ADD_NC_U32_E32", V_BW, T1, V_BX)                                        # weights: the wave's 64 columns
+a.v2("R4_V_ADD_NC_U32_E32", V_BW, T1, V_BX)  # weights: the wave's 64 columns
 s(f"R4_S_LSHR_B32 {T1}, {S_WAVE}, R_IMM(1)")
 s(f"G1250_S_MUL_I32 {T1}, {T1}, S_LIT32, {MT // 2 * STR}")
 s(f"G1250_S_ADD_CO_I32 {T1}, {T1}, S_LIT32, {WB}")
-a.v2("R4_V_ADD_NC_U32_E32", V_BX, T1, V_BX)                                        # activations: its half of the rows
+a.v2("R4_V_ADD_NC_U32_E32", V_BX, T1, V_BX)  # activations: its half of the rows
 a.v2("R4_V_LSHLREV_B32_E32", V_ST, "R_IMM(12)", V_H)
-a.v3("G1250_V_LSHL_ADD_U32", V_ST, V(V_R), "R_IMM(4)", V(V_ST))                    # partial store: half * 8 rows + column * 16
+a.v3("G1250_V_LSHL_ADD_U32", V_ST, V(V_R), "R_IMM(4)", V(V_ST))  # partial store: half * 8 rows + column * 16
 for r, x in ((S_ABS, 0x7FFFFFFF), (S_440, 0x43DC0000), (S_I440, 0x3B14F209), (S_XL, 0x76543210), (S_XH, 0xFEDCBA98)):
     a.smov(r, x)
-FREQ = [0x3f800000, 0x3f4e4bad, 0x3f263de0, 0x3f05f6ee, 0x3ed7e89b, 0x3eadfd00, 0x3e8c3504, 0x3e61f836, 0x3e361888,
-        0x3e12bd91, 0x3dec7fd7, 0x3dbe94c7, 0x3d99940e, 0x3d778513, 0x3d47763f, 0x3d20bc1f, 0x3d0186e3, 0x3cd0c1a7,
-        0x3ca8398c, 0x3c879008, 0x3c5a7bf5, 0x3c301053, 0x3c0de12d, 0x3be4aa49, 0x3bb8449d, 0x3b947dae, 0x3b6f5211,
-        0x3b40dac6, 0x3b1b690c, 0x3afa78ee, 0x3ac9d761, 0x3aa2a6f9, 0x3a831270, 0x3a533f28, 0x3a2a3b42, 0x3a092e06,
-        0x39dd172a, 0x39b229fd, 0x398f9273, 0x39676491, 0x393a7759, 0x39164327, 0x38f22ce7, 0x38c327b7, 0x389d43a4,
-        0x387d75d3, 0x384c3fc4, 0x382497ae, 0x3804a2b5, 0x37d5c443, 0x37ac431d, 0x378ad0f2, 0x375fba55, 0x37344a0a,
-        0x371148e4, 0x36ea273c, 0x36bcb0c0, 0x36980e06, 0x3675106b, 0x36457bae, 0x361f23ec, 0x36003dec, 0x35ceaf80,
-        0x35a68e49]                          # f32(1e6^(-2 i / 128)), as in k_cb_qkv_rope_paged_kv_fp8_ergo
+FREQ = [
+    0x3F800000,
+    0x3F4E4BAD,
+    0x3F263DE0,
+    0x3F05F6EE,
+    0x3ED7E89B,
+    0x3EADFD00,
+    0x3E8C3504,
+    0x3E61F836,
+    0x3E361888,
+    0x3E12BD91,
+    0x3DEC7FD7,
+    0x3DBE94C7,
+    0x3D99940E,
+    0x3D778513,
+    0x3D47763F,
+    0x3D20BC1F,
+    0x3D0186E3,
+    0x3CD0C1A7,
+    0x3CA8398C,
+    0x3C879008,
+    0x3C5A7BF5,
+    0x3C301053,
+    0x3C0DE12D,
+    0x3BE4AA49,
+    0x3BB8449D,
+    0x3B947DAE,
+    0x3B6F5211,
+    0x3B40DAC6,
+    0x3B1B690C,
+    0x3AFA78EE,
+    0x3AC9D761,
+    0x3AA2A6F9,
+    0x3A831270,
+    0x3A533F28,
+    0x3A2A3B42,
+    0x3A092E06,
+    0x39DD172A,
+    0x39B229FD,
+    0x398F9273,
+    0x39676491,
+    0x393A7759,
+    0x39164327,
+    0x38F22CE7,
+    0x38C327B7,
+    0x389D43A4,
+    0x387D75D3,
+    0x384C3FC4,
+    0x382497AE,
+    0x3804A2B5,
+    0x37D5C443,
+    0x37AC431D,
+    0x378AD0F2,
+    0x375FBA55,
+    0x37344A0A,
+    0x371148E4,
+    0x36EA273C,
+    0x36BCB0C0,
+    0x36980E06,
+    0x3675106B,
+    0x36457BAE,
+    0x361F23EC,
+    0x36003DEC,
+    0x35CEAF80,
+    0x35A68E49,
+]  # f32(1e6^(-2 i / 128)), as in k_cb_qkv_rope_paged_kv_fp8_ergo
 assert len(FREQ) == 64
 
 
@@ -225,7 +304,7 @@ def rows_setup(P):
     s(f"R4_S_SUB_CO_U32 {T1}, {S_M}, R_IMM(1)")
     for i in range(NSET):
         a.v2("R4_V_ADD_NC_U32_E32", V_T + 2 + i, T0, V_T)
-        a.v2("G1250_V_MIN_U32_E32", V_T + 2 + i, T1, V_T + 2 + i)            # past the end: the last row (unused)
+        a.v2("G1250_V_MIN_U32_E32", V_T + 2 + i, T1, V_T + 2 + i)  # past the end: the last row (unused)
         a.v2("R4_V_LSHLREV_B32_E32", V_T + 2 + i, "R_IMM(3)", V_T + 2 + i)
         a.load(V_POS[i], V_T + 2 + i, S_META, 0, ("meta", i), n=2)
         a.sadd(T0, T0, 32 * NWH)
@@ -240,7 +319,7 @@ def rows_setup(P):
         a.v2("R4_V_ADD_NC_U32_E32", V_T + i, V(V_T + i), V_T + 2)
         a.v2("R4_V_LSHLREV_B32_E32", V_T + i, "R_IMM(2)", V_T + i)
         a.load(V_PG[i], V_T + i, S_BT, 0, ("pg",), n=1)
-    a.lq.clear()                             # waited for with the partials, before its first use
+    a.lq.clear()  # waited for with the partials, before its first use
     a.label(f".nopg_{P}")
 
 
@@ -254,8 +333,12 @@ s(f"R4_S_CMP_GE_U32 {S_HEAD}, R_IMM({NQ + 2})")
 s(f"G1250_S_CSELECT_B32 {T0}, R_IMM(1), {S_FULL}")
 s(f"R4_S_CMP_EQ_U32 {T0}, R_IMM(0)")
 a.br("R4_S_CBRANCH_SCC0 .norope")
-for i in range(64):                          # columns 2 i, 2 i + 1
-    a.valu(f"G1250_V_WRITELANE_B32 {V_FQ + (i >> 4)}, 255, R_IMM({2 * (i & 15)}), 128, 0, {FREQ[i]:#x}", [V_FQ + (i >> 4)], [])
+for i in range(64):  # columns 2 i, 2 i + 1
+    a.valu(
+        f"G1250_V_WRITELANE_B32 {V_FQ + (i >> 4)}, 255, R_IMM({2 * (i & 15)}), 128, 0, {FREQ[i]:#x}",
+        [V_FQ + (i >> 4)],
+        [],
+    )
 for g in range(4):
     dpp(MOV, V_FQ + g, V_FQ + g, None, 0xA0)
 a.label(".norope")
@@ -379,7 +462,9 @@ a.wr, a.last = {}, {}
 def atomic64(ret, vdata):
     """64-bit add to the head's word"""
     s("G1250_S_WAIT_ALU 0x0f9f")
-    s(f"G1250_ENC_VGLOBAL 0x43, {ret or 0}, {V_Z}, {vdata}, {S_ST}, 0, {DEV}{'|M_TH(1)' if ret else ''}   ; global_atomic_add_u64")
+    s(
+        f"G1250_ENC_VGLOBAL 0x43, {ret or 0}, {V_Z}, {vdata}, {S_ST}, 0, {DEV}{'|M_TH(1)' if ret else ''}   ; global_atomic_add_u64"
+    )
     s("G1250_S_WAIT_ALU 0xff83")
 
 
@@ -477,7 +562,7 @@ a.lq.clear()
 s(f"R4_S_MOV_B32 {T1}, {S_RJ}")
 for n in range(NG):
     s(f"R4_S_CMP_LT_U32 {T1}, {S_END}")
-    a.br("R4_S_CBRANCH_SCC0 .loaded" if n else "R4_S_CBRANCH_SCC0 .end")       # no group at all: done
+    a.br("R4_S_CBRANCH_SCC0 .loaded" if n else "R4_S_CBRANCH_SCC0 .end")  # no group at all: done
     for k in range(S):
         for g in range(4):
             a.load(PRT + 16 * (n * S + k) + 4 * g, V_L16, S_A, n * NWH * 2048 + k * MT * 512 + g * 512, ("part", n))
@@ -487,7 +572,7 @@ a.lq.clear()
 s("R4_S_WAIT_LOADCNT 0")
 a.va.clear()
 a.rd = {}
-for n in range(NG):                          # sums of group n -> PRT + 16 n: never over partials that are still to be read
+for n in range(NG):  # sums of group n -> PRT + 16 n: never over partials that are still to be read
     for i in range(0, 16, 2):
         q = [V(PRT + 16 * (n * S + k) + i) for k in range(S)]
         a.pk("G1250_V_PK_ADD_F32", PRT + 16 * n + i, q[1], q[0])
@@ -495,7 +580,10 @@ for n in range(NG):                          # sums of group n -> PRT + 16 n: ne
             a.pk("G1250_V_PK_ADD_F32", PRT + 16 * n + i, q[k], V(PRT + 16 * n + i))
 
 
-def X(g, k): return PRT + 4 * g + k          # columns 32 g .. of row k of the group
+def X(g, k):
+    return PRT + 4 * g + k  # columns 32 g .. of row k of the group
+
+
 def fold(op, t):
     """the lanes of v[t + k] folded into one value in every lane, k = 0..3; needs v[t + 4..7]"""
     for ctl in (0x00B1, 0x004E, 0x0164, 0x0168):
@@ -544,7 +632,7 @@ for g in range(4):
         a.v2("R4_V_MUL_F32_E32", X(g, k), V(X(g, k)), V_NW + g)
 s(f"R4_S_CMP_EQ_U32 {S_FULL}, R_IMM(0)")
 a.br("R4_S_CBRANCH_SCC0 .nr")
-for k in range(4):                           # column c: x cos -+ (its partner c ^ 1) sin
+for k in range(4):  # column c: x cos -+ (its partner c ^ 1) sin
     an, co, si, w = t + 8, t + 12, t + 16, t + 20
     s(f"R4_S_ADD_CO_U32 {T1}, {S_LN}, R_IMM({k})")
     a.rlane(T0, V_PF[0], T1)
@@ -611,8 +699,8 @@ for k in range(4):
     a.v2("R4_V_MUL_F32_E32", inv + k, S_440, inv + k)
 for k in range(4):
     a.cmp("R4_V_CMP_EQ_U32_E32", "R_IMM(0)", t + k)
-    a.v2("R4_V_CNDMASK_B32_E32", sc + k, V(sc + k), one)     # scale
-    a.v2("R4_V_CNDMASK_B32_E32", inv + k, V(inv + k), one)   # 1 / scale
+    a.v2("R4_V_CNDMASK_B32_E32", sc + k, V(sc + k), one)  # scale
+    a.v2("R4_V_CNDMASK_B32_E32", inv + k, V(inv + k), one)  # 1 / scale
 for g in range(4):
     for k in range(4):
         a.v2("R4_V_MUL_F32_E32", X(g, k), V(X(g, k)), inv + k)
@@ -620,7 +708,11 @@ for hi, p in ((0xD7690000, 0), (0xD7694000, 2)):
     for k in range(4):
         x, y = X(p, k), X(p + 1, k)
         a.bank(V(pk + k), V(x), V(y))
-        a.valu(f"dd 0x{hi | (pk + k):08x}, 0x{0x02000000 | ((256 + y) << 9) | (256 + x):08x}   ; v_cvt_pk_fp8_f32", [pk + k], [pk + k, x, y])
+        a.valu(
+            f"dd 0x{hi | (pk + k):08x}, 0x{0x02000000 | ((256 + y) << 9) | (256 + x):08x}   ; v_cvt_pk_fp8_f32",
+            [pk + k],
+            [pk + k, x, y],
+        )
 for k in range(4):
     a.v2("R4_V_LSHRREV_B32_E32", sh + k, "R_IMM(8)", pk + k)
 a.label(".kvst")
@@ -680,7 +772,7 @@ s(f"R4_S_CMP_LT_U32 {S_RJ}, {S_END}")
 a.br("R4_S_CBRANCH_SCC0 .end")
 for i in range(16 * (NG - 1)):
     a.v1("R4_V_MOV_B32_E32", PRT + i, V(PRT + 16 + i))
-if NSET > 1:                                 # after 8 groups: the second registers
+if NSET > 1:  # after 8 groups: the second registers
     s(f"R4_S_CMP_LT_U32 {S_LN}, R_IMM(32)")
     a.br("R4_S_CBRANCH_SCC1 .group")
     s(f"R4_S_MOV_B32 {S_LN}, R_IMM(0)")
@@ -698,7 +790,9 @@ s(f"dd 0x{0xBE801100 | (S_TODO << 16) | S_E:08x}   ; s_bitset0_b64")
 rows_setup("t")
 a.br("R4_S_BRANCH .rows")
 s("times 4096 dd 0xBF800000            ; instruction prefetch reads past s_endpgm")
-a.write(OUT, f"""; Copyright (C) 2026 Advanced Micro Devices, Inc.
+a.write(
+    OUT,
+    f"""; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 ; k_cb_qkv_tiles_m{MT}_s{S}_ergo.asm: QKV GEMM, q/k norm, RoPE and paged KV write in one dispatch, tiles of {MT} rows, {S} K slices.
 ; Generated: python3 gen/gen_qkv_tiles.py <this file> {MT} {S} (contract and method: see there).
@@ -707,5 +801,6 @@ bits 64
 %macro QT_V_FRACT_F32 2
     G1250_ENC_VOP1 0x20, %1, %2, 0
 %endmacro
-""")
+""",
+)
 print(f"rows {MT} slices {S}: ring {RING}, lds {RING * STG}, stages {NSMAX - 1}..{NSMAX}, {NG} groups of 4 rows a wave")

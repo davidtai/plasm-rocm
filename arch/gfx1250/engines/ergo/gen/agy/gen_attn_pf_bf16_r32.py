@@ -19,6 +19,7 @@ halves both per WMMA.  512 VGPRs (s_set_vgpr_msb): bank 0 = addresses, Q, K/V ri
 
 Usage: gen_attn_pf_bf16_r32.py <out_dir> <name>
 """
+
 import os
 import sys
 from pathlib import Path
@@ -27,10 +28,10 @@ OUT_DIR = Path(sys.argv[1])
 NAME = sys.argv[2]
 ABL = set(os.environ.get("ABL", "").split(","))  # timing ablations only (wrong results)
 
-BQ = int(os.environ.get("BQ", "16"))   # tokens a tile: 16 (prefill) or 8 (decode / verify tiles); 32 rows a wave
+BQ = int(os.environ.get("BQ", "16"))  # tokens a tile: 16 (prefill) or 8 (decode / verify tiles); 32 rows a wave
 NW = BQ * 8 // 32
 assert NW in (1, 2, 4, 8)
-PG_STEP = NW                           # this wave's pages of a 128-key tile: S_WAVE + k * NW
+PG_STEP = NW  # this wave's pages of a 128-key tile: S_WAVE + k * NW
 TN, HD, GQA, NKV = 128, 128, 8, 2
 NST = int(os.environ.get("NST", "3"))
 ROWS_WAVE = BQ * GQA // NW  # 32
@@ -46,18 +47,18 @@ TDM_DW0_PAD128_16 = 0x07100000
 # ---- VGPRs (absolute numbers; >= 256 is bank 1)
 V_LANE, V_ROW, V_HALF = 0, 1, 2
 V_KB0, V_VB0, V_KSB0, V_VSB0, V_ASYNC = 3, 4, 5, 6, 7
-Q_ = [16, 48]                   # Q bf16 of blocks a, b: 4 k-groups x 8 VGPRs (slot j of group w <-> d = 32 w + 16 half + j)
-V_F = [80, 84, 88, 92]          # fp8 staging ring
-V_B = [96, 104, 112, 120]       # bf16 fragment ring
-O_ = [128, 192]                 # O^T accumulators: 8 d-blocks x 8 VGPRs
-S_ = [256, 320]                 # S^T (f32, 8 key-blocks x 8 VGPRs); P_bf16 group w packed in place at S + 16 w
-V_KS = 384                      # ks / vs of 32 keys (16 VGPRs)
-TREE = [400, 408]               # 4-way rowmax / 8-way row-sum accumulators
+Q_ = [16, 48]  # Q bf16 of blocks a, b: 4 k-groups x 8 VGPRs (slot j of group w <-> d = 32 w + 16 half + j)
+V_F = [80, 84, 88, 92]  # fp8 staging ring
+V_B = [96, 104, 112, 120]  # bf16 fragment ring
+O_ = [128, 192]  # O^T accumulators: 8 d-blocks x 8 VGPRs
+S_ = [256, 320]  # S^T (f32, 8 key-blocks x 8 VGPRs); P_bf16 group w packed in place at S + 16 w
+V_KS = 384  # ks / vs of 32 keys (16 VGPRs)
+TREE = [400, 408]  # 4-way rowmax / 8-way row-sum accumulators
 V_QSC = 416
 V_M = [417, 418]
 V_L = [419, 420]
-SCR = [424, 428]                # 4 scratch a block; SCR+2 holds -m during the softmax
-V_QTMP = 128                    # prologue: f32 Q rows (64 VGPRs) staged in O_[0] (bank 0), re-zeroed after
+SCR = [424, 428]  # 4 scratch a block; SCR+2 holds -m during the softmax
+V_QTMP = 128  # prologue: f32 Q rows (64 VGPRs) staged in O_[0] (bank 0), re-zeroed after
 VGPRS = 432
 
 S_O, S_ML, S_Q, S_K = 4, 6, 8, 10
@@ -240,7 +241,7 @@ class DSQ:
             return
         i = self.q.index(tag)
         e(f"    R4_S_WAIT_DSCNT {len(self.q) - i - 1}")
-        self.q = self.q[i + 1:]
+        self.q = self.q[i + 1 :]
 
     def drain(self):
         if self.q:
@@ -313,7 +314,7 @@ def emit_kv_load(st, t_sgpr, pg):
     e(f"    R4_V_ADD_NC_U32_E32 11, {S_T0}, 7")
     e(WAIT_VA_VDST0)
     e("    G1250_ENC_VGLOBAL 0x60, 11, 12, 0, S_NULL, 0, 0")
-    e("    G1250_S_WAIT_XCNT 0")          # vm_vsrc does not cover the translation of v[12:13] (tools/gluon2plasm/xcnt_fix.py)
+    e("    G1250_S_WAIT_XCNT 0")  # vm_vsrc does not cover the translation of v[12:13] (tools/gluon2plasm/xcnt_fix.py)
     e(WAIT_VM_VSRC0)
 
 
@@ -423,7 +424,7 @@ def emit_qk(kb, ksb, tag):
             vmov_s(TREE[b] + i, S_NEG1E30)
 
     def kload(n):
-        j, w, kt = QK_STEPS[n]
+        j, w, kt = QK_STEPS[n]  # noqa: RUF059
         if "nods" not in ABL:
             ds_b128(V_F[n % 4], kb, kt * 16 * KV_STR + w * 32)
         DS.issue(("k", n))
@@ -767,10 +768,10 @@ e(f"    R4_S_MOV_B32     {S_D1 + 7}, R_IMM(0)")
 # lane address bases (bank 0)
 mode0()
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {KV_STR}")
-e(f"    R4_V_MUL_LO_U32 3, R_VSRC(1), {S_T0}")          # K: row (l & 15), byte 16 * half
+e(f"    R4_V_MUL_LO_U32 3, R_VSRC(1), {S_T0}")  # K: row (l & 15), byte 16 * half
 e("    R4_V_LSHLREV_B32_E32 11, R_IMM(4), 2")
 e("    R4_V_ADD_NC_U32_E32 3, R_VSRC(3), 11")
-e("    R4_V_AND_B32_E32 11, R_IMM(3), 0")                # V tr8: row (l & 3) + 4 bit3 + 8 half, byte 8 bit2
+e("    R4_V_AND_B32_E32 11, R_IMM(3), 0")  # V tr8: row (l & 3) + 4 bit3 + 8 half, byte 8 bit2
 e("    R4_V_LSHRREV_B32_E32 12, R_IMM(1), 0")
 e("    R4_V_AND_B32_E32 12, R_IMM(4), 12")
 e("    R4_V_OR_B32_E32  11, R_VSRC(11), 12")
@@ -783,12 +784,12 @@ e(f"    R4_V_MUL_LO_U32 11, R_VSRC(2), {S_T0}")
 e("    R4_V_ADD_NC_U32_E32 4, R_VSRC(4), 11")
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_V}")
 e(f"    R4_V_ADD_NC_U32_E32 4, {S_T0}, 4")
-e("    R4_V_LSHLREV_B32_E32 11, R_IMM(5), 2")           # ks/vs: 32 half
+e("    R4_V_LSHLREV_B32_E32 11, R_IMM(5), 2")  # ks/vs: 32 half
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_KS}")
 e(f"    R4_V_ADD_NC_U32_E32 5, {S_T0}, 11")
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_VS}")
 e(f"    R4_V_ADD_NC_U32_E32 6, {S_T0}, 11")
-e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_KS}")              # async ks/vs LDS destination
+e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_KS}")  # async ks/vs LDS destination
 e(f"    R4_S_MOV_B32_LIT {S_T1}, {OFF_VS}")
 e("    R4_V_CMP_EQ_U32_E32 R_IMM(0), 2")
 e(f"    R4_V_MOV_B32_E32 7, {S_T0}")
