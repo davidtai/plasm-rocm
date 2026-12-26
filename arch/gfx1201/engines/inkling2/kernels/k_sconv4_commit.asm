@@ -29,6 +29,16 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=state, s[6:7]=hist8, s8=k
     R4_S_WAIT_KMCNT      0
 
+    ; Guard against k == 0 (would underflow k-3) and clamp k <= 8 (hist8 stride = 8 floats)
+    R4_S_CMP_EQ_U32      8, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .k_nz
+    R4_S_ENDPGM
+.k_nz:
+    R4_S_CMP_LT_U32      8, R_IMM(9)
+    R4_S_CBRANCH_SCC1    .k_ok
+    R4_S_MOV_B32         8, R_IMM(8)
+.k_ok:
+
     ; Decompose tgid -> cs = tgid / 26, blk = tgid % 26
     ; 1/26 fixed-point: mul_hi(tgid, 0x4EC4EC4F) >> 3 (exact for tgid < 1248)
     R4_COLL_S_MUL_HI_U32_LIT 10, 2, 0x4EC4EC4F

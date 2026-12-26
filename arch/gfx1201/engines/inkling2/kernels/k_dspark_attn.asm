@@ -125,6 +125,8 @@ times (256 - 64) db 0
 
     R4_V_MUL_F32_E32     (_vt+3), R_VSRC(_val), (_vt+2)
     R4_V_RNDNE_F32_E32   (_vt+3), R_VSRC(_vt+3)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(_vt+3), (_vt+3)
+    R4_V_CNDMASK_B32_E32 (_vt+3), R_IMM(0), (_vt+3)
     R4_S_MOV_B32_LIT     (_st+2), 0x42FE0000
     R4_S_MOV_B32_LIT     (_st+3), 0xC2FE0000
     R4_V_MIN_NUM_F32_E32 (_vt+3), (_st+2), (_vt+3)
@@ -541,6 +543,9 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  89, 50, 89
     R4_S_ADD_CO_U32      51, 51, R_IMM(1)
     R4_S_CMP_LT_U32      51, R_IMM(6)
+    R4_S_CBRANCH_SCC0    .ds_nokpf
+    R4_S_ADD_CO_U32      52, 36, R_IMM(1)
+    R4_S_CMP_LT_U32      52, 37
     R4_S_CBRANCH_SCC0    .ds_nokpf
     R4_DS_LOAD_B128      52, 89, 0
     R4_DS_LOAD_B128      56, 89, 128

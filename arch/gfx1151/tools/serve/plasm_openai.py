@@ -326,40 +326,44 @@ class Engine:
         if not self.ready:
             raise RuntimeError("engine not ready")
         self.slot_sem.acquire()
-        if not self.ready:
-            self.slot_sem.release()
-            raise RuntimeError("engine not ready")
-        q = queue.Queue()
-        with self.map_lock:
-            rid = self.next_id
-            self.next_id = (self.next_id + 1) & 0xFFFFFFFF or 1
-            self.queues[rid] = q
-        if sampling and sampling["temperature"] > 0.0:
-            hdr = struct.pack(
-                "<IIIIffIfQ",
-                3,
-                rid,
-                len(ids),
-                max_new,
-                sampling["temperature"],
-                sampling["top_p"],
-                sampling["top_k"],
-                sampling["min_p"],
-                sampling["seed"],
-            )
-        else:
-            hdr = struct.pack("<IIII", 1, rid, len(ids), max_new)
-        frame = hdr + array.array("I", ids).tobytes()
+        rid = None
         try:
-            with self.stdin_lock:
-                self.p.stdin.write(frame)
-                self.p.stdin.flush()
-        except OSError:
+            if not self.ready:
+                raise RuntimeError("engine not ready")
+            q = queue.Queue()
             with self.map_lock:
-                self.queues.pop(rid, None)
+                rid = self.next_id
+                self.next_id = (self.next_id + 1) & 0xFFFFFFFF or 1
+                self.queues[rid] = q
+            if sampling and sampling["temperature"] > 0.0:
+                hdr = struct.pack(
+                    "<IIIIffIfQ",
+                    3,
+                    rid,
+                    len(ids),
+                    max_new,
+                    sampling["temperature"],
+                    sampling["top_p"],
+                    sampling["top_k"],
+                    sampling["min_p"],
+                    sampling["seed"],
+                )
+            else:
+                hdr = struct.pack("<IIII", 1, rid, len(ids), max_new)
+            frame = hdr + array.array("I", ids).tobytes()
+            try:
+                with self.stdin_lock:
+                    self.p.stdin.write(frame)
+                    self.p.stdin.flush()
+            except OSError as exc:
+                raise RuntimeError("engine stdin write failed") from exc
+            return rid, q
+        except BaseException:
+            if rid is not None:
+                with self.map_lock:
+                    self.queues.pop(rid, None)
             self.slot_sem.release()
-            raise RuntimeError("engine stdin write failed")
-        return rid, q
+            raise
 
     def cancel_cb(self, rid):
         with self.map_lock:
@@ -512,7 +516,9 @@ class App:
                 effort = body.get("reasoning_effort", "xhigh")
                 text = mgp.render_muse_chat(body.get("messages"), reasoning_effort=effort, bad_req_cls=BadRequest)
             elif self.arch == "inkling2":
-                effort = body.get("reasoning_effort")
+                if body.get("tools"):
+                    raise BadRequest("tools are not supported")
+                effort = ikp.resolve_inkling2_effort(body, bad_req_cls=BadRequest)
                 text = ikp.render_inkling2_chat(body.get("messages"), reasoning_effort=effort, bad_req_cls=BadRequest)
             else:
                 if body.get("tools"):
@@ -575,8 +581,9 @@ class App:
             or math.isnan(temp_raw)
             or math.isinf(temp_raw)
             or temp_raw < 0.0
+            or temp_raw > 3.4028234663852886e38
         ):
-            raise BadRequest("temperature must be a finite number >= 0")
+            raise BadRequest("temperature must be a finite float32 >= 0")
         temp = float(temp_raw)
 
         top_p_raw = body.get("top_p", 1.0)

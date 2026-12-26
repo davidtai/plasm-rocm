@@ -1202,6 +1202,9 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      51, 51, R_IMM(1)
     R4_S_CMP_LT_U32      51, R_IMM(6)
     R4_S_CBRANCH_SCC0    .fb_nokpf
+    R4_S_ADD_CO_U32      52, 36, R_IMM(1)
+    R4_S_CMP_GE_U32      37, 52
+    R4_S_CBRANCH_SCC0    .fb_nokpf
     R4_DS_LOAD_B128      52, 89, 0
     R4_DS_LOAD_B128      56, 89, 128
 .fb_nokpf:

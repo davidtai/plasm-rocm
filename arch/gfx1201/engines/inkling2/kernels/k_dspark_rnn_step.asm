@@ -13,9 +13,9 @@
 ;     state    = cand + gate * (state - cand)   (updated in-place)
 ;     markov   = tanh(joint[512..767])          -> Q8_1 markov_q8[wg]
 ;
-; Kernarg (72B):
+; Kernarg (80B):
 ;   +0x00: u64 markov_q8     (Q8_1[8], 320 B)
-;   +0x08: u64 state_f32     (F32[256], updated in-place)
+;   +0x08: u64 state_out_f32 (F32[256], written by WG wg=0..7)
 ;   +0x10: u64 prev_tok_ptr  (U32* GPU pointer to previous token id)
 ;   +0x18: u64 H_i_f32       (F32[2304], hidden state row i)
 ;   +0x20: u64 f_rnn_f32     (F32[2304])
@@ -24,6 +24,7 @@
 ;   +0x38: u64 joint_proj_b  (F32[768])
 ;   +0x40: u32 flags         (bit 0: reset_state, treats input state as 0)
 ;   +0x44: u32 reserved
+;   +0x48: u64 state_in_f32  (F32[256], read-only ping-pong input state)
 ; Launch: block_x = 256, grid_x = 8 * 256, lds_bytes = 20736
 ; ============================================================================
 bits 64
@@ -98,6 +99,8 @@ bits 64
 
     R4_V_MUL_F32_E32     (_vt+3), R_VSRC(_val), (_vt+2)
     R4_V_RNDNE_F32_E32   (_vt+3), R_VSRC(_vt+3)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(_vt+3), (_vt+3)
+    R4_V_CNDMASK_B32_E32 (_vt+3), R_IMM(0), (_vt+3)
     R4_S_MOV_B32_LIT     (_st+2), 0x42FE0000
     R4_S_MOV_B32_LIT     (_st+3), 0xC2FE0000
     R4_V_MIN_NUM_F32_E32 (_vt+3), (_st+2), (_vt+3)
@@ -147,13 +150,14 @@ bits 64
     R4_S_MOV_B32         S_EXEC_LO, (_st+4)
 %endmacro
 
-RDNA4_KERNEL_DESC 256, 72, 20736, 40, 0, 0x80
+RDNA4_KERNEL_DESC 256, 80, 20736, 40, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = wg (0..7)
-    R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=markov_q8, s[6:7]=state, s[8:9]=prev_ptr, s[10:11]=H_i
+    R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=markov_q8, s[6:7]=state_out, s[8:9]=prev_ptr, s[10:11]=H_i
     R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=f_rnn, s[14:15]=w1, s[16:17]=jproj, s[18:19]=jproj_b
     R4_S_LOAD_B32        20, 0, 64                  ; s20 = flags
+    R4_S_LOAD_B64        58, 0, 72                  ; s[58:59] = state_in (ping-pong buffer, avoids WG race)
     R4_S_WAIT_KMCNT      0
 
     R4_S_CMP_LT_U32      2, R_IMM(8)
@@ -161,9 +165,14 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 .wg_ok:
 
-    ; Load prev = *prev_tok_ptr -> s21; w1_row = markov_w1 + prev * 512 -> s[14:15]
+    ; Load prev = *prev_tok_ptr -> s21 (clamped < 200058); w1_row = markov_w1 + prev * 512 -> s[14:15]
     R4_S_LOAD_B32        21, 8, 0
     R4_S_WAIT_KMCNT      0
+    R4_S_MOV_B32_LIT     22, 200058
+    R4_S_CMP_LT_U32      21, 22
+    R4_S_CBRANCH_SCC1    .prev_ok
+    R4_S_MOV_B32         21, R_IMM(0)
+.prev_ok:
     R4_S_LSHL_B32        22, 21, R_IMM(9)
     R4_S_LSHR_B32        23, 21, R_IMM(23)
     R4_S_ADD_CO_U32      14, 14, 22
@@ -177,7 +186,7 @@ times (256 - 64) db 0
     R4_S_AND_B32         22, 20, R_IMM(1)           ; reset_state
     R4_S_CMP_EQ_U32      22, R_IMM(0)
     R4_S_CBRANCH_SCC0    .state_zeroed
-    R4_GLOBAL_LOAD_B32   3, 1, 6, 0                 ; state[tid]
+    R4_GLOBAL_LOAD_B32   3, 1, 58, 0                ; state_in[tid] (disjoint from state_out s[6:7])
 .state_zeroed:
     R4_GLOBAL_LOAD_U16   4, 2, 14, 0                ; markov_w1[prev, tid] (BF16)
     R4_S_WAIT_LOADCNT    0

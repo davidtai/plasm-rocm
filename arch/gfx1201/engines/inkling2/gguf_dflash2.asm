@@ -196,6 +196,10 @@ df2_fatal:
     syscall
 
 df2_skip_val:
+    xor ecx,ecx
+df2_skip_val_d:
+    cmp ecx,16
+    ja .bad
     cmp eax,8
     je .str
     cmp eax,9
@@ -205,33 +209,68 @@ df2_skip_val:
     lea rdx,[df2_meta_width]
     movzx eax,byte [rdx+rax]
     add rsi,rax
+    cmp rsi,[df2_file_end]
+    ja .bad
     ret
 .str:
+    lea rax,[rsi+8]
+    cmp rax,[df2_file_end]
+    ja .bad
     lodsq
+    mov rdx,[df2_file_end]
+    sub rdx,rsi
+    cmp rax,rdx
+    ja .bad
     add rsi,rax
     ret
 .arr:
-    mov eax,[rsi]
-    mov rcx,[rsi+4]
+    push rbx
+    push r12
+    push r13
+    lea rax,[rsi+12]
+    cmp rax,[df2_file_end]
+    ja .bad
+    mov ebx,[rsi]
+    mov r12,[rsi+4]
+    lea r13d,[ecx+1]
     add rsi,12
-    cmp eax,8
-    je .arr_str
-    cmp eax,12
+    cmp ebx,8
+    je .arr_loop
+    cmp ebx,9
+    je .arr_loop
+    cmp ebx,12
     ja .bad
     lea rdx,[df2_meta_width]
-    movzx eax,byte [rdx+rax]
-    imul rcx,rax
-    add rsi,rcx
+    movzx eax,byte [rdx+rbx]
+    mov rdx,[df2_file_end]
+    sub rdx,rsi
+    test eax,eax
+    jz .arr_done
+    push rax
+    mov rax,rdx
+    xor edx,edx
+    div qword [rsp]
+    pop rdx
+    cmp r12,rax
+    ja .bad
+    imul rdx,r12
+    add rsi,rdx
+    pop r13
+    pop r12
+    pop rbx
     ret
-.arr_str:
-    test rcx,rcx
-    jz .done
-.as_lp:
-    lodsq
-    add rsi,rax
-    dec rcx
-    jnz .as_lp
-.done:
+.arr_loop:
+    test r12,r12
+    jz .arr_done
+    mov eax,ebx
+    mov ecx,r13d
+    call df2_skip_val_d
+    dec r12
+    jmp .arr_loop
+.arr_done:
+    pop r13
+    pop r12
+    pop rbx
     ret
 .bad:
     mov rdi,0xDF01
@@ -326,6 +365,13 @@ df2_copy_raw_to_vram:
     call df2_find_req
     mov rbx,[rax+DF2GGTensor.offset]
     add rbx,[df2_data_base]
+    jc .bad_bounds
+    cmp rbx,[df2_file_end]
+    ja .bad_bounds
+    mov rdx,[df2_file_end]
+    sub rdx,rbx
+    cmp r12,rdx
+    ja .bad_bounds
     mov rdi,r12
     call df2_vram_bump
     mov rdi,rax
@@ -339,6 +385,9 @@ df2_copy_raw_to_vram:
     pop r12
     pop rbx
     ret
+.bad_bounds:
+    mov rdi,0xDF15
+    jmp df2_fatal
 
 ; df2_repack_bf16_to_q8_0(rdi = dst_vram, rsi = src_bf16, edx = M_rows, ecx = K_cols)
 ; Repacks M rows x K cols (K % 32 == 0) from BF16 to GGML Q8_0 (34 B per 32 elems).
@@ -508,6 +557,7 @@ df2_load_model:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     mov dword [g_df2_enabled],0
 
@@ -528,6 +578,8 @@ df2_load_model:
     test rax,rax
     js .close_miss
     mov r13,[df2_stat_buf+48]
+    cmp r13,24
+    jb .close_miss
 
     xor edi,edi
     mov rsi,r13
@@ -537,8 +589,8 @@ df2_load_model:
     xor r9d,r9d
     mov eax,SYS_mmap
     syscall
-    test rax,rax
-    js .close_miss
+    cmp rax,-4095
+    jae .close_miss
     mov [df2_file_base],rax
     add rax,r13
     mov [df2_file_end],rax
@@ -598,6 +650,8 @@ df2_load_model:
     mov dword [rbx+DF2GGTensor.n],1
     cmp eax,1
     jb .bad_hdr
+    cmp eax,4
+    ja .bad_hdr
     mov rdx,[rsi]
     mov [rbx+DF2GGTensor.k],edx
     add rsi,8
@@ -620,14 +674,19 @@ df2_load_model:
     jmp .t_lp
 .t_done:
 
+    test r14,r14
+    jz .bad_hdr
+    lea rcx,[r14-1]
+    test r14,rcx
+    jnz .bad_hdr
     mov rax,rsi
     sub rax,[df2_file_base]
-    mov rcx,r14
-    dec rcx
     add rax,rcx
     not rcx
     and rax,rcx
     add rax,[df2_file_base]
+    cmp rax,[df2_file_end]
+    ja .bad_hdr
     mov [df2_data_base],rax
 
     lea rdi,[df2_m_loading]
@@ -823,8 +882,8 @@ df2_load_model:
     xor r9d,r9d
     mov eax,SYS_mmap
     syscall
-    test rax,rax
-    js .df2_keep_mmap
+    cmp rax,-4095
+    jae .df2_keep_mmap
     mov r12,rax
     mov rdi,r12
     mov rsi,[g_df2_sel_prev_host]
@@ -857,6 +916,7 @@ df2_load_model:
 .not_found:
     xor eax,eax
 .ret:
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -876,6 +936,8 @@ df2_load_model:
 ; Math helpers for CPU selector walk (FP64 exp, softcap30, SplitMix64)
 ; ============================================================================
 df2_exp_f64_le0:
+    vucomisd xmm0,xmm0
+    jp .ez
     vminsd xmm0,xmm0,[df2_zero_f64]
     vucomisd xmm0,[df2_neg88]
     jb .ez
@@ -911,6 +973,8 @@ df2_exp_f64_le0:
 
 ; df2_softcap30_f32(xmm0 = raw_f32) -> xmm0 = 30.0f * tanh(raw / 30.0f)
 df2_softcap30_f32:
+    vucomiss xmm0,xmm0
+    jp .sc_nan
     vcvtss2sd xmm0,xmm0,xmm0
     vmulsd xmm0,xmm0,[df2_inv30_f64]
     vmovq rax,xmm0
@@ -931,6 +995,10 @@ df2_softcap30_f32:
     vmovq xmm0,rax
     vmulsd xmm0,xmm0,[df2_cap30_f64]
     vcvtsd2ss xmm0,xmm0,xmm0
+    ret
+.sc_nan:
+    mov eax,0xFF800000
+    vmovd xmm0,eax
     ret
 
 df2_splitmix64_u01:
@@ -1077,7 +1145,12 @@ df2_select_walk_sample:
 .pos_lp:
     mov eax,[df2_walk_n_steps]
     test eax,eax
-    jnz .pos_lim_ok
+    jnz .pos_lim_chk
+    mov eax,DF2_N_DRAFT
+    jmp .pos_lim_ok
+.pos_lim_chk:
+    cmp eax,DF2_N_DRAFT
+    jbe .pos_lim_ok
     mov eax,DF2_N_DRAFT
 .pos_lim_ok:
     cmp ebp,eax
@@ -1104,13 +1177,21 @@ df2_select_walk_sample:
     cmp dword [rbx + 8],1       ; top_k == 1
     je .do_greedy
 
-    ; Copy 16 (score, k_idx, cid) into sort buffers
+    ; Copy 16 (score, k_idx, cid) into sort buffers (sanitizing NaN -> -Inf)
     mov r9,rbp
     shl r9,6
     lea rsi,[r13 + r9]          ; &cand[p, 0]
     xor ecx,ecx
+    mov r8d,0xFF800000
 .cp_s:
+    vmovss xmm0,[df2_scores_f32 + rcx*4]
+    vucomiss xmm0,xmm0
     mov eax,[df2_scores_f32 + rcx*4]
+    jp .cp_s_nan
+    jmp .cp_s_st
+.cp_s_nan:
+    mov eax,r8d
+.cp_s_st:
     mov [df2_sort_vals + rcx*4],eax
     mov [df2_sort_kidx + rcx*4],ecx
     mov eax,[rsi + rcx*4]
@@ -1280,15 +1361,26 @@ df2_select_walk_sample:
     jmp .next_pos
 
 .do_greedy:
+    mov r9,rbp
+    shl r9,6
+    lea rsi,[r13 + r9]
     vmovss xmm7,[df2_neg_inf_f32]
     xor r11d,r11d               ; best_k
+    mov r10d,0xFFFFFFFF         ; best_cid (lowest cid breaks equal ties, matching sort)
     xor ecx,ecx
 .gd_lp:
     vmovss xmm0,[df2_scores_f32 + rcx*4]
+    mov eax,[rsi + rcx*4]
     vucomiss xmm0,xmm7
-    jbe .gd_nb
+    ja .gd_take
+    jb .gd_nb
+    jp .gd_nb
+    cmp eax,r10d
+    jae .gd_nb
+.gd_take:
     vmovss xmm7,xmm0,xmm0
     mov r11d,ecx
+    mov r10d,eax
 .gd_nb:
     inc ecx
     cmp ecx,DF2_SEL_TOPK
@@ -1304,7 +1396,9 @@ df2_select_walk_sample:
     vcvtss2sd xmm0,xmm0,[df2_scores_f32 + rcx*4]
     vsubsd xmm0,xmm0,xmm6
     push rcx
+    sub rsp,8
     call df2_exp_f64_le0
+    add rsp,8
     pop rcx
     vaddsd xmm8,xmm8,xmm0
     inc ecx

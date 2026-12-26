@@ -233,6 +233,8 @@
 
     v_mul_f32_e32 v63, v57, v62
     v_rndne_f32_e32 v63, v63
+    v_cmp_eq_f32_e32 vcc_lo, v63, v63
+    v_cndmask_b32_e32 v63, 0, v63, vcc_lo
     s_mov_b32 s40, 0x42FE0000
     s_mov_b32 s41, 0xC2FE0000
     v_min_f32_e32 v63, s40, v63

@@ -2940,11 +2940,19 @@ dspark_draft_block:
     lea rdx,[rdx + ARENA_DS_META + rax]
 
 .mk_rnn:
+    ; Ping-pong 2x1 KiB state buffers inside DRAFT_DS_RNN_STATE to avoid cross-WG read/write race
     ALLOC_KA r9
     lea rax,[r15 + DRAFT_DS_MARKOV_Q8]
     mov [r9+0x00],rax
-    lea rax,[r15 + DRAFT_DS_RNN_STATE]
-    mov [r9+0x08],rax
+    mov eax,ebx
+    and eax,1
+    shl eax,10
+    lea r10,[r15 + DRAFT_DS_RNN_STATE]
+    lea r11,[r10 + rax]
+    mov [r9+0x08],r11
+    xor eax,1024
+    lea r11,[r10 + rax]
+    mov [r9+0x48],r11
     mov [r9+0x10],rdx
     lea eax,[ebx + 1]
     imul rax,rax,IK_D_MODEL * 4

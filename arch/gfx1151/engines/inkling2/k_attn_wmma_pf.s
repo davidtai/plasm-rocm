@@ -402,6 +402,8 @@
 
     v_mul_f32_e32 v83, \val_v, v82
     v_rndne_f32_e32 v83, v83
+    v_cmp_eq_f32_e32 vcc_lo, v83, v83
+    v_cndmask_b32_e32 v83, 0, v83, vcc_lo
     s_mov_b32 s42, 0x42FE0000
     s_mov_b32 s43, 0xC2FE0000
     v_min_f32_e32 v83, s42, v83

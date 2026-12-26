@@ -189,6 +189,8 @@ ds_mmap_ro:
     test rax, rax
     js .close_fail
     mov r13, [ds_stat_buf + 48]
+    cmp r13, 24
+    jb .close_fail
 
     xor edi, edi
     mov rsi, r13
@@ -203,8 +205,8 @@ ds_mmap_ro:
     mov eax, SYS_close
     syscall
     pop rax
-    test rax, rax
-    js .fail
+    cmp rax, -4095
+    jae .fail
     mov rdx, r13
     pop r13
     pop r12
@@ -263,8 +265,14 @@ ds_alloc_vram_contig:
     pop rbx
     ret
 
-; ds_skip_val(rsi = ptr, eax = type) -> rax = 0 on ok, -1 on bad type
+; ds_skip_val(rsi = ptr, eax = type) -> rax = 0 on ok, -1 on bad type/bounds
 ds_skip_val:
+    xor ecx, ecx
+ds_skip_val_d:
+    cmp ecx, 16
+    ja .bad
+    mov r8, [ds_file_base]
+    add r8, [ds_file_size]
     cmp eax, 8
     je .str
     cmp eax, 9
@@ -274,18 +282,32 @@ ds_skip_val:
     lea rdx, [ds_meta_width]
     movzx eax, byte [rdx + rax]
     add rsi, rax
+    cmp rsi, r8
+    ja .bad
     xor eax, eax
     ret
 .str:
+    lea rax, [rsi + 8]
+    cmp rax, r8
+    ja .bad
     lodsq
+    mov rdx, r8
+    sub rdx, rsi
+    cmp rax, rdx
+    ja .bad
     add rsi, rax
     xor eax, eax
     ret
 .arr:
     push rbx
     push r12
+    push r13
+    lea rax, [rsi + 12]
+    cmp rax, r8
+    ja .arr_bad
     mov ebx, [rsi]
     mov r12, [rsi + 4]
+    lea r13d, [ecx + 1]
     add rsi, 12
     cmp ebx, 8
     je .arr_lp
@@ -295,9 +317,21 @@ ds_skip_val:
     ja .arr_bad
     lea rdx, [ds_meta_width]
     movzx eax, byte [rdx + rbx]
-    imul rax, r12
-    add rsi, rax
+    mov rdx, r8
+    sub rdx, rsi
+    test eax, eax
+    jz .arr_ok
+    push rax
+    mov rax, rdx
+    xor edx, edx
+    div qword [rsp]
+    pop rdx
+    cmp r12, rax
+    ja .arr_bad
+    imul rdx, r12
+    add rsi, rdx
     xor eax, eax
+    pop r13
     pop r12
     pop rbx
     ret
@@ -305,17 +339,20 @@ ds_skip_val:
     test r12, r12
     jz .arr_ok
     mov eax, ebx
-    call ds_skip_val
+    mov ecx, r13d
+    call ds_skip_val_d
     test eax, eax
     jnz .arr_bad
     dec r12
     jmp .arr_lp
 .arr_ok:
     xor eax, eax
+    pop r13
     pop r12
     pop rbx
     ret
 .arr_bad:
+    pop r13
     pop r12
     pop rbx
 .bad:
@@ -406,6 +443,14 @@ ds_append_tensor:
     jz .fail
     mov rsi, [rax + DSGGTensor.offset]
     add rsi, [ds_data_base]
+    jc .fail
+    mov rdx, [ds_file_base]
+    add rdx, [ds_file_size]
+    cmp rsi, rdx
+    ja .fail
+    sub rdx, rsi
+    cmp r12, rdx
+    ja .fail
 
     mov rdi, [ds_vram_cursor]
     lea rbx, [rdi + r12]
@@ -526,6 +571,7 @@ dspark_load_model:
     push r13
     push r14
     push r15
+    sub rsp, 8
 
     mov dword [g_ds_enabled], 0
     mov qword [ds_file_base], 0
@@ -591,6 +637,8 @@ dspark_load_model:
     mov dword [rbx + DSGGTensor.n], 1
     cmp eax, 1
     jb .fail
+    cmp eax, 4
+    ja .fail
     mov rdx, [rsi]
     mov [rbx + DSGGTensor.k], edx
     add rsi, 8
@@ -613,13 +661,18 @@ dspark_load_model:
     jmp .t_lp
 .t_done:
 
+    test r14, r14
+    jz .fail
+    lea rcx, [r14 - 1]
+    test r14, rcx
+    jnz .fail
     mov rax, rsi
     sub rax, [ds_file_base]
-    mov rcx, r14
-    dec rcx
     add rax, rcx
     not rcx
     and rax, rcx
+    cmp rax, [ds_file_size]
+    ja .fail
     add rax, [ds_file_base]
     mov [ds_data_base], rax
 
@@ -960,6 +1013,7 @@ dspark_load_model:
     call kfd_print_str
 
     mov eax, 1
+    add rsp, 8
     pop r15
     pop r14
     pop r13
@@ -979,6 +1033,7 @@ dspark_load_model:
 .fail_ret:
     mov dword [g_ds_enabled], 0
     xor eax, eax
+    add rsp, 8
     pop r15
     pop r14
     pop r13

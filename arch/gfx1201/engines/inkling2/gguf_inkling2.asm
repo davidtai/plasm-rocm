@@ -193,8 +193,8 @@ mmap_ro_file:
     xor r9d,r9d
     mov eax,SYS_mmap
     syscall
-    test rax,rax
-    js .err
+    cmp rax,-4095
+    jae .err
     push rax
     mov edi,r12d
     mov eax,SYS_close
@@ -250,6 +250,10 @@ alloc_vram_contig:
 
 ; gg_skip_val(rsi = ptr, eax = type) -> rsi advanced
 gg_skip_val:
+    xor ecx,ecx
+gg_skip_val_d:
+    cmp ecx,16
+    ja .bad
     cmp eax,8                   ; string
     je .str
     cmp eax,9                   ; array
@@ -259,16 +263,30 @@ gg_skip_val:
     lea rdx,[meta_width]
     movzx eax,byte [rdx+rax]
     add rsi,rax
+    cmp rsi,[file_end]
+    ja .bad
     ret
 .str:
+    lea rax,[rsi+8]
+    cmp rax,[file_end]
+    ja .bad
     lodsq
+    mov rdx,[file_end]
+    sub rdx,rsi
+    cmp rax,rdx
+    ja .bad
     add rsi,rax
     ret
 .arr:
     push rbx
     push r12
+    push r13
+    lea rax,[rsi+12]
+    cmp rax,[file_end]
+    ja .bad
     mov ebx,[rsi]               ; elem_type
     mov r12,[rsi+4]             ; count
+    lea r13d,[ecx+1]            ; depth + 1
     add rsi,12
     cmp ebx,8
     je .arr_loop
@@ -278,8 +296,20 @@ gg_skip_val:
     ja .bad
     lea rdx,[meta_width]
     movzx eax,byte [rdx+rbx]
-    imul rax,r12
-    add rsi,rax
+    mov rdx,[file_end]
+    sub rdx,rsi
+    test eax,eax
+    jz .arr_done
+    push rax
+    mov rax,rdx
+    xor edx,edx
+    div qword [rsp]
+    pop rdx
+    cmp r12,rax
+    ja .bad
+    imul rdx,r12
+    add rsi,rdx
+    pop r13
     pop r12
     pop rbx
     ret
@@ -287,10 +317,12 @@ gg_skip_val:
     test r12,r12
     jz .arr_done
     mov eax,ebx
-    call gg_skip_val
+    mov ecx,r13d
+    call gg_skip_val_d
     dec r12
     jmp .arr_loop
 .arr_done:
+    pop r13
     pop r12
     pop rbx
     ret
@@ -392,6 +424,13 @@ vram_append_tensor:
     call gg_find_tensor_req
     mov rsi,[rax+GGTensor.offset]
     add rsi,[data_base]
+    jc .oom
+    cmp rsi,[file_end]
+    ja .oom
+    mov rdx,[file_end]
+    sub rdx,rsi
+    cmp r12,rdx
+    ja .oom
 
     mov rdi,[vram_cursor]
     lea rbx,[rdi+r12]
@@ -440,8 +479,11 @@ inkling2_load_model:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     call mmap_ro_file
+    cmp rdx,24
+    jb .bad_hdr
     mov [file_base],rax
     lea rcx,[rax+rdx]
     mov [file_end],rcx
@@ -501,6 +543,8 @@ inkling2_load_model:
     mov dword [rbx+GGTensor.n],1
     cmp eax,1
     jb .bad_hdr
+    cmp eax,4
+    ja .bad_hdr
     mov rdx,[rsi]
     mov [rbx+GGTensor.k],edx
     add rsi,8
@@ -523,15 +567,21 @@ inkling2_load_model:
     jmp .t_lp
 .t_done:
 
+    ; Validate alignment is a non-zero power of two
+    test r14,r14
+    jz .bad_hdr
+    lea rcx,[r14-1]
+    test r14,rcx
+    jnz .bad_hdr
     ; data_base = align_up(rsi - file_base, align) + file_base
     mov rax,rsi
     sub rax,[file_base]
-    mov rcx,r14
-    dec rcx
     add rax,rcx
     not rcx
     and rax,rcx
     add rax,[file_base]
+    cmp rax,[file_end]
+    ja .bad_hdr
     mov [data_base],rax
 
     ; Keep token_embd.weight and token_embd_norm.weight host pointers
@@ -991,6 +1041,7 @@ inkling2_load_model:
     call kfd_print_str
 
     xor eax,eax
+    add rsp,8
     pop r15
     pop r14
     pop r13

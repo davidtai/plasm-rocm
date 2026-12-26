@@ -221,9 +221,7 @@ times (256 - 64) db 0
     ; Deterministic tie-break: take other if (v8 > v1) || (v8 == v1 && v9 < v2)
     R4_V_CMP_GT_F32_E32  R_VSRC(8), 1
     R4_S_MOV_B32         51, S_VCC_LO
-    R4_V_SUB_F32_E32     12, R_VSRC(8), 1
-    R4_V_AND_B32_E32     12, 31, 12
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 12
+    R4_V_CMP_EQ_F32_E32  R_VSRC(8), 1
     R4_S_MOV_B32         55, S_VCC_LO
     R4_V_CMP_LT_U32_E32  R_VSRC(9), 2
     R4_S_AND_B32         55, 55, S_VCC_LO
@@ -517,9 +515,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  7, R_IMM(1), 2
     R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 7
 
-    R4_V_SUB_F32_E32     14, 65, 5
-    R4_V_AND_B32_E32     14, 31, 14
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 14
+    R4_V_CMP_EQ_F32_E32  65, 5
     R4_V_ADD_NC_U32_E32  7, R_IMM(1), 3
     R4_V_CNDMASK_B32_E32 3, R_VSRC(3), 7
 
@@ -806,9 +802,7 @@ times (256 - 64) db 0
 .tp_f_nogt:
     R4_S_MOV_B32         S_EXEC_LO, 51
 
-    R4_V_SUB_F32_E32     14, 33, 5
-    R4_V_AND_B32_E32     14, 31, 14
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 14
+    R4_V_CMP_EQ_F32_E32  33, 5
     R4_V_ADD_NC_U32_E32  7, R_IMM(1), 3
     R4_V_CNDMASK_B32_E32 3, R_VSRC(3), 7
 
@@ -989,9 +983,7 @@ times (256 - 64) db 0
 .p3a_nogt:
     R4_S_MOV_B32         S_EXEC_LO, 51
 
-    R4_V_SUB_F32_E32     14, 33, 5
-    R4_V_AND_B32_E32     14, 31, 14
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 14
+    R4_V_CMP_EQ_F32_E32  33, 5
     R4_V_ADD_NC_U32_E32  7, R_IMM(1), 2
     R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 7
 
@@ -1093,7 +1085,14 @@ times (256 - 64) db 0
     R4_V_CMP_LT_F32_E32  R_VSRC(7), 8               ; u_target < tot_w_gt?
     R4_S_CBRANCH_VCCNZ   .mode_gt
     R4_S_CMP_EQ_U32      34, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .mode_gt                   ; no eq tokens -> clamp into gt
+    R4_S_CBRANCH_SCC0    .mode_eq
+    ; No eq tokens (s34 == 0) and u_target >= tot_w_gt due to FP32 sum-order ULP drift:
+    ; clamp u_target to prev_f32(tot_w_gt) so the last non-empty gt thread always matches.
+    R4_S_CMP_EQ_U32      42, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .mode_gt
+    R4_S_SUB_CO_U32      39, 42, R_IMM(1)
+    R4_S_BRANCH          .mode_gt
+.mode_eq:
     R4_S_MOV_B32         43, R_IMM(1)
     R4_V_SUB_F32_E32     7, R_VSRC(7), 8            ; u_target - tot_w_gt
     R4_V_MAX_NUM_F32_E32 7, R_IMM(0), 7
@@ -1218,9 +1217,7 @@ times (256 - 64) db 0
     ; Branch 2: val == tau_cut && off_eq < eq_quota
     R4_S_CMP_EQ_U32      34, R_IMM(0)
     R4_S_CBRANCH_SCC1    .p3b_next
-    R4_V_SUB_F32_E32     14, 33, 5
-    R4_V_AND_B32_E32     14, 31, 14
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 14
+    R4_V_CMP_EQ_F32_E32  33, 5
     R4_S_MOV_B32         55, S_VCC_LO
     R4_V_CMP_GT_U32_E32  34, 2                      ; eq_quota > off_eq
     R4_S_AND_B32         S_VCC_LO, 55, S_VCC_LO

@@ -144,6 +144,7 @@ ik_splitmix64_seed:
     jmp ik_splitmix64_mix
 
 ik_splitmix64_u01:
+    sub rsp,8
     mov rax,[rdi]
     mov rcx,0x9E3779B97F4A7C15
     add rax,rcx
@@ -153,9 +154,12 @@ ik_splitmix64_u01:
     shr rax,11
     cvtsi2sd xmm0,rax
     mulsd xmm0,[ik_inv_2p53]
+    add rsp,8
     ret
 
 ik_exp_f64_le0:
+    ucomisd xmm0,xmm0
+    jp .ez
     minsd xmm0,[ik_zero_f64]
     ucomisd xmm0,[ik_neg88]
     jb .ez
@@ -228,10 +232,18 @@ ik_sample_cand:
     cmp dword [r12 + SampParams.top_k],1
     je .ret_greedy_rng
 
-    ; Copy vals, ids, and original indices into scratch
+    ; Copy vals (sanitizing NaN -> -Inf so sort stays strictly ordered), ids, and orig indices
     xor ecx,ecx
+    mov r8d,0xFF800000
 .cp_lp:
+    movss xmm0,[rdi + rcx*4]
+    ucomiss xmm0,xmm0
     mov eax,[rdi + rcx*4]
+    jp .cp_nan
+    jmp .cp_st
+.cp_nan:
+    mov eax,r8d
+.cp_st:
     mov [ik_sv_vals + rcx*4],eax
     mov eax,[rsi + rcx*4]
     mov [ik_sv_ids + rcx*4],eax
@@ -477,6 +489,7 @@ ik_spec_accept_one:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     mov r12,rdi                 ; IKSpecPos*
     mov r13,[r12 + IKSpecPos.target_meta]
@@ -503,6 +516,8 @@ ik_spec_accept_one:
     mov ecx,[r12 + IKSpecPos.n_q]
     test rsi,rsi
     jz .qd_one
+    test rdx,rdx
+    jz .qd_one
     call ik_lookup_q
     movsd xmm6,xmm0
     jmp .qd_ready
@@ -517,11 +532,12 @@ ik_spec_accept_one:
     lea rdi,[r14 + SampParams.rng_state]
     call ik_splitmix64_u01
 
-    ; Accept iff q_draft > 0 && u * q_draft < p_draft
+    ; Accept iff q_draft > 0 && u * q_draft < p_draft (NaN always rejects via jp)
     ucomisd xmm6,[ik_zero_f64]
     jbe .reject
     mulsd xmm0,xmm6             ; u * q_draft
     ucomisd xmm0,xmm7
+    jp .reject
     jae .reject
 
     mov eax,ebp
@@ -585,10 +601,13 @@ ik_spec_accept_one:
     ; Inverse-CDF draw: head residual vs exact GPU full-vocab tail fallback
     lea rdi,[r14 + SampParams.rng_state]
     push r9
+    sub rsp,8
     call ik_splitmix64_u01
+    add rsp,8
     pop r9
     mulsd xmm0,xmm10            ; target = u2 * Z_tot
-    ucomisd xmm0,xmm8           ; target >= Z_head_res -> tail branch
+    ucomisd xmm0,xmm8           ; target >= Z_head_res or NaN -> tail branch
+    jp .rej_fallback
     jae .rej_fallback
     xorpd xmm5,xmm5
     xor ebx,ebx
@@ -620,6 +639,7 @@ ik_spec_accept_one:
     mov edx,1
 
 .done:
+    add rsp,8
     pop r15
     pop r14
     pop r13
@@ -641,6 +661,7 @@ ik_spec_verify_block:
     push r13
     push r14
     push r15
+    sub rsp,8
 
     mov r12,rdi                 ; IKSpecBlock*
     mov r13d,[r12 + IKSpecBlock.n_draft]
@@ -737,6 +758,10 @@ ik_spec_verify_block:
     mov ecx,[r15 + SampRowMeta.cand_count]
     test ecx,ecx
     jz .bonus_gpu
+    cmp ecx,IK_SAMP_MAX_CAND
+    jbe .bc_ok
+    mov ecx,IK_SAMP_MAX_CAND
+.bc_ok:
     cmp dword [r15 + SampRowMeta.kept_total],IK_SAMP_MAX_CAND
     ja .bonus_gpu
     mov r8,[r12 + IKSpecBlock.target_probs]
@@ -769,7 +794,9 @@ ik_spec_verify_block:
     push rcx
     push r8
     push r9
+    sub rsp,8
     call ik_splitmix64_u01
+    add rsp,8
     pop r9
     pop r8
     pop rcx
@@ -805,6 +832,7 @@ ik_spec_verify_block:
     lea eax,[r13d + 1]
 
 .done:
+    add rsp,8
     pop r15
     pop r14
     pop r13

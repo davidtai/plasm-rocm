@@ -51,8 +51,11 @@
     R4_V_CNDMASK_B32_E32 (_vt+2), R_IMM(0), (_vt+2)
 
     ; q_f = clamp(rndne(val * inv_d), -127, 127) -> _vt+3; q_i -> _vt+5
+    ; Guard NaN before v_min_num_f32 (min_num(127.0, NaN) == +127.0 on RDNA4).
     R4_V_MUL_F32_E32     (_vt+3), R_VSRC(_val), (_vt+2)
     R4_V_RNDNE_F32_E32   (_vt+3), R_VSRC(_vt+3)
+    R4_V_CMP_EQ_F32_E32  R_VSRC(_vt+3), (_vt+3)
+    R4_V_CNDMASK_B32_E32 (_vt+3), R_IMM(0), (_vt+3)
     R4_S_MOV_B32_LIT     (_st+2), 0x42FE0000
     R4_S_MOV_B32_LIT     (_st+3), 0xC2FE0000
     R4_V_MIN_NUM_F32_E32 (_vt+3), (_st+2), (_vt+3)
