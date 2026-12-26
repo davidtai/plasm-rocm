@@ -107,6 +107,40 @@ def saturated(requests, ids, saved, reference):
     assert replies[warm].spec == reference.spec, (replies[warm].spec, reference.spec)
 
 
+def cached_prefill_order(requests, chunk):
+    long_ids = [87] * (chunk + 1)
+    short_ids = [51, 52, 53, 54, 55, 56]
+    long_ref = requests.run(long_ids, 0, 8)
+    short_ref = requests.run(short_ids, 0, 8)
+    requests.forget()
+
+    # The solo references used three prefill ticks. On tick four the long
+    # prompt has one uncached token, so it should finish prefill first.
+    warm = requests.rid + 1
+    cold = warm + 1
+    stream = requests.client.proc.stdin
+    start = time.monotonic()
+    stream.write(struct.pack("<4I", 1, warm, len(long_ids), 8))
+    stream.write(struct.pack(f"<{len(long_ids) - 1}I", *long_ids[:-1]))
+    # Finish the long ADD and submit its cold peer in one atomic pipe write.
+    cold_add = struct.pack("<4I", 1, cold, len(short_ids), 8) + struct.pack(f"<{len(short_ids)}I", *short_ids)
+    stream.write(struct.pack("<I", long_ids[-1]) + cold_add)
+    replies = requests.receive([warm, cold], start)
+    assert replies[warm].cached == chunk and replies[cold].cached == 0
+    assert long_ref.tokens and replies[warm].tokens == long_ref.tokens
+    assert short_ref.tokens and replies[cold].tokens == short_ref.tokens
+    assert replies[warm].ttft < replies[cold].ttft, "cache hit queued behind more uncached tokens"
+    print(
+        f"Cached scheduling: {len(long_ids)} tokens ({chunk} cached) {replies[warm].ttft:.6f}s, "
+        f"{len(short_ids)} cold {replies[cold].ttft:.6f}s, "
+        f"{len(long_ref.tokens) + len(short_ref.tokens)} greedy tokens matched",
+        flush=True,
+    )
+    requests.client.send_cancel(warm)
+    requests.rid = cold
+    requests.forget()
+
+
 def parity(requests, ids, chunk, tail):
     def boundary(n):
         return (n - tail) // chunk * chunk
@@ -270,6 +304,8 @@ def main():
         assert client.max_slots >= 2
         tail = 2048 if args.dflash2 else 1
         assert len(ids) + 2 * args.chunk + 48 <= client.max_ctx
+        if not args.dflash2:
+            cached_prefill_order(requests, args.chunk)
         chunk_seconds = parity(requests, ids, args.chunk, tail)
         lifecycle(requests, args.chunk, tail, chunk_seconds)
     finally:

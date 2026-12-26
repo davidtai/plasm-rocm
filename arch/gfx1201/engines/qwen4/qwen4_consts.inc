@@ -158,7 +158,7 @@ struc CBSlot
     .df_valid:      resd 1      ; +0x60 1 if DFlash2 KV ring is in sync with this solo slot
     .df_steps:      resd 1      ; +0x64 DFlash2 verify steps completed for this request
     .df_accepts:    resd 1      ; +0x68 accepted draft tokens across DFlash2 verify steps
-    .df_pad:        resd 1      ; +0x6C
+    .pf_started:    resd 1      ; +0x6C first tick has restored or zeroed home_state_va
     .temp:          resd 1      ; +0x70 f32 sampling temperature (0.0 = greedy fast path)
     .top_p:         resd 1      ; +0x74 f32 nucleus probability cutoff (0 < top_p <= 1.0)
     .top_k:         resd 1      ; +0x78 u32 top-k cutoff (0 = full top-512)
