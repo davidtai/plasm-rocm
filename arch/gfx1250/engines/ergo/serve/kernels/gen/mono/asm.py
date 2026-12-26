@@ -9,6 +9,7 @@ Instructions are written in LLVM syntax (`a.i("v_add_f32_e32 v5, v1, v2")`); llv
                    over forward branches too; back edges are checked
   EXEC             exec_() puts s_wait_xcnt 0 between a global memory instruction and a change of EXEC
 VALU <-> memory waits (s_wait_alu) are NOT its job: build.py runs g1250_hazard_fix.py over the finished file."""
+
 import re
 import subprocess
 
@@ -50,6 +51,7 @@ class V(int):
 
 class S(V):
     """block of n SGPRs"""
+
     P = "s"
 
     def __new__(cls, r, n=1):
@@ -66,20 +68,20 @@ def inline(x):
     return str(x) if -16 <= x <= 64 else f"0x{x & 0xFFFFFFFF:x}"
 
 
-STORE_MAX, STORE_LOOP = 60, 32        # at most so many global stores open; bound at every label
+STORE_MAX, STORE_LOOP = 60, 32  # at most so many global stores open; bound at every label
 
 
 class Asm:
     def __init__(self):
-        self.out = []                # ('i', llvm text) | ('t', nasm text)
-        self.slot, self.wm = 0, []   # VALU slots; recent WMMAs (slot, D, A | B | C)
-        self.nstore = 0                          # upper bound of the open global stores
-        self.q = {"load": {}, "ds": {}}          # tag -> loads issued after it
-        self.cnt = {"load": 0, "ds": 0}          # outstanding operations, at most
+        self.out = []  # ('i', llvm text) | ('t', nasm text)
+        self.slot, self.wm = 0, []  # VALU slots; recent WMMAs (slot, D, A | B | C)
+        self.nstore = 0  # upper bound of the open global stores
+        self.q = {"load": {}, "ds": {}}  # tag -> loads issued after it
+        self.cnt = {"load": 0, "ds": 0}  # outstanding operations, at most
         self.snap, self.lab = {}, {}
         self.xdirty = False
-        self.src = {"g": set(), "ds": set()}     # VGPRs that global / LDS instructions may still have to read
-        self.log, self.at = [], {}               # (place, queue, VGPRs a load writes); label -> place
+        self.src = {"g": set(), "ds": set()}  # VGPRs that global / LDS instructions may still have to read
+        self.log, self.at = [], {}  # (place, queue, VGPRs a load writes); label -> place
         self.nlab = 0
         self.site = 0
 
@@ -101,7 +103,9 @@ class Asm:
     # ---- VALU and WMMA spacing
     def _valu(self, text, mn):
         ops = text.split(None, 1)[1].split(",") if " " in text else []
-        regs = lambda s: {r for m in RX_V.finditer(s) for r in (range(int(m[1]), int(m[2]) + 1) if m[1] else (int(m[3]),))}
+        regs = lambda s: {
+            r for m in RX_V.finditer(s) for r in (range(int(m[1]), int(m[2]) + 1) if m[1] else (int(m[3]),))
+        }
         dst = regs(ops[0]) if ops else set()
         src = regs(",".join(ops[1:]))
         wmma = mn.startswith("v_wmma")
@@ -109,7 +113,7 @@ class Asm:
         need = 0
         for sl, d0, r0 in self.wm:
             if wmma:
-                lim = 5 if d0 & ab else (4 if d0 & (src - ab) and not (d0 == dst) else 0)
+                lim = 5 if d0 & ab else (4 if d0 & (src - ab) and not (d0 == dst) else 0)  # noqa: SIM201
                 lim = max(lim, 4 if r0 & dst and d0 != dst else 0)
             else:
                 lim = 4 if (d0 & (src | dst)) or (r0 & dst) else 0
@@ -173,21 +177,23 @@ class Asm:
         """cond: '', 'scc0', 'scc1', 'vccz', 'vccnz', 'execz', 'execnz'"""
         self._settle()
         for k in ("load", "ds"):
-            if (target, k) in self.lab:                      # back edge
+            if (target, k) in self.lab:  # back edge
                 at = self.lab[(target, k)]
                 for tag, age in self.q[k].items():
-                    if tag is not None and (tag not in at or at[tag] > age):     # None: stores, nobody can ask for them
-                        raise AssertionError(f"back edge to {target}: {k} '{tag}' is still open (age {age}, at the label {at.get(tag)}); wait for it or declare it in label()")
+                    if tag is not None and (tag not in at or at[tag] > age):  # None: stores, nobody can ask for them
+                        raise AssertionError(
+                            f"back edge to {target}: {k} '{tag}' is still open (age {age}, at the label {at.get(tag)}); wait for it or declare it in label()"
+                        )
             else:
                 self.snap.setdefault((target, k), []).append((dict(self.q[k]), self.cnt[k]))
         if (target, "store") in self.lab:
-            if self.nstore > self.lab[(target, "store")]:        # stores of a loop must not pile up over its rounds
+            if self.nstore > self.lab[(target, "store")]:  # stores of a loop must not pile up over its rounds
                 self.nstore = self.lab[(target, "store")]
                 self.i(f"s_wait_storecnt {self.nstore}")
         else:
             self.snap.setdefault((target, "store"), []).append(self.nstore)
         if any(at > self.at.get(target, 1 << 30) and w & self.src["ds" if k == "g" else "g"] for at, k, w in self.log):
-            self.vsrc()                                      # the next round loads over a register a store of this one may still read
+            self.vsrc()  # the next round loads over a register a store of this one may still read
         for k in ("g", "ds"):
             self.snap.setdefault((target, "src" + k), []).append(set(self.src[k]))
         self.t(f"    {'R4_S_BRANCH' if not cond else 'R4_S_CBRANCH_' + cond.upper()} {target}")
@@ -232,7 +238,7 @@ class Asm:
     def store(self, va, v, sb, off=0, scope="DEV"):
         assert v.n in (1, 2, 4) and -(1 << 23) <= off < 1 << 23
         self._cross("g", (va, v))
-        if self.nstore >= STORE_MAX:                             # the counter of open stores ends at 63; the drains need it to be right
+        if self.nstore >= STORE_MAX:  # the counter of open stores ends at 63; the drains need it to be right
             self.nstore = STORE_MAX - 12
             self.i(f"s_wait_storecnt {self.nstore}")
         self.nstore += 1
@@ -256,7 +262,9 @@ class Asm:
         """LDS atomic: op 'add_u32', 'sub_u32', 'or_b64', ..; rtn: VGPR that takes the old value"""
         self._issue("ds", "rtn" if rtn is not None else None)
         self._cross("ds", (va, v), rtn)
-        self.i(f"ds_{op.replace('_', '_rtn_', 1) if rtn is not None else op} {f'{rtn}, ' if rtn is not None else ''}{va}, {v} offset:{off}")
+        self.i(
+            f"ds_{op.replace('_', '_rtn_', 1) if rtn is not None else op} {f'{rtn}, ' if rtn is not None else ''}{va}, {v} offset:{off}"
+        )
 
     def need(self, tag):
         """wait until the last global load with this tag has landed"""
@@ -324,15 +332,21 @@ class Asm:
 
     def wmma_mx(self, acc, w, x, ws, xs, row1=False, first=False):
         """FP4 w (8 VGPRs) x FP8 x (16 VGPRs) with E8M0 scales ws, xs (one VGPR each), 16x16x128; row1: w scale of the odd block of 16"""
-        self.i(f"v_wmma_scale_f32_16x16x128_f8f6f4 {acc}, {w}, {x}, {0 if first else acc}, {ws}, {xs} matrix_a_fmt:MATRIX_FMT_FP4"
-               + (" matrix_a_scale:MATRIX_SCALE_ROW1" if row1 else ""))
+        self.i(
+            f"v_wmma_scale_f32_16x16x128_f8f6f4 {acc}, {w}, {x}, {0 if first else acc}, {ws}, {xs} matrix_a_fmt:MATRIX_FMT_FP4"
+            + (" matrix_a_scale:MATRIX_SCALE_ROW1" if row1 else "")
+        )
 
     # ---- output
     def encode(self):
         """-> NASM lines"""
         texts = list(dict.fromkeys(x for k, x in self.out if k == "i"))
-        r = subprocess.run([LLVM_MC, "--triple=amdgcn-amd-amdhsa", "--mcpu=gfx1250", "-show-encoding"], input="\n".join(texts) + "\n",
-                           capture_output=True, text=True)
+        r = subprocess.run(  # noqa: PLW1510
+            [LLVM_MC, "--triple=amdgcn-amd-amdhsa", "--mcpu=gfx1250", "-show-encoding"],
+            input="\n".join(texts) + "\n",
+            capture_output=True,
+            text=True,
+        )
         errs = [e for e in r.stderr.split("\n") if "error" in e]
         if errs:
             raise SystemExit("\n".join(f"{e}\n    {texts[int(e.split(':')[1]) - 1]}" for e in errs[:20]))
@@ -341,8 +355,10 @@ class Asm:
         tab = {}
         for t, e in zip(texts, enc):
             b = bytes(int(x, 16) for x in e.split(","))
-            w = [f"0x{int.from_bytes(b[k:k + 4], 'little'):08X}" for k in range(0, len(b), 4)]
-            tab[t] = ["dd " + ", ".join(w[k:k + 2]) for k in range(0, len(w), 2)]      # g1250_hazard_fix.py wants at most 8 bytes a line
+            w = [f"0x{int.from_bytes(b[k : k + 4], 'little'):08X}" for k in range(0, len(b), 4)]
+            tab[t] = [
+                "dd " + ", ".join(w[k : k + 2]) for k in range(0, len(w), 2)
+            ]  # g1250_hazard_fix.py wants at most 8 bytes a line
         o = []
         for k, x in self.out:
             if k == "i":

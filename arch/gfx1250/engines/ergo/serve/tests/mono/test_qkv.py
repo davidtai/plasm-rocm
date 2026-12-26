@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """P1 (qkv) alone on the CPU emulator: QPP against numpy; free registers and LDS hold NaNs before it starts, rows >= M of x_bf16 are NaN.
@@ -6,6 +5,7 @@
   test_qkv.py WORKDIR [--M 1,7,8,15,16] [--flag readback] [--seq 5] [--flags 2] [--no-poison] [--waitcheck]
 
 build() is used by test_heads.py and test_merge.py, too."""
+
 import argparse
 import os
 import sys
@@ -14,14 +14,14 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../kernels/gen")]
-import ref  # noqa: E402
-import spec  # noqa: E402
-from mono import build as B  # noqa: E402
-from mono import lds as L  # noqa: E402
-from mono import phase as P  # noqa: E402
-from mono import regs as R  # noqa: E402
+import ref
+import spec
+from mono import build as B
+from mono import lds as L
+from mono import phase as P
+from mono import regs as R
 
-NAN = 0x7FC17FC1                                                   # NaN as F32 and as two BF16
+NAN = 0x7FC17FC1  # NaN as F32 and as two BF16
 
 
 def poison(a, sy, rf):
@@ -40,7 +40,7 @@ def poison(a, sy, rf):
     for o in range(0, n, 512):
         a.ds_store(va, v, o)
     rf.free(va, v)
-    sy.arrive("PXCNT")                                              # free in images without PX
+    sy.arrive("PXCNT")  # free in images without PX
     sy.await_all("PXCNT", 0xFFF)
     a.i(f"s_mov_b32 {R.T[0]}, 0x{NAN:x}")
     a.i(f"v_mov_b32_e32 {va}, 0x{NAN:x}")
@@ -48,7 +48,7 @@ def poison(a, sy, rf):
 
 def build(phases, out, flag="readback", bad=True, nodrain=()):
     """image of mono.build with poison() in front of the first phase"""
-    b = B.Build(P.Cfg(phases, flag, frozenset(nodrain)))           # finds the phase objects
+    b = B.Build(P.Cfg(phases, flag, frozenset(nodrain)))  # finds the phase objects
     first = b.phases[0]
     run = type(first).run
     if bad:
@@ -96,7 +96,7 @@ def main():
         m = spec.Mono(f"{A.work}/M{M}_{A.flag}", M=M, seq=A.seq, flags=A.flags)
         x = ref.bf(rng.standard_normal((M, ref.H), np.float32))
         m.put("x_bf16", x, nan=True)
-        m.weights(dict(wqkv=W))
+        m.weights(dict(wqkv=W))  # noqa: C408
         r = m.run(img, phases=(1, 1), dump=["QPP"])
         got, want = r.get("QPP"), ref.p1_qkv(x, W)
         ok &= spec.check(f"P1 M={M} {A.flag}: Q", got[:16], want[:16], abs_=2e-5)

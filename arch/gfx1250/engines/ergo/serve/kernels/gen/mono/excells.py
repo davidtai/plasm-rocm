@@ -7,6 +7,7 @@ Cell (line i, loader k) = 32 outputs x 512 K of the i-th active expert (ascendin
   +8192       the E8M0 scales of the 32 outputs: [4 K tiles of 128][32 outputs][4 B], as stored; one TDM of 512 B
 The scales travel with the codes (DESIGN.md lets the C waves load them ahead): one landing flag covers both, and no wave needs a ring of preloaded
 scale registers. A line is 68 KiB a CU, 1.02 us of HBM at 17 TB/s."""
+
 from . import lds as L
 from . import regs as R
 from .asm import S, inline
@@ -14,7 +15,7 @@ from .sync import Op
 from .sync import miss as MISS
 
 CODES, SCALES, LAST = 4096, 8192, (8188, 8192 + 508)
-YDONE = L.AMASK + 8                              # LDS word (0 at entry): experts whose Y of this CU is complete in YR; written by P12, read by P13
+YDONE = L.AMASK + 8  # LDS word (0 at entry): experts whose Y of this CU is complete in YR; written by P12, read by P13
 
 
 class Expert:
@@ -38,7 +39,7 @@ class Expert:
             for r, f in terms.items():
                 a.smul(R.T[0], {"n": R.N, "h": R.H, "c": R.C, "k": R.W}[r], f)
                 a.add64(p, p, R.T[0])
-        if next(k for k in b.kinds if isinstance(k, Expert)) is self:             # the list exists as soon as the ids are known
+        if next(k for k in b.kinds if isinstance(k, Expert)) is self:  # the list exists as soon as the ids are known
             b.land()
             sy.spin(L.CNT["T8CNT"], 8, 0xF10)
             a.ds_load(R.VS.sub(0, 2), R.VZERO, L.AMASK, "amask")
@@ -60,6 +61,7 @@ class Expert:
                 a.i(f"s_lshl_b32 {t}, {e}, {log}")
                 a.add64(at, p, t)
                 b.tdm(at, dd, off)
+
         b.step(self, i, issue, 1, 2, LAST)
         a.sadd(i, i, 1)
         a.i(f"s_cmp_lt_u32 {i}, {R.NEX}")
@@ -68,8 +70,15 @@ class Expert:
         rf.free(*ptr, *d, left, i, e)
 
 
-W1 = Expert("W1", "exp_up_w", "exp_up_s", 65536, dict(n=16 * 65536, k=2 * 65536, h=4096), dict(n=8 * 8192, k=8192, h=512))
-W2 = Expert("W2", "exp_dn_w", "exp_dn_s", 32768, dict(c=2 * 32768, k=4096), dict(c=4096, k=512))
+W1 = Expert(
+    "W1",
+    "exp_up_w",
+    "exp_up_s",
+    65536,
+    dict(n=16 * 65536, k=2 * 65536, h=4096),  # noqa: C408
+    dict(n=8 * 8192, k=8192, h=512),  # noqa: C408
+)
+W2 = Expert("W2", "exp_dn_w", "exp_dn_s", 32768, dict(c=2 * 32768, k=4096), dict(c=4096, k=512))  # noqa: C408
 
 
 def next_expert(a, e, left):
@@ -127,16 +136,21 @@ def settle(a, sy, ops, tag, site):
             while mine:
                 n = 3 - len(acc)
                 src, mine = mine[:n] + acc, mine[n:]
-                a.i(f"v_max3_u32 {t[j]}, {', '.join(src)}" if len(src) == 3 else f"v_max_u32_e32 {t[j]}, {src[0]}, {src[-1]}")
+                a.i(
+                    f"v_max3_u32 {t[j]}, {', '.join(src)}"
+                    if len(src) == 3
+                    else f"v_max_u32_e32 {t[j]}, {src[0]}, {src[-1]}"
+                )
                 acc = [str(t[j])]
         if k == 4:
             a.i(f"v_max3_u32 {t[0]}, {t[0]}, {t[1]}, {t[2]}")
             a.i(f"v_max_u32_e32 {t[0]}, {t[0]}, {t[3]}")
         a.i(f"v_cmp_eq_u32_e32 vcc_lo, -1, {t[0]}")
         a.i("s_cmp_eq_u32 vcc_lo, 0")
+
     a.need(tag)
     sy._begin(site)
-    a.smov(MISS, -1)                                                      # error record: which ones is not known
+    a.smov(MISS, -1)  # error record: which ones is not known
     a.label(top)
     missing([r for o in ops for r in o.v])
     a.br("scc1", done)
@@ -171,7 +185,23 @@ def weights(a, sy, cell, va, vs, w, ws, half, tiles):
 def products(a, y, w, x, ws, xs, n, t):
     """both output blocks x K tile t; w: 16 registers of the tile"""
     for blk in range(2):
-        a.wmma_mx(y.sub(8 * blk, 8), w.sub(16 * n + 8 * blk, 8), x.sub(16 * t, 16), ws[t], xs[t], row1=blk == 1, first=t == 0)
+        a.wmma_mx(
+            y.sub(8 * blk, 8), w.sub(16 * n + 8 * blk, 8), x.sub(16 * t, 16), ws[t], xs[t], row1=blk == 1, first=t == 0
+        )
 
 
-__all__ = ["CODES", "Expert", "Op", "Rows", "SCALES", "W1", "W2", "YDONE", "inline", "next_expert", "products", "settle", "weights"]
+__all__ = [
+    "CODES",
+    "SCALES",
+    "W1",
+    "W2",
+    "YDONE",
+    "Expert",
+    "Op",
+    "Rows",
+    "inline",
+    "next_expert",
+    "products",
+    "settle",
+    "weights",
+]

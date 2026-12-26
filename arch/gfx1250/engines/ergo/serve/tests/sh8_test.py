@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
@@ -22,6 +21,7 @@ time: up then down back to back, --nw weight pairs in turn (more than the MALL h
 
 One GPU. --prefix is put before the krun command (GPU selection, locks). Exit status 1 on a mismatch.
 """
+
 import argparse
 import json
 import os
@@ -71,7 +71,7 @@ def dec8(c):
     """E4M3 codes -> f32"""
     t = np.arange(256)
     e, m = (t >> 3) & 15, t & 7
-    v = np.where(e == 0, m * 2.0 ** -9, (1 + m / 8) * 2.0 ** (e - 7.0))
+    v = np.where(e == 0, m * 2.0**-9, (1 + m / 8) * 2.0 ** (e - 7.0))
     return np.where(t & 128, -v, v).astype(np.float32)[c]
 
 
@@ -83,7 +83,7 @@ def mx(v):
     q = b * np.ldexp(np.float32(1), 127 - s.astype(np.int32))[..., None]
     m = np.abs(q)
     ex = np.maximum(np.frexp(m)[1] - 1, -6)
-    i = np.rint(np.ldexp(m, 3 - ex)).astype(np.int32)       # 8 .. 16 (normal), 0 .. 8
+    i = np.rint(np.ldexp(m, 3 - ex)).astype(np.int32)  # 8 .. 16 (normal), 0 .. 8
     c = np.where(i < 8, i, ((ex + 7) << 3) + i - 8) | (np.signbit(q) << 7)
     return c.astype(np.uint8).reshape(v.shape), s
 
@@ -103,8 +103,8 @@ def krun(lines, tag):
     p = wd / f"{tag}.txt"
     p.write_text("\n".join(lines) + "\n")
     for _ in range(20):
-        r = subprocess.run(shlex.split(a.prefix) + [a.krun, str(p)], capture_output=True, text=True)
-        if r.returncode != 75:                              # 75: the lock wrapper did not get the GPU
+        r = subprocess.run(shlex.split(a.prefix) + [a.krun, str(p)], capture_output=True, text=True)  # noqa: PLW1510
+        if r.returncode != 75:  # 75: the lock wrapper did not get the GPU
             break
     if r.returncode:
         sys.exit(f"krun exit {r.returncode}\n{r.stdout[-1500:]}\n{r.stderr[-1500:]}")
@@ -112,8 +112,13 @@ def krun(lines, tag):
 
 
 def head(k, block, grid, lds, kargs, cluster=1):
-    return ([f"cluster {cluster}"] if a.cluster > 1 else []) + [f"kernel {a.build}/{k}.bin", f"block {block}", f"grid {grid}", f"lds {lds}",
-                                                                f"kargs {kargs}"]
+    return ([f"cluster {cluster}"] if a.cluster > 1 else []) + [
+        f"kernel {a.build}/{k}.bin",
+        f"block {block}",
+        f"grid {grid}",
+        f"lds {lds}",
+        f"kargs {kargs}",
+    ]
 
 
 def conv(c, s, src):
@@ -122,35 +127,64 @@ def conv(c, s, src):
 
 def sh8(k, n, y, ys, x, xs, w, ws):
     return head(f"k_cb_sh8_{k}_ergo", 128, -(-n // 256) * 256, 319488, 72, a.cluster) + [
-        f"arg 0 ptr {y}", f"arg 8 ptr {ys}" if ys else "arg 8 null", f"arg 16 ptr {x}", f"arg 24 ptr {xs}", f"arg 32 ptr {w}",
-        f"arg 40 ptr {ws}", "arg 48 ptr part", f"arg 56 ptr cnt{k}", f"arg 64 u32 {n}"]
+        f"arg 0 ptr {y}",
+        f"arg 8 ptr {ys}" if ys else "arg 8 null",
+        f"arg 16 ptr {x}",
+        f"arg 24 ptr {xs}",
+        f"arg 32 ptr {w}",
+        f"arg 40 ptr {ws}",
+        "arg 48 ptr part",
+        f"arg 56 ptr cnt{k}",
+        f"arg 64 u32 {n}",
+    ]
 
 
 def sh16(k, n, y, x, w):
     return head(f"k_cb_sh16_{k}_ergo", 128, -(-n // 256) * 256, 221184, 72, a.cluster) + [
-        f"arg 0 ptr {y}", "arg 8 null", f"arg 16 ptr {x}", "arg 24 null", f"arg 32 ptr {w}", "arg 40 null", "arg 48 ptr part",
-        f"arg 56 ptr cnt{k}", f"arg 64 u32 {n}"]
+        f"arg 0 ptr {y}",
+        "arg 8 null",
+        f"arg 16 ptr {x}",
+        "arg 24 null",
+        f"arg 32 ptr {w}",
+        "arg 40 null",
+        "arg 48 ptr part",
+        f"arg 56 ptr cnt{k}",
+        f"arg 64 u32 {n}",
+    ]
 
 
 def cur(k, n, y, x, w):
     """the BF16 image ergo_dense_sel.inc picks (sites L0UP, L0DN)"""
     t = "l0up_e1" if k == "up" else "l0dn_e0"
-    nm, bm, nt, sk, lds = (("m32_n128_k128_b4_w4_s4_wn2", 32, 64, 4, 174048) if n <= 32 else
-                           ("m64_n64_k64_b8_w4_s2_wn2", 64, 128, 2, 147424) if n <= 64 else
-                           ("m128_n128_k64_b6_w4_s2", 128, 64, 2, 221152) if n <= 256 else
-                           ("m128_n128_k64_b6_w4_s1", 128, 64, 1, 221152))
-    return head(f"k_cb_dense_{t}_{nm}_ergo", 128, -(-n // bm) * nt * sk, lds, 96) + [
-        f"arg 0 ptr {y}", f"arg 8 ptr {x}", f"arg 16 ptr {w}"] + [f"arg {o} ptr {y}" for o in (24, 32, 40, 48)] + [
-        "arg 56 ptr part", "arg 64 ptr gcnt", f"arg 72 u32 {n}", f"arg 76 u32 {n}", "arg 80 null", "arg 88 null"]
+    nm, bm, nt, sk, lds = (
+        ("m32_n128_k128_b4_w4_s4_wn2", 32, 64, 4, 174048)
+        if n <= 32
+        else ("m64_n64_k64_b8_w4_s2_wn2", 64, 128, 2, 147424)
+        if n <= 64
+        else ("m128_n128_k64_b6_w4_s2", 128, 64, 2, 221152)
+        if n <= 256
+        else ("m128_n128_k64_b6_w4_s1", 128, 64, 1, 221152)
+    )
+    return (
+        head(f"k_cb_dense_{t}_{nm}_ergo", 128, -(-n // bm) * nt * sk, lds, 96)
+        + [f"arg 0 ptr {y}", f"arg 8 ptr {x}", f"arg 16 ptr {w}"]
+        + [f"arg {o} ptr {y}" for o in (24, 32, 40, 48)]
+        + ["arg 56 ptr part", "arg 64 ptr gcnt", f"arg 72 u32 {n}", f"arg 76 u32 {n}", "arg 80 null", "arg 88 null"]
+    )
 
 
 def quant(n):
-    return head("k_cb_quant_mxfp8_bf16_ergo", 256, n, 0, 32) + ["arg 0 ptr xq", "arg 8 ptr xs", "arg 16 ptr x", f"arg 24 u32 {n}",
-                                                               "arg 28 u32 0"]
+    return head("k_cb_quant_mxfp8_bf16_ergo", 256, n, 0, 32) + [
+        "arg 0 ptr xq",
+        "arg 8 ptr xs",
+        "arg 16 ptr x",
+        f"arg 24 u32 {n}",
+        "arg 28 u32 0",
+    ]
 
 
 def tensor(name):
-    ix = json.load(open(Path(a.model) / "model.safetensors.index.json"))["weight_map"]
+    ix = json.load(open(Path(a.model) / "model.safetensors.index.json"))["weight_map"]  # noqa: SIM115
     with open(Path(a.model) / ix[name], "rb") as f:
         h = struct.unpack("<Q", f.read(8))[0]
         o = json.loads(f.read(h))[name]
@@ -158,15 +192,20 @@ def tensor(name):
         return np.fromfile(f, np.uint16, H * H, offset=o["data_offsets"][0]).reshape(H, H)
 
 
-SCR = [f"buf part {max(640, NMAX // 8) << 20} zero", "buf cntup 32768 zero", "buf cntdn 32768 zero", "buf gcnt 65536 zero"]
+SCR = [
+    f"buf part {max(640, NMAX // 8) << 20} zero",
+    "buf cntup 32768 zero",
+    "buf cntdn 32768 zero",
+    "buf gcnt 65536 zero",
+]
 
 
 def sqnr(got, ref):
-    return 10 * np.log10((ref ** 2).sum() / ((got - ref) ** 2).sum())
+    return 10 * np.log10((ref**2).sum() / ((got - ref) ** 2).sum())
 
 
-OUT = ("h", "hs", "y") * F8 + ("p", "q") * F16             # output buffers: MXFP8 up, its scales, down; BF16 up, down
-TOL = {8: 2.0 ** -14, 16: 2.0 ** -20}
+OUT = ("h", "hs", "y") * F8 + ("p", "q") * F16  # output buffers: MXFP8 up, its scales, down; BF16 up, down
+TOL = {8: 2.0**-14, 16: 2.0**-20}
 
 
 def excess(got, ulp, y, sa, sq):
@@ -179,7 +218,7 @@ def excess(got, ulp, y, sa, sq):
 
 def ulp16(v):
     """step of bf16 values"""
-    return 2.0 ** (np.floor(np.log2(np.maximum(np.abs(v), 2.0 ** -126))) - 7)
+    return 2.0 ** (np.floor(np.log2(np.maximum(np.abs(v), 2.0**-126))) - 7)
 
 
 def blockscale(m):
@@ -192,13 +231,19 @@ def check(layer):
     if a.model:
         wu, wd_ = (tensor(f"layers.{layer}.feed_forward.shared_{k}_proj").T for k in ("up", "down"))
     else:
-        wu, wd_ = (enc(rng.standard_normal((H, H), np.float32) * np.float32(H ** -0.5)) for _ in "ud")
+        wu, wd_ = (enc(rng.standard_normal((H, H), np.float32) * np.float32(H**-0.5)) for _ in "ud")
     x = rng.standard_normal((NMAX, H), np.float32)
     x = enc(x / np.sqrt((x * x).mean(-1, keepdims=True)))
     x.tofile(wd / "x.bin")
     np.ascontiguousarray(wu).tofile(wd / "wu.bin")
     np.ascontiguousarray(wd_).tofile(wd / "wd.bin")
-    L = ["gpus 1", "on 0", f"buf x {NMAX * H * 2} file {wd}/x.bin", f"buf xq {NMAX * H} zero", f"buf xs {NMAX * 256} zero"] + SCR
+    L = [
+        "gpus 1",
+        "on 0",
+        f"buf x {NMAX * H * 2} file {wd}/x.bin",
+        f"buf xq {NMAX * H} zero",
+        f"buf xs {NMAX * 256} zero",
+    ] + SCR
     for k in "ud":
         L += [f"buf w{k} {H * H * 2} file {wd}/w{k}.bin", f"buf c{k} {H * H} zero", f"buf s{k} {H * 256} zero"]
         if F8:
@@ -216,7 +261,12 @@ def check(layer):
                 L += sh8("dn", n, f"y{t}", None, f"h{t}", f"hs{t}", "cd", "sd") + ["run"]
             L += [f"dump {b}{t} {wd}/{b}{t}.bin" for b in OUT]
         L += [f"buf m{i} {NMAX * H * 2} zero", f"buf z{i} {NMAX * H * 2} zero"]
-        L += cur("up", n, f"m{i}", "x", "wu") + ["run"] + cur("dn", n, f"z{i}", f"m{i}", "wd") + ["run", f"dump z{i} {wd}/z{i}.bin"]
+        L += (
+            cur("up", n, f"m{i}", "x", "wu")
+            + ["run"]
+            + cur("dn", n, f"z{i}", f"m{i}", "wd")
+            + ["run", f"dump z{i} {wd}/z{i}.bin"]
+        )
     krun(L, "check")
     bad = 0
     wq = {}
@@ -230,7 +280,9 @@ def check(layer):
         # -0 and +0 count as equal
         dc, ds = int(((gc != rc.ravel()) & ((gc | rc.ravel()) & 127 != 0)).sum()), int((gs != rs.ravel()).sum())
         bad += bool(dc or ds)
-        print(f"layer {layer} conv {k}: {dc} codes, {ds} scales differ; weight SQNR {sqnr(wq[k], dec(w).astype(np.float64)):.1f} dB")
+        print(
+            f"layer {layer} conv {k}: {dc} codes, {ds} scales differ; weight SQNR {sqnr(wq[k], dec(w).astype(np.float64)):.1f} dB"
+        )
     fu, fd = dec(wu).astype(np.float64), dec(wd_).astype(np.float64)
     xf, xq = dec(x).astype(np.float64), unmx(*mx(dec(x))).astype(np.float64)
     u8, a8 = xq @ wq["u"].T, np.abs(xq) @ np.abs(wq["u"]).T
@@ -238,12 +290,14 @@ def check(layer):
     yx = np.maximum(u16, 0) ** 2 @ fd.T
     for i, n in enumerate(Ns):
         e = []
-        g = {b: [np.fromfile(wd / f"{b}{i}_{r}.bin", np.uint16 if b in "ypq" else np.uint8) for r in range(a.runs)]
-             for b in OUT}
+        g = {
+            b: [np.fromfile(wd / f"{b}{i}_{r}.bin", np.uint16 if b in "ypq" else np.uint8) for r in range(a.runs)]
+            for b in OUT
+        }
         for b, v in g.items():
             if any((v[0] != o).any() for o in v[1:]):
                 e.append(f"{b}: runs differ")
-            if (v[0][n * (256 if b == "hs" else H):] != (0xEEEE if b in "ypq" else 0xEE)).any():
+            if (v[0][n * (256 if b == "hs" else H) :] != (0xEEEE if b in "ypq" else 0xEE)).any():
                 e.append(f"{b}: written past row {n}")
         z = dec(np.fromfile(wd / f"z{i}.bin", np.uint16).reshape(NMAX, H)[:n]).astype(np.float64)
         x4, db = {}, [f"dense images {sqnr(z, yx[:n]):.1f}"]
@@ -256,7 +310,7 @@ def check(layer):
             h, hs = g["h"][0].reshape(NMAX, H)[:n], g["hs"][0].reshape(NMAX, 256)[:n]
             y = dec(g["y"][0].reshape(NMAX, H)[:n]).astype(np.float64)
             hv = unmx(h, hs).astype(np.float64)
-            step = 2.0 ** (np.floor(np.log2(np.maximum(dec8(h & 127), 2.0 ** -6))) - 3)
+            step = 2.0 ** (np.floor(np.log2(np.maximum(dec8(h & 127), 2.0**-6))) - 3)
             step = np.repeat(np.ldexp(1.0, hs.astype(np.int32) - 127), 32, -1) * step
             top = np.sqrt((np.maximum(u8[:n], 0) ** 2).reshape(n, 256, 32).max(-1))
             t8 = a8[:n].reshape(n, 256, 32).max(-1) * TOL[8]
@@ -267,23 +321,44 @@ def check(layer):
             db.append(f"MXFP8 {sqnr(y, yx[:n]):.1f}")
         e += [k for k, v in x4.items() if not v <= TOL[16 if k in ("BF16 up", "down ") else 8]]
         bad += bool(e)
-        print(f"layer {layer} n {n}: {'WRONG: ' + '; '.join(e) if e else 'ok'}; sums off by 2^ "
-              + ", ".join(f"{k.strip()} {np.log2(max(v, 2.0 ** -40)):.1f}" for k, v in x4.items())
-              + "; SQNR up + down, dB: " + ", ".join(db), flush=True)
+        print(
+            f"layer {layer} n {n}: {'WRONG: ' + '; '.join(e) if e else 'ok'}; sums off by 2^ "
+            + ", ".join(f"{k.strip()} {np.log2(max(v, 2.0**-40)):.1f}" for k, v in x4.items())
+            + "; SQNR up + down, dB: "
+            + ", ".join(db),
+            flush=True,
+        )
     return bad
 
 
 def timing():
-    L = ["gpus 1", "on 0", f"buf x {NMAX * H * 2} u16 0x3c00", f"buf xq {NMAX * H} fill 0x38", f"buf xs {NMAX * 256} fill 127",
-         f"buf m {NMAX * H * 2} zero", f"buf ms {NMAX * 256} zero", f"buf y {NMAX * H * 2} zero"] + SCR
+    L = [
+        "gpus 1",
+        "on 0",
+        f"buf x {NMAX * H * 2} u16 0x3c00",
+        f"buf xq {NMAX * H} fill 0x38",
+        f"buf xs {NMAX * 256} fill 127",
+        f"buf m {NMAX * H * 2} zero",
+        f"buf ms {NMAX * 256} zero",
+        f"buf y {NMAX * H * 2} zero",
+    ] + SCR
     for i in range(a.nw):
         for k in "ud":
-            L += [f"buf w{k}{i} {H * H * 2} u16 0x3c00", f"buf c{k}{i} {H * H} fill 0x38", f"buf s{k}{i} {H * 256} fill 120"]
+            L += [
+                f"buf w{k}{i} {H * H * 2} u16 0x3c00",
+                f"buf c{k}{i} {H * H} fill 0x38",
+                f"buf s{k}{i} {H * 256} fill 120",
+            ]
     order = []
     for n in Ns:
         cu = [(cur("up", n, "m", "x", f"wu{i}"), cur("dn", n, "y", "m", f"wd{i}")) for i in range(a.nw)]
-        nw = [(sh8("up", n, "m", "ms", "xq", "xs", f"cu{i}", f"su{i}"), sh8("dn", n, "y", None, "m", "ms", f"cd{i}", f"sd{i}"))
-              for i in range(a.nw)]
+        nw = [
+            (
+                sh8("up", n, "m", "ms", "xq", "xs", f"cu{i}", f"su{i}"),
+                sh8("dn", n, "y", None, "m", "ms", f"cd{i}", f"sd{i}"),
+            )
+            for i in range(a.nw)
+        ]
         nb = [(sh16("up", n, "m", "x", f"wu{i}"), sh16("dn", n, "y", "m", f"wd{i}")) for i in range(a.nw)]
         for what, seq in (("dense", cu),) + (("sh8 1", nw),) * F8 + (("sh8 2", nb),) * F16:
             for part, idx in (("up", (0,)), ("down", (1,)), ("up + down", (0, 1))):
@@ -293,7 +368,9 @@ def timing():
                         L += p[j] + ["stage"]
                 L.append(f"timestaged {a.warm} {a.iters}")
                 order.append((n, what, part))
-    ts = [float(ln.split(":")[1].split()[0]) / a.nw for ln in krun(L, "time").splitlines() if ln.startswith("timestaged")]
+    ts = [
+        float(ln.split(":")[1].split()[0]) / a.nw for ln in krun(L, "time").splitlines() if ln.startswith("timestaged")
+    ]
     assert len(ts) == len(order)
     for (n, what, part), t in zip(order, ts):
         print(f"n {n:4d} {what:8s} {part:10s} {t:7.2f} us")

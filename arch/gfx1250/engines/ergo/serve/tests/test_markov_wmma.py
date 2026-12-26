@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Test k_dsp_markov_wmma against numpy (float64) and k_dsp_markov_bias.
@@ -7,15 +6,15 @@ Same options as test_topk_hist_ergo.py. The old kernel must be within 1e-4 of th
 new one within twice the old one's largest error; every other row of the logits must keep its bits.
 --time also times bias + top-K, the two dispatches of a draft step, old pair against new pair.
 """
+
 import argparse
 import re
 import sys
 
 import numpy as np
+from test_topk_hist_ergo import NEW, OLD, ROW, SLOT_STRIDE, Bench, V, lm_rows
 
-from test_topk_hist_ergo import NEW, OLD, ROW, SLOT_STRIDE, V, Bench, lm_rows
-
-STEP = 3                        # the biased slot row
+STEP = 3  # the biased slot row
 
 
 def bf16(a):
@@ -39,23 +38,46 @@ class Markov(Bench):
             getattr(self, n).tofile(self.path(n))
         temps = np.where(np.arange(creq) % 4 == 0, 0, 0.8).astype(np.float32)
         temps.tofile(self.path("temps"))
-        self.bufs = [f"buf logits {creq * SLOT_STRIDE} file {self.path('x')}",
-                     f"buf w1 {262144 * 512} file {self.path('w1')}", f"buf w2 {V * 512} file {self.path('w2')}",
-                     f"buf temps 1024 file {self.path('temps')}",
-                     "bufgtt cand 262144 zero", "bufgtt stats 4096 zero"]
+        self.bufs = [
+            f"buf logits {creq * SLOT_STRIDE} file {self.path('x')}",
+            f"buf w1 {262144 * 512} file {self.path('w1')}",
+            f"buf w2 {V * 512} file {self.path('w2')}",
+            f"buf temps 1024 file {self.path('temps')}",
+            "bufgtt cand 262144 zero",
+            "bufgtt stats 4096 zero",
+        ]
 
     def old(self, c, step=STEP):
         p = np.where(np.arange(64) < c, self.prev, 0).astype(np.uint32)
         p.tofile(self.path(f"prev{c}"))
-        return [f"kernel {self.a.build}/k_dsp_markov_bias.bin", "block 256", "grid 256", "lds 65536", "kargs 40",
-                f"arg 0 ptr logits {step * ROW}", "arg 8 ptr w2", "arg 16 ptr w1", f"arg 24 u32 {c}",
-                f"arg 28 u32 {SLOT_STRIDE}", f"arg 32 ptr prev{c}"]
+        return [
+            f"kernel {self.a.build}/k_dsp_markov_bias.bin",
+            "block 256",
+            "grid 256",
+            "lds 65536",
+            "kargs 40",
+            f"arg 0 ptr logits {step * ROW}",
+            "arg 8 ptr w2",
+            "arg 16 ptr w1",
+            f"arg 24 u32 {c}",
+            f"arg 28 u32 {SLOT_STRIDE}",
+            f"arg 32 ptr prev{c}",
+        ]
 
     def new(self, c, step=STEP):
         w = self.a.waves
-        return [f"kernel {self.a.dsbuild}/k_dsp_markov_wmma.bin", f"block {32 * w}", f"grid {4096 // w}", "lds 0",
-                "kargs 288", f"arg 0 ptr logits {step * ROW}", "arg 8 ptr w2", "arg 16 ptr w1", f"arg 24 u32 {c}",
-                f"arg 28 u32 {SLOT_STRIDE}"] + [f"arg {32 + 4 * i} u32 {self.prev[i]}" for i in range(c)]
+        return [
+            f"kernel {self.a.dsbuild}/k_dsp_markov_wmma.bin",
+            f"block {32 * w}",
+            f"grid {4096 // w}",
+            "lds 0",
+            "kargs 288",
+            f"arg 0 ptr logits {step * ROW}",
+            "arg 8 ptr w2",
+            "arg 16 ptr w1",
+            f"arg 24 u32 {c}",
+            f"arg 28 u32 {SLOT_STRIDE}",
+        ] + [f"arg {32 + 4 * i} u32 {self.prev[i]}" for i in range(c)]
 
     def prevs(self, cs):
         for c in cs:
@@ -96,8 +118,11 @@ def main():
                 print(f"  FAIL c {c}: {tag} kernel changed another row")
         ok = err["old"] < 1e-4 and err["new"] <= 2 * err["old"] and np.abs(ref - b.x[rows]).max() > 0.5
         bad += not ok
-        print(f"c {c:2d}: largest error old {err['old']:.2e} new {err['new']:.2e} (bias up to "
-              f"{np.abs(ref - b.x[rows]).max():.1f}) {'ok' if ok else 'FAIL'}", flush=True)
+        print(
+            f"c {c:2d}: largest error old {err['old']:.2e} new {err['new']:.2e} (bias up to "
+            f"{np.abs(ref - b.x[rows]).max():.1f}) {'ok' if ok else 'FAIL'}",
+            flush=True,
+        )
     if a.time:
         ts = [1, 3, 6, 10, 14, 20, 32]
         L = b.bufs + b.prevs(ts)
@@ -106,9 +131,9 @@ def main():
             for bias, k in ((b.old(c), OLD), (b.new(c), NEW)):
                 L += ["stage clear"] + bias + ["stage"] + b.kernel(k, c, SLOT_STRIDE)
                 L += [f"arg 0 ptr logits {STEP * ROW}", "stage", "timestaged 3 60"]
-        us = [float(v) for v in re.findall(r"^time[^:]*: ([0-9.]+) us", b.run("markov_time", L), re.M)]
+        us = [float(v) for v in re.findall(r"^time[^:]*: ([0-9.]+) us", b.run("markov_time", L), re.MULTILINE)]
         for i, c in enumerate(ts):
-            o, n, po, pn = us[4 * i:4 * i + 4]
+            o, n, po, pn = us[4 * i : 4 * i + 4]
             print(f"time c {c:2d}: bias {o:6.2f} -> {n:6.2f} us, bias + top-K {po:6.2f} -> {pn:6.2f} us")
     print("FAILED" if bad else "PASSED")
     return bad != 0

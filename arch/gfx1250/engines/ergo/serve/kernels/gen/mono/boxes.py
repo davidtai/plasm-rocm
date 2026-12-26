@@ -1,10 +1,11 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """boxes.py: the boxes of the hand-offs as data (DESIGN.md 7.1), the only place with box addresses. Generator and tests use it."""
-from .asm import S, V
-from . import regs as R
 
-EMPTY = 0xFFFFFFFF                                  # a dword with this value has not been written
+from . import regs as R
+from .asm import S, V
+
+EMPTY = 0xFFFFFFFF  # a dword with this value has not been written
 
 
 class Box:
@@ -45,7 +46,7 @@ class Box:
                 assert not isinstance(i, V), "lane dependent indices: use stride[] and a VGPR address"
                 assert 0 <= i < dict(self.dims)[d], f"{self.name}[{d}={i}]"
                 imm += i * self.stride[d]
-        hi = imm & ~0x3FFFFF                       # keep 4 MiB of room below the 8 MiB limit of the immediate
+        hi = imm & ~0x3FFFFF  # keep 4 MiB of room below the 8 MiB limit of the immediate
         imm -= hi
         if hi or not terms:
             a.add64(dst, base, hi)
@@ -57,7 +58,7 @@ class Box:
         return imm
 
 
-_X = (("tile", 4), ("block", 128))                 # x tile: block of 16 columns = [16 rows][32 B]
+_X = (("tile", 4), ("block", 128))  # x tile: block of 16 columns = [16 rows][32 B]
 _list = [
     Box("QPP", 0x00000000, (("piece", 20), ("row", 64), ("h", 16)), 512),
     Box("QH", 0x00A00000, (("copy", 8), ("row", 64), ("head", 16)), 256),
@@ -81,21 +82,73 @@ _list = [
 _IN = (("par", 2), ("src", 4), ("c", 256), ("rg", 8))
 _list += [Box(n, i << 23, _IN, 512, "SYS", True) for i, n in enumerate(("AR1", "AR2a", "AR2b"))]
 BOX = {b.name: b for b in _list}
-WS_SIZE = BOX["END"].at + BOX["END"].size           # 235 MiB + 64 KiB
+WS_SIZE = BOX["END"].at + BOX["END"].size  # 235 MiB + 64 KiB
 INBOX_SIZE = 24 << 20
 
-for _a, _b in zip(_list[:18], _list[1:18]):
+for _a, _b in zip(_list[:18], _list[1:18]):  # noqa: RUF007
     assert _a.at + _a.size == _b.at, (_a.name, _b.name)
 assert all(b.size == 1 << 23 for b in _list[18:])
 
 # ---- kernarg (DESIGN.md 2) and layer descriptor: byte offsets
-KARG = dict(layer_tab=0x00, units=0x08, L0=0x10, L1=0x14, M=0x18, M_prev=0x1C, seq=0x20, rank=0x24, flags=0x28, cut=0x2C, bound=0x30,
-            sleep=0x34, mono_err=0x38, mono_dbg=0x40, ws=0x48, inbox=0x50, x_hidden=0x70, x_bf16=0x78, bt_full=0x80, bt_swa=0x88,
-            tok_meta=0x90, max_pages_req=0x98, nreq=0x9C, taps=0xA0, stamps=0xA8)
+KARG = dict(  # noqa: C408
+    layer_tab=0x00,
+    units=0x08,
+    L0=0x10,
+    L1=0x14,
+    M=0x18,
+    M_prev=0x1C,
+    seq=0x20,
+    rank=0x24,
+    flags=0x28,
+    cut=0x2C,
+    bound=0x30,
+    sleep=0x34,
+    mono_err=0x38,
+    mono_dbg=0x40,
+    ws=0x48,
+    inbox=0x50,
+    x_hidden=0x70,
+    x_bf16=0x78,
+    bt_full=0x80,
+    bt_swa=0x88,
+    tok_meta=0x90,
+    max_pages_req=0x98,
+    nreq=0x9C,
+    taps=0xA0,
+    stamps=0xA8,
+)
 KARG_SIZE = 256
 FLAG_SKIP, FLAG_TWO, FLAG_READBACK = 1, 2, 4
-LTAB = dict(wqkv=0x00, wo=0x08, q_norm=0x10, k_norm=0x18, K=0x20, V=0x28, Ks=0x30, Vs=0x38, post_attn_norm=0x40, attn_res_bc=0x48,
-            attn_res_rc=0x50, ffn_norm=0x58, gate=0x60, router_bias=0x68, shared_up=0x70, shared_dn=0x78, exp_up_w=0x80, exp_up_s=0x88,
-            exp_dn_w=0x90, exp_dn_s=0x98, exp_out_norm=0xA0, shared_out_norm=0xA8, post_ffn_norm=0xB0, ffn_res_bc=0xB8, ffn_res_rc=0xC0,
-            next_norm=0xC8, is_glob=0xD0, il=0xD4, tap=0xD8, w2_layout=0xDC)
+LTAB = dict(  # noqa: C408
+    wqkv=0x00,
+    wo=0x08,
+    q_norm=0x10,
+    k_norm=0x18,
+    K=0x20,
+    V=0x28,
+    Ks=0x30,
+    Vs=0x38,
+    post_attn_norm=0x40,
+    attn_res_bc=0x48,
+    attn_res_rc=0x50,
+    ffn_norm=0x58,
+    gate=0x60,
+    router_bias=0x68,
+    shared_up=0x70,
+    shared_dn=0x78,
+    exp_up_w=0x80,
+    exp_up_s=0x88,
+    exp_dn_w=0x90,
+    exp_dn_s=0x98,
+    exp_out_norm=0xA0,
+    shared_out_norm=0xA8,
+    post_ffn_norm=0xB0,
+    ffn_res_bc=0xB8,
+    ffn_res_rc=0xC0,
+    next_norm=0xC8,
+    is_glob=0xD0,
+    il=0xD4,
+    tap=0xD8,
+    w2_layout=0xDC,
+)
 LTAB_SIZE = 256

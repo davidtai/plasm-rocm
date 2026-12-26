@@ -9,14 +9,15 @@ Upgrades:
   --ovlp     : overlaps kh=1 W ds_loads with i=1 serpentine WMMAs in-place (0 extra VGPRs!)
   --prio     : AITER s_setprio 1 during WMMA bursts, s_setprio 0 during TDM/DS
 """
+
 import sys
 from pathlib import Path
 
-OUT_DIR  = Path(sys.argv[1])
-NAME     = sys.argv[2]
-SPLITBAR = ("--splitbar" in sys.argv)
-OVLP     = ("--ovlp" in sys.argv)
-PRIO     = ("--prio" in sys.argv)
+OUT_DIR = Path(sys.argv[1])
+NAME = sys.argv[2]
+SPLITBAR = "--splitbar" in sys.argv
+OVLP = "--ovlp" in sys.argv
+PRIO = "--prio" in sys.argv
 BM, BN, BK, NST = 64, 256, 256, 2
 N_DIM, K_DIM = 8192, 4096
 
@@ -30,26 +31,26 @@ PN_S, WS_STR = BN // 32, BK + 16
 WS_BYTES = PN_S * WS_STR
 SBK, XS_BYTES = BK // 32, BM * (BK // 32)
 
-OFF_W  = 0
-OFF_X  = OFF_W + W_BYTES
+OFF_W = 0
+OFF_X = OFF_W + W_BYTES
 OFF_WS = OFF_X + X_BYTES
-OFF_XS = OFF_WS + WS_BYTES - 16          # the last WS row needs no 16 B pad
-STAGE  = OFF_XS + XS_BYTES               # 52848 B (16-byte aligned)
-LDS    = NST * STAGE                     # 105,696 B, 3 WGs/CU
+OFF_XS = OFF_WS + WS_BYTES - 16  # the last WS row needs no 16 B pad
+STAGE = OFF_XS + XS_BYTES  # 52848 B (16-byte aligned)
+LDS = NST * STAGE  # 105,696 B, 3 WGs/CU
 
-TDM_DW0_NOPAD  = 0x00000000
+TDM_DW0_NOPAD = 0x00000000
 TDM_DW0_PAD256 = 0x07500000
 
-W_REG   = 16   # v[16:79]
-X_REG   = 80   # v[80:111]
-WS_REG  = 112  # v[112:115]
-XS_REG  = 116  # v[116:117]
-V_W_ST  = [118, 119]
-V_X_ST  = [120, 121]
+W_REG = 16  # v[16:79]
+X_REG = 80  # v[80:111]
+WS_REG = 112  # v[112:115]
+XS_REG = 116  # v[116:117]
+V_W_ST = [118, 119]
+V_X_ST = [120, 121]
 V_WS_ST = [122, 123]
 V_XS_ST = [124, 125]
-ACC     = 128  # v[128:255]
-VGPRS   = 256
+ACC = 128  # v[128:255]
+VGPRS = 256
 
 S_Y, S_X, S_XS, S_W, S_WS = 4, 8, 10, 12, 14
 S_TILEE, S_META, S_MAXT, S_NX = 16, 20, 22, 23
@@ -62,14 +63,19 @@ S_LDS_W, S_LDS_X, S_LDS_WS = 68, 69, 70
 S_T0, S_T1, S_T2, S_T3 = 72, 73, 74, 75
 
 out = []
+
+
 def e(s=""):
     out.append(s)
+
 
 def acc_reg(i, j):
     return ACC + 8 * (i * NJ + j)
 
+
 WAIT_VA_VDST0 = "    G1250_S_WAIT_ALU 0x0f9f"
 WAIT_VM_VSRC0 = "    G1250_S_WAIT_ALU 0xff83"
+
 
 def emit_tdm_stage(st, tag):
     st_off = st * STAGE
@@ -93,11 +99,12 @@ def emit_tdm_stage(st, tag):
     e(f"    R4_S_MOV_B32_LIT {S_T0}, {st_off + OFF_XS}")
     e(f"    R4_V_ADD_NC_U32_E32 11, {S_T0}, 7")
     e(WAIT_VA_VDST0)
-    e(f"    G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 11, 8, S_NULL, 0")
-    e("    G1250_S_WAIT_XCNT 0")          # vm_vsrc does not cover the translation of v[8:9] (tools/gluon2plasm/xcnt_fix.py)
+    e("    G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 11, 8, S_NULL, 0")
+    e("    G1250_S_WAIT_XCNT 0")  # vm_vsrc does not cover the translation of v[8:9] (tools/gluon2plasm/xcnt_fix.py)
     e(WAIT_VM_VSRC0)
     e(f"    G1250_V_ADD_NC_U64_E32 8, R_IMM({SBK}), 8")
     e(f".xs_skip_{tag}_{st}:")
+
 
 def emit_ds_x_scales(kh, st):
     for i in range(MI):
@@ -110,12 +117,14 @@ def emit_ds_x_scales(kh, st):
     for js in range(NJ // 2):
         e(f"    R4_DS_LOAD_B32 {WS_REG + js}, {V_WS_ST[st]}, {js * WS_STR + kh * 128}")
 
+
 def emit_ds_w_all(kh, st):
     for j in range(NJ):
         base_off = j * PK_W + kh * 1024
         r = W_REG + 8 * j
         e(f"    R4_DS_LOAD_B128 {r}, {V_W_ST[st]}, {base_off}")
         e(f"    R4_DS_LOAD_B128 {r + 4}, {V_W_ST[st]}, {base_off + 512}")
+
 
 def emit_wmma_ij(i, j, smods):
     r = acc_reg(i, j)
@@ -124,7 +133,10 @@ def emit_wmma_ij(i, j, smods):
     rws = WS_REG + (j // 2)
     rxs = XS_REG + i
     sm_str = "|".join(smods) if smods else "0"
-    e(f"    G1250_V_WMMA_SCALE_F32_16X16X128_F8F6F4 {r}, R_VSRC({rw}), R_VSRC({rx}), R_VSRC({r}), R_VSRC({rws}), R_VSRC({rxs}), WMMA_A_FMT(MATRIX_FMT_FP4), {sm_str}")
+    e(
+        f"    G1250_V_WMMA_SCALE_F32_16X16X128_F8F6F4 {r}, R_VSRC({rw}), R_VSRC({rx}), R_VSRC({r}), R_VSRC({rws}), R_VSRC({rxs}), WMMA_A_FMT(MATRIX_FMT_FP4), {sm_str}"
+    )
+
 
 def emit_kh0_wmmas(st):
     if PRIO:
@@ -133,16 +145,21 @@ def emit_kh0_wmmas(st):
     for j in range(NJ):
         e(f"    R4_S_WAIT_DSCNT {2 * (NJ - 1 - j)}")
         smods = []
-        if j % 2 == 1: smods.append("WS_A_SCALE_ROW1")
-        if j < NJ - 1: smods.append("WS_B_REUSE")
-        else:          smods.append("WS_A_REUSE")
+        if j % 2 == 1:
+            smods.append("WS_A_SCALE_ROW1")
+        if j < NJ - 1:
+            smods.append("WS_B_REUSE")
+        else:
+            smods.append("WS_A_REUSE")
         emit_wmma_ij(0, j, smods)
     # i=1: j=7..0. With OVLP, kh=1's W[j] is loaded over kh=0's two WMMAs after the one that reads it: a load that
     # returned before that WMMA has read W[j] would overwrite it (WAR hazard)
     for idx_j, j in enumerate(range(NJ - 1, -1, -1)):
         smods = []
-        if j % 2 == 1: smods.append("WS_A_SCALE_ROW1")
-        if idx_j < NJ - 1: smods.append("WS_B_REUSE")
+        if j % 2 == 1:
+            smods.append("WS_A_SCALE_ROW1")
+        if idx_j < NJ - 1:
+            smods.append("WS_B_REUSE")
         emit_wmma_ij(1, j, smods)
         if OVLP and idx_j >= 2:
             jp = j + 2
@@ -160,6 +177,7 @@ def emit_kh0_wmmas(st):
             e(f"    R4_DS_LOAD_B128 {r}, {V_W_ST[st]}, {base_off}")
             e(f"    R4_DS_LOAD_B128 {r + 4}, {V_W_ST[st]}, {base_off + 512}")
 
+
 def emit_kh1_wmmas_and_barrier(st, tag):
     # With OVLP: W[7..0] are loaded first, then X (8) + XS (2) + WS (4) = 14 loads; wait for all of them before kh=1
     if OVLP:
@@ -176,15 +194,19 @@ def emit_kh1_wmmas_and_barrier(st, tag):
         if not OVLP:
             e(f"    R4_S_WAIT_DSCNT {2 * (NJ - 1 - j)}")
         smods = []
-        if j % 2 == 1: smods.append("WS_A_SCALE_ROW1")
-        if j < NJ - 1: smods.append("WS_B_REUSE")
-        else:          smods.append("WS_A_REUSE")
+        if j % 2 == 1:
+            smods.append("WS_A_SCALE_ROW1")
+        if j < NJ - 1:
+            smods.append("WS_B_REUSE")
+        else:
+            smods.append("WS_A_REUSE")
         emit_wmma_ij(0, j, smods)
     # i=1: j=7..0 (with optional split barrier around last 6 WMMAs)
     if SPLITBAR:
         for idx_j, j in enumerate((7, 6)):
             smods = ["WS_B_REUSE"]
-            if j % 2 == 1: smods.append("WS_A_SCALE_ROW1")
+            if j % 2 == 1:
+                smods.append("WS_A_SCALE_ROW1")
             emit_wmma_ij(1, j, smods)
         if PRIO:
             e("    dd 0xBFB50000 ; s_setprio 0")
@@ -198,8 +220,10 @@ def emit_kh1_wmmas_and_barrier(st, tag):
             e("    dd 0xBFB50001 ; s_setprio 1")
         for idx_j, j in enumerate((5, 4, 3, 2, 1, 0)):
             smods = []
-            if j % 2 == 1: smods.append("WS_A_SCALE_ROW1")
-            if j > 0:      smods.append("WS_B_REUSE")
+            if j % 2 == 1:
+                smods.append("WS_A_SCALE_ROW1")
+            if j > 0:
+                smods.append("WS_B_REUSE")
             emit_wmma_ij(1, j, smods)
         if PRIO:
             e("    dd 0xBFB50000 ; s_setprio 0")
@@ -207,18 +231,21 @@ def emit_kh1_wmmas_and_barrier(st, tag):
     else:
         for idx_j, j in enumerate(range(NJ - 1, -1, -1)):
             smods = []
-            if j % 2 == 1: smods.append("WS_A_SCALE_ROW1")
-            if idx_j < NJ - 1: smods.append("WS_B_REUSE")
+            if j % 2 == 1:
+                smods.append("WS_A_SCALE_ROW1")
+            if idx_j < NJ - 1:
+                smods.append("WS_B_REUSE")
             emit_wmma_ij(1, j, smods)
         if PRIO:
             e("    dd 0xBFB50000 ; s_setprio 0")
         e(f"    R4_S_ADD_CO_U32 {S_KI}, {S_KI}, R_IMM(1)")
         e(f"    R4_S_CMP_LT_U32 {S_KI}, R_IMM({NK})")
-        e(f"    R4_S_CBRANCH_SCC0 .epilogue")
+        e("    R4_S_CBRANCH_SCC0 .epilogue")
         e("    G1250_S_WAIT_TENSORCNT 0")
         e("    G1250_S_WAIT_ASYNCCNT 0")
         e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
         e("    G1250_S_BARRIER_WAIT 0xffff")
+
 
 e(f"; {NAME}.asm - 256-VGPR 3-WG/CU hand-written gfx1250 MoE A8W4 down-proj")
 e("bits 64")
@@ -355,25 +382,25 @@ e(f"    R4_S_ADD_CO_U32    {S_T2}, {S_XS},     {S_T1}")
 e(f"    R4_S_ADD_CO_CI_U32 {S_T3}, {S_XS + 1}, R_IMM(0)")
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {K_DIM // 32}")
 e(f"    R4_V_MUL_LO_U32 12, R_VSRC(0), {S_T0}")
-e(f"    R4_V_MOV_B32_E32 13, R_IMM(0)")
+e("    R4_V_MOV_B32_E32 13, R_IMM(0)")
 e(f"    R4_V_MOV_B32_E32 8, {S_T2}")
 e(f"    R4_V_MOV_B32_E32 9, {S_T3}")
-e(f"    G1250_V_ADD_NC_U64_E32 8, R_VSRC(8), 12")
+e("    G1250_V_ADD_NC_U64_E32 8, R_VSRC(8), 12")
 e(f"    R4_S_LSHL_B32 {S_T0}, {S_WAVE}, R_IMM(8)")
-e(f"    R4_V_LSHLREV_B32_E32 7, R_IMM(3), 0")
+e("    R4_V_LSHLREV_B32_E32 7, R_IMM(3), 0")
 e(f"    R4_V_ADD_NC_U32_E32 7, {S_T0}, 7")
 
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {NJ * PK_W}")
 e(f"    R4_S_MUL_I32 {S_T0}, {S_WN}, {S_T0}")
-e(f"    R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0")
+e("    R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0")
 e(f"    R4_V_ADD_NC_U32_E32 3, {S_T0}, 3")
 
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {WR_M * X_STR}")
 e(f"    R4_S_MUL_I32 {S_T0}, {S_WM}, {S_T0}")
 e(f"    R4_S_MOV_B32_LIT {S_T1}, {X_STR}")
 e(f"    R4_V_MUL_LO_U32 4, R_VSRC(1), {S_T1}")
-e(f"    R4_V_LSHLREV_B32_E32 11, R_IMM(4), 2")
-e(f"    R4_V_ADD_NC_U32_E32 4, R_VSRC(4), 11")
+e("    R4_V_LSHLREV_B32_E32 11, R_IMM(4), 2")
+e("    R4_V_ADD_NC_U32_E32 4, R_VSRC(4), 11")
 e(f"    R4_V_ADD_NC_U32_E32 4, {S_T0}, 4")
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {OFF_X}")
 e(f"    R4_V_ADD_NC_U32_E32 4, {S_T0}, 4")
@@ -382,14 +409,14 @@ e(f"    R4_S_MOV_B32_LIT {S_T0}, {(NJ // 2) * WS_STR}")
 e(f"    R4_S_MUL_I32 {S_T0}, {S_WN}, {S_T0}")
 e(f"    R4_S_MOV_B32_LIT {S_T1}, {OFF_WS}")
 e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, {S_T1}")
-e(f"    R4_V_LSHLREV_B32_E32 5, R_IMM(2), 0")
+e("    R4_V_LSHLREV_B32_E32 5, R_IMM(2), 0")
 e(f"    R4_V_ADD_NC_U32_E32 5, {S_T0}, 5")
 
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {WR_M * SBK}")
 e(f"    R4_S_MUL_I32 {S_T0}, {S_WM}, {S_T0}")
 e(f"    R4_S_MOV_B32_LIT {S_T1}, {OFF_XS}")
 e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, {S_T1}")
-e(f"    R4_V_LSHLREV_B32_E32 6, R_IMM(3), 1")
+e("    R4_V_LSHLREV_B32_E32 6, R_IMM(3), 1")
 e(f"    R4_V_ADD_NC_U32_E32 6, {S_T0}, 6")
 
 for st in range(2):
@@ -429,8 +456,10 @@ if SPLITBAR:
         e(f".tail_lp_{st}:")
         for j in (5, 4, 3, 2, 1, 0):
             smods = []
-            if j % 2 == 1: smods.append("WS_A_SCALE_ROW1")
-            if j > 0:      smods.append("WS_B_REUSE")
+            if j % 2 == 1:
+                smods.append("WS_A_SCALE_ROW1")
+            if j > 0:
+                smods.append("WS_B_REUSE")
             emit_wmma_ij(1, j, smods)
         e("    R4_S_BRANCH .epilogue")
 
@@ -455,8 +484,8 @@ e(f"    R4_S_ADD_CO_CI_U32 {S_Y + 1}, {S_Y + 1}, R_IMM(0)")
 
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {N_DIM * 2}")
 e(f"    R4_V_MUL_LO_U32 10, R_VSRC(1), {S_T0}")
-e(f"    R4_V_LSHLREV_B32_E32 11, R_IMM(4), 2")
-e(f"    R4_V_ADD_NC_U32_E32 10, R_VSRC(10), 11")
+e("    R4_V_LSHLREV_B32_E32 11, R_IMM(4), 2")
+e("    R4_V_ADD_NC_U32_E32 10, R_VSRC(10), 11")
 e(WAIT_VA_VDST0)
 
 for i in range(MI):
@@ -483,5 +512,7 @@ e("    times 4096 dd 0xBF800000")
 
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 (OUT_DIR / f"{NAME}.asm").write_text("\n".join(out) + "\n")
-(OUT_DIR / f"{NAME}.inc").write_text(f"%define {NAME.upper()}_BLOCK_X 128\n%define {NAME.upper()}_LDS {LDS}\n%define {NAME.upper()}_KARG_SIZE 88\n%define {NAME.upper()}_VGPRS {VGPRS}\n")
+(OUT_DIR / f"{NAME}.inc").write_text(
+    f"%define {NAME.upper()}_BLOCK_X 128\n%define {NAME.upper()}_LDS {LDS}\n%define {NAME.upper()}_KARG_SIZE 88\n%define {NAME.upper()}_VGPRS {VGPRS}\n"
+)
 print(f"Generated {NAME}: 256 VGPRs, LDS={LDS}, splitbar={SPLITBAR}, ovlp={OVLP}, prio={PRIO}")

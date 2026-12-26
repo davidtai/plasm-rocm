@@ -7,6 +7,7 @@ Y * (rsqrt(sum / 8192 + 1e-12) * weight) * exp_out_norm. red() adds the 8 picks 
 expert count as +0. The last arriver rounds to BF16 and pushes the stripe to the 4 inboxes.
 Lanes: row group rg (rows 8 rg ..+7), row l >> 2, quarter l & 3 = columns 8 (l & 3) ..+7 = the layout of push().
 prefetch() loads weights, norms and pointers as soon as the ids are known. AMASK and RMASK are not cleared: a launch is one layer, the entry clears them."""
+
 from . import lds as L
 from . import regs as R
 from .boxes import BOX
@@ -50,7 +51,7 @@ class Fold(Phase):
         a.i(f"v_lshlrev_b32_e32 {R.VS[2]}, 5, {R.VS[2]}")
         for rg, x in enumerate((R.XG0, R.XG1)):
             a.i(f"v_bfe_u32 {va[rg]}, {va[rg]}, {t}, 8")
-            a.exec_(x)                                                    # T8E of rows >= M is not written
+            a.exec_(x)  # T8E of rows >= M is not written
             a.i(f"v_cmp_ne_u32_e32 vcc_lo, {NONE}, {va[rg]}")
             a.i(f"s_mov_b32 {mask[rg]}, vcc_lo")
             a.i(f"v_lshl_add_u32 {va[rg]}, {va[rg]}, 15, {R.VS[2]}")
@@ -85,12 +86,12 @@ class Fold(Phase):
         a.i(f"v_add_nc_u32_e32 {yr}, {t}, {yr}")
         for r in y:
             a.i(f"v_mov_b32_e32 {r}, 0")
-        sy.spin(YDONE, R.NEX, self.site(3))                               # Y of all experts is in LDS
+        sy.spin(YDONE, R.NEX, self.site(3))  # Y of all experts is in LDS
         loop, none, done = (a.newlabel(n) for n in ("fl", "fn", "fd"))
         left = rf.s(name="row groups left")
         a.need("norm")
         a.smov(left, 2)
-        a.label(loop)                                                     # rows 0-7, then 8-15 in the same registers
+        a.label(loop)  # rows 0-7, then 8-15 in the same registers
         a.i(f"s_cmp_eq_u32 {mask[0]}, 0")
         a.br("scc1", none)
         a.exec_(mask[0])
@@ -98,7 +99,7 @@ class Fold(Phase):
         for j in range(2):
             a.ds_load(y.sub(4 * j, 4), yr, 16 * j, "y")
         n = 64
-        while n > 2:                                                      # a fixed tree: the same bits on every CU
+        while n > 2:  # a fixed tree: the same bits on every CU
             n //= 2
             for j in range(0, n, 2):
                 a.i(f"v_pk_add_f32 {v.sub(j, 2)}, {v.sub(j, 2)}, {v.sub(n + j, 2)}")
@@ -106,8 +107,8 @@ class Fold(Phase):
         a.i(f"v_add_f32_e32 {s}, {v[0]}, {v[1]}")
         for k in (1, 2):
             a.i(f"v_add_f32_dpp {s}, {s}, {s} row_xmask:{k}")
-        a.i(f"v_mul_f32_e32 {s}, 0x39000000, {s}")                        # 1 / 8192
-        a.i(f"v_add_f32_e32 {s}, 0x2b8cbccc, {s}")                        # 1e-12
+        a.i(f"v_mul_f32_e32 {s}, 0x39000000, {s}")  # 1 / 8192
+        a.i(f"v_add_f32_e32 {s}, 0x2b8cbccc, {s}")  # 1e-12
         a.i(f"v_rsq_f32_e32 {s}, {s}")
         a.i(f"v_mul_f32_e32 {s}, {s}, {wt[0]}")
         a.dneed("y")
@@ -136,10 +137,11 @@ class Fold(Phase):
         def last():
             bf = v.sub(0, 8)
             for j in range(8):
-                k = (2 * j + 8) % 16                                      # y holds rows 8-15 first
+                k = (2 * j + 8) % 16  # y holds rows 8-15 first
                 a.i(f"v_cvt_pk_bf16_f32 {bf[j]}, {y[k]}, {y[k + 1]}")
-            a.i("s_wait_storecnt 48")                                     # 62 may be open
+            a.i("s_wait_storecnt 48")  # 62 may be open
             sy.push(BOX["AR2b"], bf, inbox)
+
         sy.red(0, R.W, 8, y, v.sub(0, 32), last, self.site(2))
         rf.free(inbox, mask, wt, nv, y, v, va, yr, p, left)
         self.hooks(a, sy, rf)

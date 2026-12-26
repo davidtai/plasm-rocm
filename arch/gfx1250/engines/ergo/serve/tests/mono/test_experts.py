@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """P11 (expert up, reduce), P12 (down), P13 (fold, push) on the CPU emulator against ref.py and against the engine's expert kernel.
@@ -12,6 +11,7 @@ The image is phases 8..13: a stub for P8 poisons LDS and registers with NaN, fil
 may read) and sets NEX, AM; P9, P10 are empty. Every stage is compared with ref.py on the kernel's own input of that stage: UPP on XF8, INTER on UPP, SSQ on
 INTER, AR2b on INTER; at last the whole chain.
 --engine: k_cb_moe_fused_m64_ergo.bin on the same weights, rows and routes: its up output against INTER, its down output through ref.p13_fold against AR2b."""
+
 import argparse
 import os
 import subprocess
@@ -22,22 +22,22 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../kernels/gen")]
-import ref  # noqa: E402
-import spec  # noqa: E402
-from mono import build as B  # noqa: E402
-from mono import lds as L  # noqa: E402
-from mono import phase as P  # noqa: E402
-from mono import regs as R  # noqa: E402
-from mono.asm import S, V  # noqa: E402
-from mono.boxes import BOX  # noqa: E402
+import ref
+import spec
+from mono import build as B
+from mono import lds as L
+from mono import phase as P
+from mono import regs as R
+from mono.asm import S, V
+from mono.boxes import BOX
 
 NAN = 0x7FC07FC0
-BOUND = 1_500_000_000                                                  # 15 s on the clock: a hang ends as mono_err with a record. Off for the slowest cases
+BOUND = 1_500_000_000  # 15 s on the clock: a hang ends as mono_err with a record. Off for the slowest cases
 
 
 class Tables(P.Phase):
     num, name = 8, "tables from memory (test)"
-    hook = True                                                        # preloads of P11, P13 at the end of P8, as in route.py
+    hook = True  # preloads of P11, P13 at the end of P8, as in route.py
 
     def run(self, a, sy, rf):
         i, p, q = rf.s(), rf.s(2), rf.s(2)
@@ -113,6 +113,7 @@ class Clean(Nop):
 
     def run(self, a, sy, rf):
         from mono import down, fold, up
+
         par = rf.s()
         a.i(f"s_xor_b32 {par}, {R.PAR}, {int(self.point == 'E1')}")
         for ph in (up.PHASES[11], down.PHASES[12], fold.PHASES[13]):
@@ -131,8 +132,17 @@ def resets(A, M, n, point):
     img = f"{A.work}/reset_{point}.bin"
     B.build(P.Cfg((8, 9), A.flag), img)
     P.MODULES.update(keep)
-    now = 3 if point == "E1" else M                                    # E1 cleans the rows of the layer before, not today's
-    m = spec.Mono(f"{A.work}/reset_{point}_{M}_{n}", M=now, M_prev=M if point == "E1" else 0, ngpu=1, seq=A.seq, flags=A.flags, bound=BOUND, ranks=[A.rank])
+    now = 3 if point == "E1" else M  # E1 cleans the rows of the layer before, not today's
+    m = spec.Mono(
+        f"{A.work}/reset_{point}_{M}_{n}",
+        M=now,
+        M_prev=M if point == "E1" else 0,
+        ngpu=1,
+        seq=A.seq,
+        flags=A.flags,
+        bound=BOUND,
+        ranks=[A.rank],
+    )
     w, ids = routing(M, n, A.rank, 7)
     m.box("KVN").view(np.uint8).reshape(-1)[:8200] = tables(w, ids, A.rank, 3)
     m.put("XF8", ref.mxfp8(np.zeros((now, ref.H), np.float32)))
@@ -172,12 +182,12 @@ def tables(w, ids, rank, seed):
     g, M = np.random.default_rng(seed), len(ids)
     t = g.integers(1, 255, 8192 + 8, np.uint8)
     off = lambda x: x - L.TAB
-    t[off(L.RMASK):off(L.RMASK) + 512] = 0
+    t[off(L.RMASK) : off(L.RMASK) + 512] = 0
     am = 0
-    t8w = t[off(L.T8W):][:2048].view(np.float32).reshape(64, 8)
+    t8w = t[off(L.T8W) :][:2048].view(np.float32).reshape(64, 8)
     t8w[:] = np.nan
-    rm, pick = t[off(L.RMASK):][:512].view(np.uint64), t[off(L.PICK):][:4096].reshape(64, 64)
-    t8e = t[off(L.T8E):][:512].reshape(64, 8)
+    rm, pick = t[off(L.RMASK) :][:512].view(np.uint64), t[off(L.PICK) :][:4096].reshape(64, 64)
+    t8e = t[off(L.T8E) :][:512].reshape(64, 8)
     for r in range(M):
         for q in range(8):
             t8w[r, q], here = w[r, q], ids[r, q] >> 6 == rank
@@ -198,13 +208,15 @@ def routing(M, n, rank, seed):
         return w, ids
     if n == "all8":
         w, _ = ref.force_routes(0, M, rank, seed)
-        return w, np.stack([g.permutation(64 * rank + (8 * r * 5 + np.arange(8) * 9) % 64) for r in range(M)]).astype(np.uint32)
+        return w, np.stack([g.permutation(64 * rank + (8 * r * 5 + np.arange(8) * 9) % 64) for r in range(M)]).astype(
+            np.uint32
+        )
     w, ids = ref.force_routes(int(n), M, rank, seed)
-    for r in range(M):                                                 # force_routes repeats an expert in a row for n = 3..7; a top-8 never does
+    for r in range(M):  # force_routes repeats an expert in a row for n = 3..7; a top-8 never does
         for q in range(1, 8):
             if ids[r, q] in ids[r, :q]:
                 ids[r, q] = next(e for e in range(256) if e >> 6 != rank and e not in ids[r])
-    if int(n) < 60:                                                    # spread the ids over 0..63
+    if int(n) < 60:  # spread the ids over 0..63
         here = ids >> 6 == rank
         ids[here] = 64 * rank + (ids[here] % 64) * (63 // max(1, int(n) - 1) if int(n) > 1 else 0)
     return w, ids
@@ -214,13 +226,25 @@ def case(A, img, M, n, ok=True):
     gpus = n == "gpus"
     ranks = range(4) if gpus else [A.rank]
     slow = n in ("all8", "64") or gpus
-    m = spec.Mono(f"{A.work}/M{M}_{n}_{A.mode}", M=M, ngpu=len(ranks), seq=A.seq, flags=A.flags, bound=0 if slow else BOUND, ranks=ranks)
+    m = spec.Mono(
+        f"{A.work}/M{M}_{n}_{A.mode}",
+        M=M,
+        ngpu=len(ranks),
+        seq=A.seq,
+        flags=A.flags,
+        bound=0 if slow else BOUND,
+        ranks=ranks,
+    )
     rng = np.random.default_rng(M)
     x = ref.mxfp8(rng.standard_normal((M, ref.H), np.float32) * 1.3)
-    if gpus:                                                           # the same ids on all GPUs: 1 expert on GPU 1, 12 at most on GPU 2, the rest on 3
+    if gpus:  # the same ids on all GPUs: 1 expert on GPU 1, 12 at most on GPU 2, the rest on 3
         w, ids = ref.force_routes(0, M, 0, 5)
         for r in range(M):
-            ids[r] = rng.permutation(np.concatenate([[64 + 9], 128 + rng.choice(12, 3, replace=False) * 5, 192 + rng.choice(20, 4, replace=False)]))
+            ids[r] = rng.permutation(
+                np.concatenate(
+                    [[64 + 9], 128 + rng.choice(12, 3, replace=False) * 5, 192 + rng.choice(20, 4, replace=False)]
+                )
+            )
     else:
         w, ids = routing(M, n, A.rank, 7)
     ex = [ref.Experts(seed=20 + g) for g in ranks]
@@ -242,14 +266,17 @@ def case(A, img, M, n, ok=True):
             want = ref.p11_up(*x, rt, ex[g])
             if keys:
                 a_, b_ = (np.stack([ref.unbf(d[k]) for k in keys]) for d in (upp, want))
-                ok &= spec.check(f"{tag}: UPP", a_, b_, rel=0.006, abs_=2e-3 * float(np.sqrt((b_ ** 2).mean())))
+                ok &= spec.check(f"{tag}: UPP", a_, b_, rel=0.006, abs_=2e-3 * float(np.sqrt((b_**2).mean())))
                 red = ref.p11r_reduce(upp)
                 dq = max(np.abs((inter[k][0] & 127).astype(int) - (red[k][0] & 127)).max() for k in keys)
                 df = np.mean([(inter[k][0] != red[k][0]).mean() for k in keys])
                 sc = all((inter[k][1] == red[k][1]).all() for k in keys)
                 good = dq <= 1 and df < 1e-3 and sc
                 ok &= bool(good)
-                print("ok  " if good else "FAIL", f"{tag}: INTER, scales equal {sc}, codes different {df:.2e}, by {dq} step(s) at most")
+                print(
+                    "ok  " if good else "FAIL",
+                    f"{tag}: INTER, scales equal {sc}, codes different {df:.2e}, by {dq} step(s) at most",
+                )
             raw = r.raw("UPP", g).copy()
             for k in keys:
                 raw[k] = 0xFFFF
@@ -263,7 +290,9 @@ def case(A, img, M, n, ok=True):
         Y, ssq = ref.p12_down(inter, rt, ex[g])
         got = r.get("SSQ", g, routes=rt)
         if keys:
-            ok &= spec.check(f"{tag}: SSQ, 8 copies", np.stack([got[k] for k in keys]), np.stack([ssq[k] for k in keys]), rel=2e-3)
+            ok &= spec.check(
+                f"{tag}: SSQ, 8 copies", np.stack([got[k] for k in keys]), np.stack([ssq[k] for k in keys]), rel=2e-3
+            )
         raw = r.raw("SSQ", g).copy()
         for k in keys:
             raw[:, k[0], k[1]] = 0
@@ -274,15 +303,19 @@ def case(A, img, M, n, ok=True):
                     print(f"FAIL {tag}: SSQ of route {k} was written")
                 ok &= bool(clean)
         want = ref.unbf(ref.p13_fold(Y, ssq, rt, w, ex[g], M))
-        rms = float(np.sqrt((want ** 2).mean())) or 1.0
+        rms = float(np.sqrt((want**2).mean())) or 1.0
         for d in range(4):
             part = ref.unbf(r.get("AR2b", g=g, dst=d))
             ok &= spec.check(f"{tag}: AR2b -> inbox {d}", part, want, rel=2**-7, abs_=2e-3 * rms, show=d == 0)
             none = [q for q in range(M) if not any(k[0] == q for k in keys)]
             ok &= bool((part[none].view(np.uint32) == 0).all())
-        chain = ref.unbf(ref.p13_fold(*ref.p12_down(ref.p11r_reduce(ref.p11_up(*x, rt, ex[g])), rt, ex[g]), rt, w, ex[g], M))
+        chain = ref.unbf(
+            ref.p13_fold(*ref.p12_down(ref.p11r_reduce(ref.p11_up(*x, rt, ex[g])), rt, ex[g]), rt, w, ex[g], M)
+        )
         if keys:
-            print(f"     {tag}: whole chain against ref.py: rms error {np.sqrt(((part - chain) ** 2).mean()) / max(rms, 1e-30):.2e} of the rms")
+            print(
+                f"     {tag}: whole chain against ref.py: rms error {np.sqrt(((part - chain) ** 2).mean()) / max(rms, 1e-30):.2e} of the rms"
+            )
         if A.engine and keys and not gpus:
             ok &= engine(A, m, r, x, rt, ex[g], w, part, inter, rms, tag)
     for d in range(4):
@@ -305,21 +338,24 @@ def front(A, M):
     B.build(P.Cfg((7, 13), A.flag), img)
     m = spec.Mono(f"{A.work}/front_{M}", M=M, ngpu=1, seq=A.seq, flags=A.flags, bound=BOUND, ranks=[A.rank])
     W, ex, rt = ref.rand_weights(), ref.Experts(seed=20), {}
-    for seed in range(M, M + 5000, 100):                               # an input that has a local expert
+    for seed in range(M, M + 5000, 100):  # an input that has a local expert
         if not rt:
             x = ref.rand_x(M, seed=seed)[0]
             w, ids = ref.p8a_top8(ref.p7_router(x, W["gate"]), W["router_bias"])
             rt = ref.p8_routes(ids, A.rank)
     x8 = ref.mxfp8(ref.unbf(x))
     m.weights(W)
-    m.experts(ex, sorted({*rt, 63}))                                   # 63: waitcheck makes up the router's scores and may load any expert
+    m.experts(ex, sorted({*rt, 63}))  # 63: waitcheck makes up the router's scores and may load any expert
     m.put("x_bf16", x, nan=True)
     r = m.run(img, phases=(7, 13), dump=["INTER", "SSQ", "AR2b", "T8"])
     good = (r.get("T8")[1] == ids).all()
-    print("ok  " if good else "FAIL", f"front M={M}: ids of the top-8, {len(rt)} active experts, {sum(map(len, rt.values()))} routes")
+    print(
+        "ok  " if good else "FAIL",
+        f"front M={M}: ids of the top-8, {len(rt)} active experts, {sum(map(len, rt.values()))} routes",
+    )
     inter = r.get("INTER", routes=rt)
     want = ref.unbf(ref.p13_fold(*ref.p12_down(inter, rt, ex), rt, w, ex, M))
-    rms = float(np.sqrt((want ** 2).mean()))
+    rms = float(np.sqrt((want**2).mean()))
     good &= spec.check(f"front M={M}: AR2b", ref.unbf(r.get("AR2b")), want, rel=2**-7, abs_=2e-3 * rms)
     chain = ref.unbf(ref.p13_fold(*ref.p12_down(ref.p11r_reduce(ref.p11_up(*x8, rt, ex)), rt, ex), rt, w, ex, M))
     e = np.sqrt(((ref.unbf(r.get("AR2b")) - chain) ** 2).mean()) / max(rms, 1e-30)
@@ -337,7 +373,7 @@ def engine(A, m, r, x, rt, ex, w, part, inter, rms, tag):
     n, M = len(rt), m.M
     te, tt = np.full(n, -1, np.int32), np.full((n, 64), -1, np.int32)
     for i, (e, rr) in enumerate(rt.items()):
-        te[i], tt[i, :len(rr)] = e, [q for q, _ in rr]
+        te[i], tt[i, : len(rr)] = e, [q for q, _ in rr]
     top = max(rt) + 1
     L_ = ["gpus 1", "on 0"]
     for name, v in (("x", x[0]), ("xs", x[1]), ("te", te), ("tt", tt), ("me", np.array([n] + [0] * 15, np.int32))):
@@ -346,25 +382,55 @@ def engine(A, m, r, x, rt, ex, w, part, inter, rms, tag):
     for name, size in (("up_w", 16 << 20), ("up_s", 1 << 20), ("dn_w", 16 << 20), ("dn_s", 1 << 20)):
         L_.append(f"buf {name} {size * top} none")
         L_ += [f"loadat {name} {e * size} {m._expert_files(ex, e)[name]}" for e in rt]
-    L_ += [f"buf mid {n * 64 * 4096} zero", f"buf mids {n * 64 * 128} zero", f"buf y {n * 64 * 16384} zero", "buf fl 1048576 zero"]
+    L_ += [
+        f"buf mid {n * 64 * 4096} zero",
+        f"buf mids {n * 64 * 128} zero",
+        f"buf y {n * 64 * 16384} zero",
+        "buf fl 1048576 zero",
+    ]
     nwg = (n + 15) // 16 * 16 * 48
-    lds = int(next(ln.split()[2] for ln in open(os.path.join(HERE, "../../kernels/k_cb_moe_fused_m64_ergo.inc")) if "_LDS " in ln))
+    lds = int(
+        next(
+            ln.split()[2]
+            for ln in open(os.path.join(HERE, "../../kernels/k_cb_moe_fused_m64_ergo.inc"))  # noqa: SIM115
+            if "_LDS " in ln
+        )
+    )
     L_ += [f"kernel {A.engine}", "block 128", f"grid {nwg}", f"lds {lds}", "kargs 256"]
     L_ += [f"arg {8 * i} ptr {p}" for i, p in enumerate(("mid", "mids", "x", "xs", "up_w", "up_s", "te", "tt", "me"))]
     L_ += [f"arg 72 u32 {nwg}", f"arg 76 u32 {M}", "arg 80 ptr fl", "arg 88 u32 1"]
     L_ += [f"arg {o} ptr {p}" for o, p in ((96, "y"), (112, "mid"), (120, "mids"), (128, "dn_w"), (136, "dn_s"))]
-    L_ += ["stage", "timestaged 0 1", f"dump y {d}/y.out 0 {n * 64 * 16384}", f"dump mid {d}/mid.out 0 {n * 64 * 4096}", f"dump mids {d}/mids.out 0 {n * 64 * 128}"]
+    L_ += [
+        "stage",
+        "timestaged 0 1",
+        f"dump y {d}/y.out 0 {n * 64 * 16384}",
+        f"dump mid {d}/mid.out 0 {n * 64 * 4096}",
+        f"dump mids {d}/mids.out 0 {n * 64 * 128}",
+    ]
     (d / "k.spec").write_text("\n".join(L_) + "\n")
-    env = dict(os.environ, NGPU="1", THR=os.environ.get("THR", "12"), RJK=str(m._runner()), RJ_ITERS="1", RJ_TIMEOUT="300", CPUS=os.environ.get("CPUS", "32-63,128-159"))
+    env = dict(
+        os.environ,
+        NGPU="1",
+        THR=os.environ.get("THR", "12"),
+        RJK=str(m._runner()),
+        RJ_ITERS="1",
+        RJ_TIMEOUT="300",
+        CPUS=os.environ.get("CPUS", "32-63,128-159"),
+    )
     env.setdefault("EMU_TMP", str(m.dir / "emu"))
-    q = subprocess.run([str(spec._exp() / "probes" / "emu.sh"), str(d / "k.spec")], env=env, capture_output=True, text=True)
+    q = subprocess.run(  # noqa: PLW1510
+        [str(spec._exp() / "probes" / "emu.sh"), str(d / "k.spec")], env=env, capture_output=True, text=True
+    )
     if q.returncode:
         print(f"FAIL {tag}: engine kernel: emulator exit {q.returncode}\n{q.stderr[-800:]}{q.stdout[-400:]}")
         return False
     y = ref.unbf(np.fromfile(d / "y.out", np.uint16)).reshape(n, 64, 8192)
-    mid, mids = np.fromfile(d / "mid.out", np.uint8).reshape(n, 64, 4096), np.fromfile(d / "mids.out", np.uint8).reshape(n, 64, 128)
+    mid, mids = (
+        np.fromfile(d / "mid.out", np.uint8).reshape(n, 64, 4096),
+        np.fromfile(d / "mids.out", np.uint8).reshape(n, 64, 128),
+    )
     Y, ssq, e1, e2, nrm = {}, {}, 0.0, 0.0, 0.0
-    exact = np.zeros(2)                                                # error of both against float64 without any rounding of the up output
+    exact = np.zeros(2)  # error of both against float64 without any rounding of the up output
     for i, rr in enumerate(rt.values()):
         c = ex.get(list(rt)[i])
         h = np.maximum(ref.mxfp8_dq(*x)[[q for q, _ in rr]] @ ref.Experts.dq(c["up"], c["ups"]).T, 0) ** 2
@@ -373,13 +439,16 @@ def engine(A, m, r, x, rt, ex, w, part, inter, rms, tag):
             ssq[k] = ref.sumsq(Y[k])
             a_, b_ = ref.mxfp8_dq(*inter[k][:2]), ref.mxfp8_dq(mid[i, j], mids[i, j])
             exact += ((a_ - h[j]) ** 2).sum(), ((b_ - h[j]) ** 2).sum()
-            e1, nrm = e1 + ((a_ - b_) ** 2).sum(), nrm + (b_ ** 2).sum()
+            e1, nrm = e1 + ((a_ - b_) ** 2).sum(), nrm + (b_**2).sum()
     want = ref.unbf(ref.p13_fold(Y, ssq, rt, w, ex, M))
     e1, e2 = float(np.sqrt(e1 / nrm)), float(np.sqrt(((part - want) ** 2).mean()) / rms)
     exact = np.sqrt(exact / nrm)
     good = e1 < 0.02 and e2 < 0.02 and exact[0] < 1.1 * exact[1]
-    print("ok  " if good else "FAIL", f"{tag}: against k_cb_moe_fused_m64_ergo: up output rms difference {e1:.2e}, AR2b {e2:.2e}; "
-          f"error of the up output against float64: here {exact[0]:.3e}, there {exact[1]:.3e}")
+    print(
+        "ok  " if good else "FAIL",
+        f"{tag}: against k_cb_moe_fused_m64_ergo: up output rms difference {e1:.2e}, AR2b {e2:.2e}; "
+        f"error of the up output against float64: here {exact[0]:.3e}, there {exact[1]:.3e}",
+    )
     return good
 
 
@@ -402,6 +471,12 @@ if __name__ == "__main__":
     img = image(A.work, A.flag, A.mode) if A.mode in ("all", "dn") else None
     for c in A.case.split(","):
         M, _, n = c.partition(":")
-        good &= case(A, img, int(M), n) if img else front(A, int(M)) if A.mode == "front" else resets(A, int(M), n, A.mode.upper())
+        good &= (
+            case(A, img, int(M), n)
+            if img
+            else front(A, int(M))
+            if A.mode == "front"
+            else resets(A, int(M), n, A.mode.upper())
+        )
     print("PASS" if good else "FAIL")
     sys.exit(not good)

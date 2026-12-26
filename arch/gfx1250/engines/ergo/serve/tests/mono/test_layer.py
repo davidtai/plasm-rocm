@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """The real image on 4 emulated GPUs against ref.py: a cut or the whole layer, several launches in a row on the same slab and inboxes.
@@ -16,6 +15,7 @@ wait then has the engine's limit of 50 ms a layer. --emit: only write the spec.
 --drop G: the packet of GPU G is missing in the last launch: all others must end, the records must name G.
 All GPUs have different weight shards and experts, the same norms, gate and router bias. Checked for each launch: x_hidden and x_bf16 against
 numpy, bit-identical on the 4 GPUs, rows >= M untouched, new KV pages, top-8 (whole layer), and which boxes hold data afterwards."""
+
 import argparse
 import os
 import re
@@ -26,15 +26,15 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path[:0] = [HERE, os.path.join(HERE, "../../kernels/gen")]
-import ref  # noqa: E402
-import spec  # noqa: E402
-from test_heads import rope_engine  # noqa: E402
+import ref
+import spec
+from test_heads import rope_engine
 
 G4 = range(4)
 CUTS = {"attn": (1, 6), "ffn": (7, 14), "all": (1, 14)}
 SHARD = ("wqkv", "wo", "shared_up", "shared_dn")
 FFN_BOX, ATT_BOX = ("LOGP", "SPP", "MID", "UPP", "INTER", "SSQ"), ("QPP", "QH", "KVN", "OP", "ML", "ATT")
-FULL = lambda a: (np.ascontiguousarray(a).view(np.uint32) != 0xFFFFFFFF)
+FULL = lambda a: np.ascontiguousarray(a).view(np.uint32) != 0xFFFFFFFF
 OK = [True]
 
 
@@ -52,7 +52,10 @@ def parse(t):
 
 def merge(ms, texts, ars, chain):
     """one spec of several launches: slab, inboxes, weights, error block (and x when chained) are those of the first one, the rest is renamed"""
-    keep = re.compile(r"(ws|in|err|dbg|taps|up_w|up_s|dn_w|dn_s|%s%s)\d*$" % ("xb|xh|" if chain else "", "|".join(set(spec.LTAB) - {"K", "V", "Ks", "Vs"})))
+    keep = re.compile(
+        r"(ws|in|err|dbg|taps|up_w|up_s|dn_w|dn_s|%s%s)\d*$"
+        % ("xb|xh|" if chain else "", "|".join(set(spec.LTAB) - {"K", "V", "Ks", "Vs"}))
+    )
     out = []
     for i, text in enumerate(texts):
         names = {w[1] for w in map(str.split, text) if w[0].startswith("buf")}
@@ -61,7 +64,9 @@ def merge(ms, texts, ars, chain):
             out += ["stage clear", *ars[i - 1], "stage clear"]
         for ln in text:
             w = ln.split()
-            if i and (w[0] == "gpus" or w[0].startswith("buf") and w[1] not in new or w[0] == "loadat" and w[1] not in new):
+            if i and (
+                w[0] == "gpus" or w[0].startswith("buf") and w[1] not in new or w[0] == "loadat" and w[1] not in new
+            ):
                 continue
             if w[0] != "kernel":
                 w = [w[0], *(new.get(x, x) for x in w[1:])]
@@ -72,7 +77,7 @@ def merge(ms, texts, ars, chain):
 def ar_lines(path, k, outdir):
     """today's all-reduce spec under other buffer names -> (lines, dump files)"""
     names, out, res = {}, [], {}
-    for ln in open(path):
+    for ln in open(path):  # noqa: SIM115
         w = ln.split("#")[0].split()
         if not w or w[0] in ("gpus", "dump"):
             continue
@@ -87,7 +92,7 @@ def ar_lines(path, k, outdir):
 
 def reference(cut, m, x, h, W, ex, kv, picks=None):
     """-> (x_hidden, x_bf16, [per GPU dict]). picks: ids of the top-8 to use instead of the reference's own"""
-    o = [dict() for _ in G4]
+    o = [dict() for _ in G4]  # noqa: C408
     w0 = W[0]
     if cut != "ffn":
         for g in G4:
@@ -96,7 +101,9 @@ def reference(cut, m, x, h, W, ex, kv, picks=None):
             d.update(ref.p2_heads(d["QPP"], m.pos, w["q_norm"], w["k_norm"], m.is_glob))
             op, ml = ref.p3_attn(d["QH"], d["KVN"], kv, m.units, m.reqs, m.is_glob)
             d["AR1"] = ref.p5_oproj(ref.p4_merge(op, ml, m.units, m.M), w["wo"])
-        h, xf, q, s = ref.p6_tail1([d["AR1"] for d in o], h, w0["post_attn_norm"], w0["attn_res_bc"], w0["attn_res_rc"], w0["ffn_norm"])
+        h, xf, q, s = ref.p6_tail1(
+            [d["AR1"] for d in o], h, w0["post_attn_norm"], w0["attn_res_bc"], w0["attn_res_rc"], w0["ffn_norm"]
+        )
         if cut == "attn":
             return h, xf, o
     else:
@@ -111,18 +118,29 @@ def reference(cut, m, x, h, W, ex, kv, picks=None):
         d["AR2a"] = ref.p10_shdn(ref.p9_mid(ref.p7_shup(xf, w["shared_up"])), w["shared_dn"])
         y, ssq = ref.p12_down(ref.p11r_reduce(ref.p11_up(q, s, d["routes"], ex[g])), d["routes"], ex[g])
         d["AR2b"] = ref.p13_fold(y, ssq, d["routes"], wt, ex[g], m.M)
-    h2, x2 = ref.p14_tail2([d["AR2a"] for d in o], [d["AR2b"] for d in o], h, w0["shared_out_norm"], w0["post_ffn_norm"], w0["ffn_res_bc"],
-                           w0["ffn_res_rc"], w0["next_norm"])
+    h2, x2 = ref.p14_tail2(
+        [d["AR2a"] for d in o],
+        [d["AR2b"] for d in o],
+        h,
+        w0["shared_out_norm"],
+        w0["post_ffn_norm"],
+        w0["ffn_res_bc"],
+        w0["ffn_res_rc"],
+        w0["next_norm"],
+    )
     return h2, x2, o
 
 
-def compare(tag, got, want, base, lim=(1.5e-2, .15)):
+def compare(tag, got, want, base, lim=(1.5e-2, 0.15)):
     """error of got against the size of what the layer added"""
     upd = np.sqrt(((want - base) ** 2).mean())
     e = np.abs(got - want)
     bad = ~np.isfinite(got).all()
-    rms, top = np.sqrt((e ** 2).mean()) / upd, e.max() / upd
-    return say(not bad and rms < lim[0] and top < lim[1], f"{tag}: rms error {rms:.2e}, largest {top:.2e} of the rms of the update ({upd:.3g})")
+    rms, top = np.sqrt((e**2).mean()) / upd, e.max() / upd
+    return say(
+        not bad and rms < lim[0] and top < lim[1],
+        f"{tag}: rms error {rms:.2e}, largest {top:.2e} of the rms of the update ({upd:.3g})",
+    )
 
 
 NEAR = 4e-3
@@ -133,12 +151,20 @@ def top8(tag, t8, o, tol=NEAR):
     input carries the rounding of the attention half (1.4e-3 of its rms in BF16), which moves a score by about 1e-3. The routes of the kernel are
     then the ones its boxes are compared with"""
     ids, sel = o[0]["ids"], o[0]["sel"]
-    say(all(t[0].tobytes() == t8[0][0].tobytes() and t[1].tobytes() == t8[0][1].tobytes() for t in t8), f"{tag}: weights and ids of the top-8 bit-identical on 4 GPUs")
+    say(
+        all(t[0].tobytes() == t8[0][0].tobytes() and t[1].tobytes() == t8[0][1].tobytes() for t in t8),
+        f"{tag}: weights and ids of the top-8 bit-identical on 4 GPUs",
+    )
     got = t8[0][1]
-    if not say((got < 256).all() and all(len(set(r)) == 8 for r in got.tolist()), f"{tag}: ids valid, no expert twice in a row"):
+    if not say(
+        (got < 256).all() and all(len(set(r)) == 8 for r in got.tolist()), f"{tag}: ids valid, no expert twice in a row"
+    ):
         return
     gap = np.abs(np.take_along_axis(sel, got.astype(np.int64), 1) - np.take_along_axis(sel, ids.astype(np.int64), 1))
-    say(gap.max() < tol, f"{tag}: top-8 against ref.py: {int((got != ids).sum())} of {ids.size} picks differ, largest gap of their scores {gap.max():.1e}")
+    say(
+        gap.max() < tol,
+        f"{tag}: top-8 against ref.py: {int((got != ids).sum())} of {ids.size} picks differ, largest gap of their scores {gap.max():.1e}",
+    )
     for g in G4:
         o[g]["routes"] = ref.p8_routes(got, g)
 
@@ -152,7 +178,10 @@ def occupied(cut, i, r, m, o, last):
         inb = np.fromfile(r.outs[("inbox", g)], np.uint32)
         if (inb != 0xFFFFFFFF).any():
             dirty.append("inbox")
-        say(not dirty, f"launch {i} GPU {g}: empty afterwards: attention boxes, XF, XF8, inbox{'' if cut == 'all' else ', FFN boxes, T8'} {dirty or ''}")
+        say(
+            not dirty,
+            f"launch {i} GPU {g}: empty afterwards: attention boxes, XF, XF8, inbox{'' if cut == 'all' else ', FFN boxes, T8'} {dirty or ''}",
+        )
         if cut != "all":
             continue
         want = np.zeros((64, 8), bool)
@@ -163,7 +192,7 @@ def occupied(cut, i, r, m, o, last):
         bad = []
         for n in ("LOGP", "SPP"):
             f = FULL(r.raw(n, g)).reshape(64, -1)
-            if not ((f.any(1) == rows).all() and f[:m.M].all()):
+            if not ((f.any(1) == rows).all() and f[: m.M].all()):
                 bad.append(n)
         for n in ("UPP", "INTER"):
             f = FULL(r.raw(n, g)).reshape(64, 8, -1)
@@ -172,7 +201,10 @@ def occupied(cut, i, r, m, o, last):
         f = FULL(r.raw("SSQ", g))
         if not (f == want[None, :, :, None]).all():
             bad.append("SSQ")
-        say(not bad, f"launch {i} GPU {g}: FFN boxes hold the pieces of this launch and nothing of the one before {bad or ''}")
+        say(
+            not bad,
+            f"launch {i} GPU {g}: FFN boxes hold the pieces of this launch and nothing of the one before {bad or ''}",
+        )
 
 
 def main():
@@ -186,7 +218,12 @@ def main():
     ap.add_argument("--drop", type=int)
     ap.add_argument("--img")
     ap.add_argument("--imgg")
-    ap.add_argument("--bound", type=int, default=2_000_000_000, help="wait limit of a --drop run, ticks of the emulator clock, below 2^31")
+    ap.add_argument(
+        "--bound",
+        type=int,
+        default=2_000_000_000,
+        help="wait limit of a --drop run, ticks of the emulator clock, below 2^31",
+    )
     ap.add_argument("--flag", default="readback")
     ap.add_argument("--flags", type=int, default=6)
     ap.add_argument("--seed", type=int, default=0)
@@ -202,7 +239,7 @@ def main():
     os.makedirs(A.work, exist_ok=True)
     if not A.img:
         A.img = str(spec.build(ph, out=f"{A.work}/mono_{A.cut}.bin", extra=("--flag", A.flag)))
-    ref.rope = rope_engine                                              # angle in F32 as in the kernels
+    ref.rope = rope_engine  # angle in F32 as in the kernels
     steps = [parse(t) for t in A.steps.split(",")]
     W = [ref.rand_weights(2 + g) for g in G4]
     for g in range(1, 4):
@@ -215,7 +252,19 @@ def main():
     for i, (glob, reqs) in enumerate(steps):
         M = sum(n for _, n in reqs)
         il = 2 + i
-        m = spec.Mono(f"{A.work}/L{i}", M=M, ngpu=4, reqs=reqs, il=il, is_glob=glob, seq=(A.seq + i) & 0xFFFFFFFF, M_prev=prev, flags=A.flags, bound=bound, sleep=int(bool(A.krun)))
+        m = spec.Mono(
+            f"{A.work}/L{i}",
+            M=M,
+            ngpu=4,
+            reqs=reqs,
+            il=il,
+            is_glob=glob,
+            seq=(A.seq + i) & 0xFFFFFFFF,
+            M_prev=prev,
+            flags=A.flags,
+            bound=bound,
+            sleep=int(bool(A.krun)),
+        )
         prev = M if A.cut == "all" else 0
         kv = m.kv(ref.rand_kv(reqs, glob, seed=30 + i)) if A.cut != "ffn" else None
         x, h = ref.rand_x(M, seed=A.seed + 100 * i)
@@ -234,7 +283,7 @@ def main():
         for g in G4:
             d = want[-1][2][g]
             need[g] |= set(d.get("routes", ()))
-            if "sel" in d:                                              # a near tie may go the other way in the kernel: those experts too
+            if "sel" in d:  # a near tie may go the other way in the kernel: those experts too
                 last = np.take_along_axis(d["sel"], d["ids"].astype(np.int64), 1).min(1, keepdims=True)
                 need[g] |= {int(e) & 63 for e in np.nonzero((d["sel"] > last - NEAR).any(0))[0] if e >> 6 == g}
     if A.cut != "ffn":
@@ -248,7 +297,7 @@ def main():
         img = A.imgg if A.imgg and m.is_glob else A.img
         p, o = m.spec(img, ph, dump)
         t = p.read_text().splitlines()
-        if A.drop is not None and i == len(ms) - 1:                     # the stage of GPU `drop` goes
+        if A.drop is not None and i == len(ms) - 1:  # the stage of GPU `drop` goes
             at = [k for k, ln in enumerate(t) if ln == "stage"][A.drop]
             del t[at]
         texts.append(t)
@@ -265,15 +314,27 @@ def main():
     if A.emit:
         print(path)
         return
-    env = dict(os.environ) if A.krun else dict(os.environ, NGPU="4", THR=os.environ.get("THR", "12"), RJK=str(m._runner()), RJ_TIMEOUT="400", RJ_ITERS="1", CPUS=os.environ.get("CPUS", "32-63,128-159"))
+    env = (
+        dict(os.environ)
+        if A.krun
+        else dict(
+            os.environ,
+            NGPU="4",
+            THR=os.environ.get("THR", "12"),
+            RJK=str(m._runner()),
+            RJ_TIMEOUT="400",
+            RJ_ITERS="1",
+            CPUS=os.environ.get("CPUS", "32-63,128-159"),
+        )
+    )
     env.setdefault("EMU_TMP", f"{A.work}/emu")
     runner = [A.krun] if A.krun else [str(spec._exp() / "probes" / "emu.sh")]
-    r = subprocess.run([*runner, str(path)], env=env, capture_output=True, text=True)
-    open(f"{A.work}/run.log", "w").write(r.stdout + r.stderr)
+    r = subprocess.run([*runner, str(path)], env=env, capture_output=True, text=True)  # noqa: PLW1510
+    open(f"{A.work}/run.log", "w").write(r.stdout + r.stderr)  # noqa: SIM115
     print("\n".join(ln for ln in r.stdout.splitlines() if "timestaged" in ln), flush=True)
     if r.returncode:
         print(f"FAIL {runner[0]} exit {r.returncode}: {r.stderr[-800:]}")
-        sys.exit(r.returncode)                                          # 2 = GPU timeout: go.sh stops everything
+        sys.exit(r.returncode)  # 2 = GPU timeout: go.sh stops everything
     for i, m in enumerate(ms):
         res = spec.Result(m, outs[i])
         wh, wx, o = want[i]
@@ -286,8 +347,11 @@ def main():
             for v in [v for v in res.records() if v[3][1] >> 16][:8] or res.records()[:8]:
                 print("      gpu", v[0], "cu", v[1], "wave", v[2], [hex(a) for a in v[3]])
             sys.exit(1)
-        if i and A.chain:                                               # the kernel's own input, not the reference's
-            x, h = data[i][:2] = spec.Result(ms[i - 1], outs[i - 1]).get("x_bf16"), spec.Result(ms[i - 1], outs[i - 1]).get("x_hidden")
+        if i and A.chain:  # the kernel's own input, not the reference's
+            x, h = data[i][:2] = (
+                spec.Result(ms[i - 1], outs[i - 1]).get("x_bf16"),
+                spec.Result(ms[i - 1], outs[i - 1]).get("x_hidden"),
+            )
             wh, wx, o = reference(A.cut, m, x, h, W, ex, kv)
         rc = (W[0]["attn_res_rc"] if A.cut != "ffn" else 1) * (W[0]["ffn_res_rc"] if A.cut != "attn" else 1)
         H, X = ([res.get(n, g=g) for g in G4] for n in ("x_hidden", "x_bf16"))
@@ -295,14 +359,22 @@ def main():
         if A.cut == "all":
             t8 = [res.get("T8", g=g) for g in G4]
             top8(tag, t8, o)
-            if (t8[0][1] != o[0]["ids"]).any() and OK[0]:               # a near tie went the other way: the values that belong to the kernel's picks
+            if (t8[0][1] != o[0]["ids"]).any() and OK[
+                0
+            ]:  # a near tie went the other way: the values that belong to the kernel's picks
                 wh, wx, o = reference(A.cut, m, x, h, W, ex, kv, t8[0][1])
         compare(f"{tag}: x_hidden", H[0], wh, h * rc)
         compare(f"{tag}: x_bf16", ref.unbf(X[0]), ref.unbf(wx), 0)
-        say(all(a.tobytes() == H[0].tobytes() for a in H) and all(a.tobytes() == X[0].tobytes() for a in X), f"{tag}: x_hidden and x_bf16 bit-identical on 4 GPUs")
+        say(
+            all(a.tobytes() == H[0].tobytes() for a in H) and all(a.tobytes() == X[0].tobytes() for a in X),
+            f"{tag}: x_hidden and x_bf16 bit-identical on 4 GPUs",
+        )
         if not A.chain or i == 0:
-            fresh = all(np.isnan(np.fromfile(outs[i][("x_hidden", g)], np.float32).reshape(64, -1)[m.M:]).all() and
-                        (np.fromfile(outs[i][("x_bf16", g)], np.uint16).reshape(64, -1)[m.M:] == 0x7FC0).all() for g in G4)
+            fresh = all(
+                np.isnan(np.fromfile(outs[i][("x_hidden", g)], np.float32).reshape(64, -1)[m.M :]).all()
+                and (np.fromfile(outs[i][("x_bf16", g)], np.uint16).reshape(64, -1)[m.M :] == 0x7FC0).all()
+                for g in G4
+            )
             say(fresh, f"{tag}: rows >= M of x untouched")
         if A.cut != "ffn":
             worst = 0
@@ -312,20 +384,26 @@ def main():
                         v = ref.E4M3[c] * sc[:, None] if m.is_glob else ref.unbf(c)
                         t = o[g]["KVN"][row].reshape(2, 2, 128)[half]
                         worst = max(worst, float(np.abs(v - ref.unbf(t)).max() / np.abs(ref.unbf(t)).max()))
-            say(worst < .02, f"{tag}: new K, V rows in the pages: largest error {worst:.2e} of the largest value")
+            say(worst < 0.02, f"{tag}: new K, V rows in the pages: largest error {worst:.2e} of the largest value")
         occupied(A.cut, i, res, m, o, i == len(ms) - 1)
     if A.ar:
         a, f = ar_lines(A.ar, 9, A.work)
         p = f"{A.work}/ar.spec"
-        open(p, "w").write("gpus 4\n" + "\n".join(a) + "\n")
-        q = subprocess.run([*runner, p], env=env, capture_output=True, text=True)
-        rd = lambda n: open(n, "rb").read()
+        open(p, "w").write("gpus 4\n" + "\n".join(a) + "\n")  # noqa: SIM115
+        q = subprocess.run([*runner, p], env=env, capture_output=True, text=True)  # noqa: PLW1510
+        rd = lambda n: open(n, "rb").read()  # noqa: SIM115
         same = q.returncode == 0 and all(rd(f[n]) == rd(k[n]) for k in arout for n in f)
-        say(same and any(any(rd(p)) for p in f.values()), f"today's all-reduce between the launches: {len(f)} outputs the same as alone")
+        say(
+            same and any(any(rd(p)) for p in f.values()),
+            f"today's all-reduce between the launches: {len(f)} outputs the same as alone",
+        )
     if A.waitcheck:
         for img in sorted({A.img, A.imgg or A.img}):
             ms[0].last = (path, None)
-            say(ms[0].waitcheck(img, args=["--budget", A.budget, *["--late-stores"] * A.late_stores]) == 0, f"waitcheck {os.path.basename(img)}")
+            say(
+                ms[0].waitcheck(img, args=["--budget", A.budget, *["--late-stores"] * A.late_stores]) == 0,
+                f"waitcheck {os.path.basename(img)}",
+            )
     if not A.keep:
         for m in ms:
             for f in m.dir.glob("*.in"):
@@ -340,7 +418,7 @@ def dropped(A, m, res):
     """GPU `drop` never started: every other wave must have ended (the emulator run came back), the records name the missing source"""
     rec = res.records()
     late = [v for v in rec if v[3][1] >> 16]
-    first = 6 if A.cut != "ffn" else 14                                # the tail that reads the inboxes first
+    first = 6 if A.cut != "ffn" else 14  # the tail that reads the inboxes first
     say(res.err >> 28 == 9, f"mono_err {res.err:#x}, {len(rec)} records, {len(late)} of waves whose own wait ended")
     say({v[0] for v in rec} == set(G4) - {A.drop}, f"records of GPUs {sorted({v[0] for v in rec})}")
     sites = {}
@@ -351,7 +429,10 @@ def dropped(A, m, res):
     # the host's rule (cb_mono_recover): the record with the smallest site names the cause. 16 pieces a poll of the tail, 4 a source GPU, first = highest bit
     g, c, w, r = min(rec, key=lambda v: v[3][0])
     src = {k for k in G4 if r[2] >> 4 * (3 - k) & 15}
-    say(r[0] >> 4 == first and src == {A.drop}, f"earliest record: GPU {g} CU {c} wave {w}, site {r[0]:#x} (P{r[0] >> 4}), missing {r[2]:#x} = pieces of GPU {sorted(src)}")
+    say(
+        r[0] >> 4 == first and src == {A.drop},
+        f"earliest record: GPU {g} CU {c} wave {w}, site {r[0]:#x} (P{r[0] >> 4}), missing {r[2]:#x} = pieces of GPU {sorted(src)}",
+    )
 
 
 if __name__ == "__main__":

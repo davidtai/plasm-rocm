@@ -12,9 +12,10 @@ kinds its phases name. A kind is an object with
   load(b)          loader program of the kind: b.step(..) once a line, ascending; b = the Belt
 
 Kinds in other files: put `CELLS = [MyKind()]` into the phase module; build.py calls register() for it."""
+
 from . import lds as L
 from . import regs as R
-from .asm import S, inline
+from .asm import S
 
 ORDER = ("QKV", "KV", "WO", "RT", "SU", "SD", "W1", "W2")
 KINDS = {}
@@ -28,7 +29,8 @@ def register(kind):
 class Dense:
     """cells of 16 rows (outputs) x 512 B (256 K, BF16), one TDM, LDS row stride 544. lines: one dict a line with
     cells (default 8), readers (1), at: constant byte offset, and factors of n, h, c, k, k1 = k & 1, k2 = k >> 1"""
-    LAST = 15 * L.ROWB + 256 + 16 + 252              # last dword of the cell
+
+    LAST = 15 * L.ROWB + 256 + 16 + 252  # last dword of the cell
 
     def __init__(self, name, field, stride, lines):
         self.name, self.field, self.stride, self.spec, self.lines = name, field, stride, lines, len(lines)
@@ -61,8 +63,9 @@ class Dense:
                 a.br("scc1", none)
 
             def issue():
-                a.add64(S(R.T[2], 2), base, sp.get("at", 0))
+                a.add64(S(R.T[2], 2), base, sp.get("at", 0))  # noqa: B023
                 b.tdm(S(R.T[2], 2), b.D1)
+
             b.step(self, i, issue, sp.get("readers", 1), 1, (self.LAST,))
             if nc < 8:
                 a.br("", end)
@@ -72,16 +75,21 @@ class Dense:
         rf.free(ptr, base)
 
 
-def _by_output(row):                                          # one stripe a CU: outputs 32c + 16 line, K 256 k ..
-    return [dict(at=16 * row * i, c=32 * row, k=512) for i in range(2)]
+def _by_output(row):  # one stripe a CU: outputs 32c + 16 line, K 256 k ..
+    return [dict(at=16 * row * i, c=32 * row, k=512) for i in range(2)]  # noqa: C408
 
 
 for _k in (
-    Dense("QKV", "wqkv", 16384, [dict(at=512 * i, n=128 * 16384, k=16 * 16384, h=1024) for i in range(2)]
-          + [dict(at=2048 * 16384, n=32 * 16384, k1=16 * 16384, k2=512, h=1024, cells=4, readers=2)]),
+    Dense(
+        "QKV",
+        "wqkv",
+        16384,
+        [dict(at=512 * i, n=128 * 16384, k=16 * 16384, h=1024) for i in range(2)]  # noqa: C408
+        + [dict(at=2048 * 16384, n=32 * 16384, k1=16 * 16384, k2=512, h=1024, cells=4, readers=2)],  # noqa: C408
+    ),
     Dense("WO", "wo", 4096, _by_output(4096)),
-    Dense("RT", "gate", 16384, [dict(n=16 * 16384, h=1024, k=512, cells=2, readers=4)]),
-    Dense("SU", "shared_up", 16384, [dict(at=512 * i, n=128 * 16384, k=16 * 16384, h=1024) for i in range(2)]),
+    Dense("RT", "gate", 16384, [dict(n=16 * 16384, h=1024, k=512, cells=2, readers=4)]),  # noqa: C408
+    Dense("SU", "shared_up", 16384, [dict(at=512 * i, n=128 * 16384, k=16 * 16384, h=1024) for i in range(2)]),  # noqa: C408
     Dense("SD", "shared_dn", 4096, _by_output(4096)),
 ):
     register(_k)
@@ -176,10 +184,12 @@ class Belt:
             a.sadd(rec, self.k16, 8 * par)
             a.sadd(self.cell, self.kbase, L.SLOTB * par)
         a.i(f"v_mov_b32_e32 {R.VS[2]}, {rec}")
-        sy._one(lambda: a.ds_op("add_u32", R.VS[2], R.VS[0], L.SLOT + 4, rtn=R.VS[0]), 0)      # an atomic: orders this wave after the readers
+        sy._one(
+            lambda: a.ds_op("add_u32", R.VS[2], R.VS[0], L.SLOT + 4, rtn=R.VS[0]), 0
+        )  # an atomic: orders this wave after the readers
         a.wait0("ds")
         a.i(f"v_readfirstlane_b32 {R.T[5]}, {R.VS[0]}")
-        a.i(f"s_bitcmp1_b32 {R.FLAGS}, 1")                        # one cell in flight a loader: always land first
+        a.i(f"s_bitcmp1_b32 {R.FLAGS}, 1")  # one cell in flight a loader: always land first
         a.i(f"s_cselect_b32 {R.T[6]}, 0, 1")
         a.i(f"s_or_b32 {R.T[5]}, {R.T[5]}, {R.T[6]}")
         a.i(f"s_cmp_eq_u32 {R.T[5]}, 0")

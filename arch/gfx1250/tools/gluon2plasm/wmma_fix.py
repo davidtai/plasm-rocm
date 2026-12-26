@@ -41,7 +41,7 @@ def check(path, fix):
         msb.append(mode)
         if m := RX_MSB.search(l.split(";")[0]):
             mode = int(m[1], 0) & 255
-    need = {}                                                           # line -> (slots missing before it, the WMMA)
+    need = {}  # line -> (slots missing before it, the WMMA)
     for i, l in enumerate(lines):
         t = RX_TXT.search(l)
         if not t or not RX_WMMA.match(t[1]):
@@ -55,7 +55,9 @@ def check(path, fix):
             seen.add((j, n))
             c, t = lines[j].split(";")[0], RX_TXT.search(lines[j])
             op = t[1] if t else "v_nop" if "V_NOP" in c else ""
-            if op.startswith("v_") and not op.startswith("v_wmma"):     # WMMA after WMMA: the compiler and waitcheck.py look at those
+            if op.startswith("v_") and not op.startswith(
+                "v_wmma"
+            ):  # WMMA after WMMA: the compiler and waitcheck.py look at those
                 w = dst_regs(op, t[2] if t else "", msb[j])
                 if w & (d | abc) or t and sources(op, t[2], msb[j]) & d:
                     need[j] = max(need.get(j, (0, 0)), (SLOTS - n, i))
@@ -64,7 +66,9 @@ def check(path, fix):
             if "S_ENDPGM" not in c and ("BRANCH" not in c or "CBRANCH" in c):
                 todo.append((j + 1, n + op.startswith("v_")))
     for j, (k, i) in sorted(need.items(), reverse=True):
-        print(f"{path}:{j + 1}: {k} VALU slots too early after the WMMA of line {i + 1}: {lines[j].split(';')[-1].strip()}")
+        print(
+            f"{path}:{j + 1}: {k} VALU slots too early after the WMMA of line {i + 1}: {lines[j].split(';')[-1].strip()}"
+        )
         lines[j:j] = [FIX] * k
     if fix and need:
         Path(path).write_text("\n".join(lines))

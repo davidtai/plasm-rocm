@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """numpy reference of the phases P1..P14 of one monokernel layer (DESIGN.md sections 6 and 8, V0.md). CPU only.
@@ -9,12 +8,13 @@ order; the inside of a matrix product (WMMA) is taken in float64 and rounded to 
 tolerance, not bit for bit.
 
   M rows of this GPU's step, g = rank, 16 "slices" h of 512 hidden columns, pick q = index in a row's top-8."""
+
 import numpy as np
 
 F32 = np.float32
 H, NQ, NKV, HD, ATT = 8192, 16, 2, 128, 2048
 INTER, NEXP, TOPK, NSL, PAGE, WIN = 4096, 64, 8, 16, 16, 512
-FP4 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], np.float64)
+FP4 = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float64)
 
 
 def _e4m3():
@@ -90,7 +90,7 @@ def mm(a, b):
     a, b = np.asarray(a, F32), np.asarray(b, F32)
     if a.shape[1] <= 512:
         return (a @ b.T).astype(np.float64)
-    return sum((a[:, i:i + 512] @ b[:, i:i + 512].T).astype(np.float64) for i in range(0, a.shape[1], 512))
+    return sum((a[:, i : i + 512] @ b[:, i : i + 512].T).astype(np.float64) for i in range(0, a.shape[1], 512))
 
 
 def fsum(parts):
@@ -117,7 +117,9 @@ def p1_qkv(x_bf16, wqkv):
     M = len(x)
     out = np.zeros((20, M, NSL, HD), F32)
     for h in range(NSL):
-        out[:, :, h] = mm(x[:, 512 * h:512 * h + 512], w[:, 512 * h:512 * h + 512]).reshape(M, 20, HD).transpose(1, 0, 2)
+        out[:, :, h] = (
+            mm(x[:, 512 * h : 512 * h + 512], w[:, 512 * h : 512 * h + 512]).reshape(M, 20, HD).transpose(1, 0, 2)
+        )
     return out
 
 
@@ -135,14 +137,14 @@ def rope(x, pos):
 def p2_heads(qpp, pos, q_norm, k_norm, is_glob):
     """-> dict: QH [M, 16, 128] codes, KVN [M, 4 = K0 K1 V0 V1, 128] codes (what later steps read),
     K, V [M, 2, 128] as stored: BF16 codes (sliding) or E4M3 codes with Ks, Vs [M, 2] f32 (global)"""
-    y = fsum([qpp[:, :, h] for h in range(NSL)]).transpose(1, 0, 2)            # [M, 20, 128]
+    y = fsum([qpp[:, :, h] for h in range(NSL)]).transpose(1, 0, 2)  # [M, 20, 128]
     M = len(y)
     q = (y[:, :16] * rsq(sumsq(y[:, :16]), HD)[..., None]).astype(F32) * np.asarray(q_norm, F32)
     k = (y[:, 16:18] * rsq(sumsq(y[:, 16:18]), HD)[..., None]).astype(F32) * np.asarray(k_norm, F32)
     v = y[:, 18:20].copy()
     if not is_glob:
         q, k = rope(q.astype(F32), pos), rope(k.astype(F32), pos)
-    o = dict(QH=bf(q * F32(1.0 / np.sqrt(128.0))))
+    o = dict(QH=bf(q * F32(1.0 / np.sqrt(128.0))))  # noqa: C408
     if is_glob:
         o["K"], o["Ks"] = fp8_row(k)
         o["V"], o["Vs"] = fp8_row(v)
@@ -174,7 +176,17 @@ def plan(reqs, is_glob):
     for slot, ((pos, m), (p0, n)) in enumerate(zip(reqs, P)):
         nu = -(-n // W)
         for u in range(nu):
-            units.append(dict(slot=slot, rows=m, first=first, last=int(u == nu - 1), page0=p0 + u * W, pages=min(W, n - u * W), pos=pos))
+            units.append(
+                dict(  # noqa: C408
+                    slot=slot,
+                    rows=m,
+                    first=first,
+                    last=int(u == nu - 1),
+                    page0=p0 + u * W,
+                    pages=min(W, n - u * W),
+                    pos=pos,
+                )
+            )
         first += m
     return units
 
@@ -193,7 +205,7 @@ def p3_attn(qh, kvn, kv, units, reqs, is_glob):
         keys = np.arange(a, b)
         k, v = K[a:b], V[a:b]
         if un["last"]:
-            new = unbf(kvn[first:first + m])
+            new = unbf(kvn[first : first + m])
             keys = np.concatenate([keys, pos + np.arange(m)])
             k, v = np.concatenate([k, new[:, 0:2]]), np.concatenate([v, new[:, 2:4]])
         rp = pos + np.arange(m)
@@ -206,7 +218,7 @@ def p3_attn(qh, kvn, kv, units, reqs, is_glob):
                 ml[:m, hd, u] = [-np.inf, 0]
                 op[:m, hd, u] = 0
                 continue
-            S = np.einsum("mhd,kd->mhk", q[first:first + m, hd], np.asarray(k[:, kvh], np.float64))
+            S = np.einsum("mhd,kd->mhk", q[first : first + m, hd], np.asarray(k[:, kvh], np.float64))
             S = np.where(ok[:, None, :], S, -np.inf)
             mx = S.max(-1)
             with np.errstate(invalid="ignore"):
@@ -238,7 +250,7 @@ def p4_merge(op, ml, units, M):
 def gemm32(src_bf16, w):
     """src [M, 2048] codes @ w[8192, 2048]^T -> [M, 8192] BF16 codes: 8 K parts of 256, F32 sum in order, one rounding"""
     x, w = unbf(src_bf16), unbf(w)
-    y = fsum([mm(x[:, 256 * i:256 * i + 256], w[:, 256 * i:256 * i + 256]) for i in range(8)])
+    y = fsum([mm(x[:, 256 * i : 256 * i + 256], w[:, 256 * i : 256 * i + 256]) for i in range(8)])
     return bf(y)
 
 
@@ -281,13 +293,17 @@ def tap(x_hidden):
 def p7_router(xf, gate):
     """gate [256, 8192] codes -> LOGP [M][h 16][256 experts] f32 (box order [row][h][n][16], expert = 16 n + i)"""
     x, w = unbf(xf), unbf(gate)
-    return np.stack([mm(x[:, 512 * h:512 * h + 512], w[:, 512 * h:512 * h + 512]).astype(F32) for h in range(NSL)], 1)
+    return np.stack(
+        [mm(x[:, 512 * h : 512 * h + 512], w[:, 512 * h : 512 * h + 512]).astype(F32) for h in range(NSL)], 1
+    )
 
 
 def p7_shup(xf, shared_up):
     """shared_up [2048, 8192] codes -> SPP [M][n 16][h 16][128] f32: outputs 128 n.., input slice h"""
     x, w = unbf(xf), unbf(shared_up)
-    out = np.stack([mm(x[:, 512 * h:512 * h + 512], w[:, 512 * h:512 * h + 512]).astype(F32) for h in range(NSL)], 1)
+    out = np.stack(
+        [mm(x[:, 512 * h : 512 * h + 512], w[:, 512 * h : 512 * h + 512]).astype(F32) for h in range(NSL)], 1
+    )
     return out.reshape(len(x), NSL, 16, 128).transpose(0, 2, 1, 3)
 
 
@@ -339,15 +355,17 @@ class Experts:
     def get(self, e):
         if e not in self.c:
             g = np.random.default_rng([self.seed, e])
+
             def one(n, k):
                 b = np.frombuffer(g.bytes(n * k // 2), np.uint8).reshape(n, k // 2)
                 c = np.empty((n, k), np.uint8)
                 c[:, 0::2], c[:, 1::2] = b & 15, b >> 4
                 sc = np.frombuffer(g.bytes(n * k // 32), np.uint8).reshape(n, k // 32)
                 return c, (self.lo + sc % (self.hi - self.lo)).astype(np.uint8)
+
             up, ups = one(INTER, H)
             dn, dns = one(H, INTER)
-            self.c[e] = dict(up=up, ups=ups, dn=dn, dns=dns)
+            self.c[e] = dict(up=up, ups=ups, dn=dn, dns=dns)  # noqa: C408
         return self.c[e]
 
     @staticmethod
@@ -366,7 +384,7 @@ def p11_up(xf8q, xf8s, routes, ex):
             out[(r, q)] = np.zeros((32, NSL, 128), np.uint16)
         for h in range(NSL):
             cols = slice(512 * h, 512 * h + 512)
-            wh = Experts.dq(w["up"][:, cols], w["ups"][:, 16 * h:16 * h + 16])
+            wh = Experts.dq(w["up"][:, cols], w["ups"][:, 16 * h : 16 * h + 16])
             y = bf(mm(x[rows][:, cols], wh))
             for i, (r, q) in enumerate(rr):
                 out[(r, q)][:, h] = y[i].reshape(32, 128)
@@ -377,7 +395,7 @@ def p11r_reduce(upp):
     """-> INTER {(row, q): (codes [4096] e4m3, scales [128] e8m0, live [256] u32 words, 16 bits each)}"""
     out = {}
     for k, u in upp.items():
-        h = relu2(fsum([unbf(u[:, i]) for i in range(NSL)]))                   # [32, 128]
+        h = relu2(fsum([unbf(u[:, i]) for i in range(NSL)]))  # [32, 128]
         q, s = mxfp8(h.reshape(INTER))
         nz = (q & 0x7F) != 0
         live = (nz.reshape(-1, 16) * (1 << np.arange(16))).sum(1).astype(np.uint32)
@@ -391,11 +409,11 @@ def p12_down(inter, routes, ex):
     for e, rr in routes.items():
         w = ex.get(e)
         acc = None
-        x = np.stack([mxfp8_dq(*inter[k][:2]) for k in rr])                    # [n, 4096]
+        x = np.stack([mxfp8_dq(*inter[k][:2]) for k in rr])  # [n, 4096]
         parts = []
         for kp in range(8):
             cols = slice(512 * kp, 512 * kp + 512)
-            parts.append(mm(x[:, cols], Experts.dq(w["dn"][:, cols], w["dns"][:, 16 * kp:16 * kp + 16])).astype(F32))
+            parts.append(mm(x[:, cols], Experts.dq(w["dn"][:, cols], w["dns"][:, 16 * kp : 16 * kp + 16])).astype(F32))
         acc = fsum(parts)
         for i, k in enumerate(rr):
             out[k] = acc[i].reshape(256, 32)
@@ -412,7 +430,7 @@ def p13_fold(Y, ssq, routes, weights, ex, M):
             ent[(r, q)] = e
     for r, q in sorted(ent):
         e = ent[(r, q)]
-        s = fsum([ssq[(r, q)][c:c + 1] for c in range(256)])[0]
+        s = fsum([ssq[(r, q)][c : c + 1] for c in range(256)])[0]
         f = (rsq(s, H) * F32(weights[r, q])).astype(F32)
         acc[r] += ((Y[(r, q)].reshape(H) * f).astype(F32) * ex.out_norm[e]).astype(F32)
     return bf(acc)
@@ -425,7 +443,7 @@ def layer(x_bf16, x_hidden, pos, reqs, kv, W, ex, is_glob):
     every intermediate value, keys as the box names."""
     M = len(x_bf16)
     G = range(4)
-    o = [dict() for _ in G]
+    o = [dict() for _ in G]  # noqa: C408
     for g in G:
         d, w = o[g], W[g]
         d["QPP"] = p1_qkv(x_bf16, w["wqkv"])
@@ -437,7 +455,9 @@ def layer(x_bf16, x_hidden, pos, reqs, kv, W, ex, is_glob):
     ar1 = [o[g]["AR1"] for g in G]
     for g in G:
         d, w = o[g], W[g]
-        d["x_hidden1"], d["XF"], d["XF8q"], d["XF8s"] = p6_tail1(ar1, x_hidden, w["post_attn_norm"], w["attn_res_bc"], w["attn_res_rc"], w["ffn_norm"])
+        d["x_hidden1"], d["XF"], d["XF8q"], d["XF8s"] = p6_tail1(
+            ar1, x_hidden, w["post_attn_norm"], w["attn_res_bc"], w["attn_res_rc"], w["ffn_norm"]
+        )
         d["LOGP"] = p7_router(d["XF"], w["gate"])
         d["SPP"] = p7_shup(d["XF"], w["shared_up"])
         d["T8w"], d["T8e"] = p8a_top8(d["LOGP"], w["router_bias"])
@@ -450,8 +470,16 @@ def layer(x_bf16, x_hidden, pos, reqs, kv, W, ex, is_glob):
         d["AR2b"] = p13_fold(d["Y"], d["SSQ"], d["routes"], d["T8w"], ex[g], M)
     for g in G:
         d, w = o[g], W[g]
-        d["x_hidden"], d["x_bf16"] = p14_tail2([o[s]["AR2a"] for s in G], [o[s]["AR2b"] for s in G], d["x_hidden1"], w["shared_out_norm"],
-                                               w["post_ffn_norm"], w["ffn_res_bc"], w["ffn_res_rc"], w["next_norm"])
+        d["x_hidden"], d["x_bf16"] = p14_tail2(
+            [o[s]["AR2a"] for s in G],
+            [o[s]["AR2b"] for s in G],
+            d["x_hidden1"],
+            w["shared_out_norm"],
+            w["post_ffn_norm"],
+            w["ffn_res_bc"],
+            w["ffn_res_rc"],
+            w["next_norm"],
+        )
     return o
 
 
@@ -467,12 +495,27 @@ def rand_weights(seed=2):
     g = np.random.default_rng(seed)
     n = lambda lo, hi, k=H: g.uniform(lo, hi, k).astype(F32)
     d = lambda a, b: bf(g.standard_normal((a, b), F32) / F32(90))
-    bc = n(.05, .5)
-    bc2 = n(.05, .5)
-    return dict(wqkv=d(2560, H), wo=d(H, ATT), gate=bf(g.standard_normal((256, H), F32) * F32(2.5 / np.sqrt(H))), router_bias=n(-.05, .05, 256),
-                shared_up=d(ATT, H), shared_dn=d(H, ATT), q_norm=n(.8, 1.2, HD), k_norm=n(.8, 1.2, HD), post_attn_norm=n(.2, 2), attn_res_bc=bc,
-                attn_res_rc=np.sqrt(1 - bc.astype(np.float64) ** 2).astype(F32), ffn_norm=n(.2, 2), shared_out_norm=n(.2, 2), post_ffn_norm=n(.2, 2),
-                ffn_res_bc=bc2, ffn_res_rc=np.sqrt(1 - bc2.astype(np.float64) ** 2).astype(F32), next_norm=n(.2, 2))
+    bc = n(0.05, 0.5)
+    bc2 = n(0.05, 0.5)
+    return dict(  # noqa: C408
+        wqkv=d(2560, H),
+        wo=d(H, ATT),
+        gate=bf(g.standard_normal((256, H), F32) * F32(2.5 / np.sqrt(H))),
+        router_bias=n(-0.05, 0.05, 256),
+        shared_up=d(ATT, H),
+        shared_dn=d(H, ATT),
+        q_norm=n(0.8, 1.2, HD),
+        k_norm=n(0.8, 1.2, HD),
+        post_attn_norm=n(0.2, 2),
+        attn_res_bc=bc,
+        attn_res_rc=np.sqrt(1 - bc.astype(np.float64) ** 2).astype(F32),
+        ffn_norm=n(0.2, 2),
+        shared_out_norm=n(0.2, 2),
+        post_ffn_norm=n(0.2, 2),
+        ffn_res_bc=bc2,
+        ffn_res_rc=np.sqrt(1 - bc2.astype(np.float64) ** 2).astype(F32),
+        next_norm=n(0.2, 2),
+    )
 
 
 def rand_kv(reqs, is_glob, seed=3):
@@ -483,8 +526,8 @@ def rand_kv(reqs, is_glob, seed=3):
         kv = []
         for amp in (1.0, 2.0):
             v = (g.standard_normal((pos, 2, HD), F32) * F32(amp)).astype(F32)
-            if amp == 1.0:                                                     # keys are RMS-normed in the engine
-                v = (v / np.sqrt((v ** 2).mean(-1, keepdims=True) + 1e-12)).astype(F32)
+            if amp == 1.0:  # keys are RMS-normed in the engine
+                v = (v / np.sqrt((v**2).mean(-1, keepdims=True) + 1e-12)).astype(F32)
             if is_glob:
                 c, s = fp8_row(v)
                 v = unbf(bf(E4M3[c] * s[..., None])).astype(F32)
@@ -505,14 +548,16 @@ def force_routes(n_local, M, rank, seed=4):
         if n_local == 0:
             ids[r] = g.choice(remote, TOPK, replace=False)
             continue
-        k = min(TOPK, n_local) if n_local >= M * TOPK or n_local <= 2 else min(int(g.integers(1, TOPK + 1)), n_local)     # no expert twice in a row
-        if n_local > 2:                                                        # walk through all n_local experts first
+        k = (
+            min(TOPK, n_local) if n_local >= M * TOPK or n_local <= 2 else min(int(g.integers(1, TOPK + 1)), n_local)
+        )  # no expert twice in a row
+        if n_local > 2:  # walk through all n_local experts first
             loc = (used + np.arange(k)) % n_local
             used += k
         else:
             loc = np.arange(k)
         ids[r] = np.concatenate([rank * 64 + loc, g.choice(remote, TOPK - k, replace=False)])
         ids[r] = g.permutation(ids[r])
-    w = g.uniform(.2, 1, (M, TOPK)).astype(F32)
+    w = g.uniform(0.2, 1, (M, TOPK)).astype(F32)
     w = (w / w.sum(1, keepdims=True) * F32(np.sqrt(8))).astype(F32)
     return w, ids

@@ -9,6 +9,7 @@
 Register layout of a row: register 8 i + j of lane l = column 1024 w + 256 i + 8 l + j (i = 0..3), so 128 bits a lane are contiguous in every
 format. Both rms come from one exchange of sums over the 8 waves. All sums have a fixed order: x_hidden has the same bits on the 4 GPUs.
 Outputs: P6 XF and XF8, in the cut 1-6 x_bf16 instead; P14 x_bf16 and the taps."""
+
 from . import lds as L
 from . import regs as R
 from .asm import S
@@ -98,16 +99,18 @@ class Xf8:
         x = [f.sub(8 * i, 8) for i in four]
         for j in (0, 3, 5):
             for i in four:
-                a.i(f"v_max3_num_f32 {e[i]}, {f'|{x[i][0]}|, |{x[i][1]}|, |{x[i][2]}|' if j == 0 else f'{e[i]}, |{x[i][j]}|, |{x[i][j + 1]}|'}")
+                a.i(
+                    f"v_max3_num_f32 {e[i]}, {f'|{x[i][0]}|, |{x[i][1]}|, |{x[i][2]}|' if j == 0 else f'{e[i]}, |{x[i][j]}|, |{x[i][j + 1]}|'}"
+                )
         for i in four:
             a.i(f"v_max_num_f32_e64 {e[i]}, {e[i]}, |{x[i][7]}|")
         for mask in (1, 2):
             for i in four:
                 a.i(dpp("max_num_f32", e[i], e[i], e[i], mask))
         for i in four:
-            a.i(f"v_mul_f32_e32 {e[i]}, 0x3b124925, {e[i]}")                 # / 448
+            a.i(f"v_mul_f32_e32 {e[i]}, 0x3b124925, {e[i]}")  # / 448
         for i in four:
-            a.i(f"v_add_nc_u32_e32 {e[i]}, 0x7fffff, {e[i]}")                # round the exponent up
+            a.i(f"v_add_nc_u32_e32 {e[i]}, 0x7fffff, {e[i]}")  # round the exponent up
         for i in four:
             a.i(f"v_lshrrev_b32_e32 {e[i]}, 23, {e[i]}")
         for i in four:
@@ -116,13 +119,13 @@ class Xf8:
             a.i(f"v_max_u32_e32 {e[i]}, 1, {e[i]}")
         for i in four:
             a.i(f"v_lshlrev_b32_e32 {m[0]}, 23, {e[i]}")
-            a.i(f"v_sub_nc_u32_e32 {m[0]}, 0x7f000000, {m[0]}")              # 2^(127 - e)
+            a.i(f"v_sub_nc_u32_e32 {m[0]}, 0x7f000000, {m[0]}")  # 2^(127 - e)
             a.i(f"v_mov_b32_e32 {m[1]}, {m[0]}")
             pk(a, "mul", x[i], x[i], m)
             a.i(f"v_cvt_scalef32_pk8_fp8_f32 {q.sub(2 * i, 2)}, {x[i]}, 1.0")
         for i in four:
             a.i(f"v_lshlrev_b32_e32 {e[i]}, {self.va[2]}, {e[i]}")
-        for mask in (4, 8):                                                  # 4 blocks of 32 columns -> one dword
+        for mask in (4, 8):  # 4 blocks of 32 columns -> one dword
             for i in four:
                 a.i(dpp("or_b32", e[i], e[i], e[i], mask))
         for i in four:
@@ -155,7 +158,7 @@ class Tail(Phase):
 
     def __init__(self, num, name, inboxes, fields, base, under):
         self.num, self.name, self.boxes, self.prefetch_under = num, name, inboxes, under
-        self.fields, self.base = fields, base                      # descriptor fields of the norm vectors; the scalar load that covers them
+        self.fields, self.base = fields, base  # descriptor fields of the norm vectors; the scalar load that covers them
         self.needs = inboxes
         self.key = f"P{num} vectors"
 
@@ -200,7 +203,7 @@ class Tail(Phase):
         vec = {f: rf.v(32, 2, f) for f in order}
         for f in order:
             if f == "x":
-                p, scope = xh, "DEV"                               # P14: this wave wrote it in P6
+                p, scope = xh, "DEV"  # P14: this wave wrote it in P6
             else:
                 k = (LTAB[self.fields[f]] - LTAB[self.base[0]]) // 4
                 p, scope = ptr.sub(k, 2), ""
@@ -254,7 +257,7 @@ class Tail(Phase):
     # ----
     def run(self, a, sy, rf):
         p14 = self.num == 14
-        self.hooks(a, sy, rf)                                      # preloads of later phases that fit under this wait; for all CUs
+        self.hooks(a, sy, rf)  # preloads of later phases that fit under this wait; for all CUs
         got = rf.claim(self.key)
         skip = a.newlabel("tl")
         a.i(f"s_cmp_ge_u32 {R.C}, {R.M}")
@@ -265,7 +268,7 @@ class Tail(Phase):
         post, x, nw, *sh_norm, bc, rc = got[4:]
         a.c("addresses, all under the wait")
         ptr = []
-        for n in self.boxes:                                       # [source g][stripe 32 w + 8 i + (l >> 2)] row C, 16 (l & 3)
+        for n in self.boxes:  # [source g][stripe 32 w + 8 i + (l >> 2)] row C, 16 (l & 3)
             p = rf.s(2, name=n)
             o = BOX[n].addr(a, p, base=mine, par=R.PAR, c=(R.W, 32, 0))
             a.smul(T[0], R.C, 64)
@@ -295,8 +298,17 @@ class Tail(Phase):
         br = rf.v(32, 2, "br")
         self.dots(a, [(acc.sub(2, 2), rr, rr)])
         src = lambda g: inb.sub(16 * g, 16)
-        ops = lambda b: [Op(inb.sub(16 * g + 4 * i, 4), va_in, ptr[b][0], ptr[b][1] + g * BOX[self.boxes[b]].stride["src"]
-                            + 8 * i * BOX[self.boxes[b]].stride["c"], "SYS") for g in range(4) for i in range(4)]
+        ops = lambda b: [
+            Op(
+                inb.sub(16 * g + 4 * i, 4),
+                va_in,
+                ptr[b][0],
+                ptr[b][1] + g * BOX[self.boxes[b]].stride["src"] + 8 * i * BOX[self.boxes[b]].stride["c"],
+                "SYS",
+            )
+            for g in range(4)
+            for i in range(4)
+        ]
         if p14:
             a.c("shared expert: sum, norm")
             sy.poll(ops(0), self.site(1))
@@ -323,7 +335,7 @@ class Tail(Phase):
             a.i(f"v_add_f32_e32 {s[i]}, {acc[2 * i]}, {acc[2 * i + 1]}")
         self.exchange(a, sy, s, 4, 1 if p14 else 0, self.site(4))
         self.rsq(a, k[0], s[0])
-        a.i(f"v_add_f32_e32 {s[2]}, {s[2]}, {s[2]}")               # |y|^2 = S1 + inv (2 S2 + inv S3)
+        a.i(f"v_add_f32_e32 {s[2]}, {s[2]}, {s[2]}")  # |y|^2 = S1 + inv (2 S2 + inv S3)
         a.i(f"v_fma_f32 {s[2]}, {k[0]}, {s[3]}, {s[2]}")
         a.i(f"v_fma_f32 {s[1]}, {k[0]}, {s[2]}, {s[1]}")
         self.rsq(a, k[2], s[1])
@@ -335,7 +347,7 @@ class Tail(Phase):
         pk(a, "mul", z, z, nw)
         pack(a, bf, z)
         a.c("publish x' first")
-        a.i("s_wait_storecnt 24")                                  # never more than 62 stores open; those of earlier phases are long done
+        a.i("s_wait_storecnt 24")  # never more than 62 stores open; those of earlier phases are long done
         for i in range(4):
             if self.row_major:
                 a.store(va_x, bf.sub(4 * i, 4), xb, 512 * i, "DEV")
@@ -354,7 +366,7 @@ class Tail(Phase):
             xf, xf8 = Xf(a, rf), Xf8(a, rf)
         a.c("empty what this row has read")
         if p14:
-            a.i("s_wait_storecnt 8")                               # 44 stores follow, then 8 of PX
+            a.i("s_wait_storecnt 8")  # 44 stores follow, then 8 of PX
         ones = R.VS
         for v in ones:
             a.i(f"v_mov_b32_e32 {v}, -1")
@@ -363,7 +375,7 @@ class Tail(Phase):
                 for i in range(4):
                     a.store(va_in, ones, p, o + g * BOX[n].stride["src"] + 8 * i * BOX[n].stride["c"], "DEV")
         if p14:
-            if self.build.cfg.phases[0] <= 6:                      # without phases 1-6 nobody writes XF
+            if self.build.cfg.phases[0] <= 6:  # without phases 1-6 nobody writes XF
                 for i in range(4):
                     a.store(xf.va, ones, xf.p, xf.o + 16 * 512 * i, "DEV")
             xf8.reset(a, ones)
@@ -395,7 +407,20 @@ class Tail(Phase):
 
 
 PHASES = {
-    6: Tail(6, "tail 1", ("AR1",), dict(post="post_attn_norm", bc="attn_res_bc", rc="attn_res_rc", next="ffn_norm"), ("post_attn_norm", 8), 5),
-    14: Tail(14, "tail 2", ("AR2a", "AR2b"), dict(post="post_ffn_norm", bc="ffn_res_bc", rc="ffn_res_rc", next="next_norm", shared="shared_out_norm"),
-             ("exp_out_norm", 16), 13),
+    6: Tail(
+        6,
+        "tail 1",
+        ("AR1",),
+        dict(post="post_attn_norm", bc="attn_res_bc", rc="attn_res_rc", next="ffn_norm"),  # noqa: C408
+        ("post_attn_norm", 8),
+        5,
+    ),
+    14: Tail(
+        14,
+        "tail 2",
+        ("AR2a", "AR2b"),
+        dict(post="post_ffn_norm", bc="ffn_res_bc", rc="ffn_res_rc", next="next_norm", shared="shared_out_norm"),  # noqa: C408
+        ("exp_out_norm", 16),
+        13,
+    ),
 }

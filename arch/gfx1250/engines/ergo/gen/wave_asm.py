@@ -1,6 +1,7 @@
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """wave_asm.py: the Asm class of gen_dsp_attn_bf16.py with loads that overwrite registers of earlier VALU instructions."""
+
 from gen_dsp_attn_bf16 import Asm, V
 
 
@@ -8,11 +9,11 @@ class WaveAsm(Asm):
     def __init__(self):
         super().__init__()
         self.lq, self.dq, self.last = [], [], {}
-        self.va = {}                         # address register -> (queue, tag) of the last load that reads it
+        self.va = {}  # address register -> (queue, tag) of the last load that reads it
 
     def valu(self, line, dst, src, ab=None, c=()):
         super().valu(line, dst, src, ab, c)
-        for r in (*dst, *src):               # by number in its bank: g1250_alu_hazards.py does not tell the banks apart
+        for r in (*dst, *src):  # by number in its bank: g1250_alu_hazards.py does not tell the banks apart
             self.last[r & 255] = self.nv - 1
 
     def settle(self, dst, src):
@@ -31,7 +32,11 @@ class WaveAsm(Asm):
         vd, va = V(vd), V(va)
         self.bank(vd, va)
         self.settle(range(vd, vd + n), [va])
-        op = "G1250_ENC_VGLOBAL 0x57, {}, {}, 0, {}, {}, 0" if tr else f"G1250_GLOBAL_LOAD_B{32 * n} {{}}, {{}}, {{}}, {{}}"
+        op = (
+            "G1250_ENC_VGLOBAL 0x57, {}, {}, 0, {}, {}, 0"
+            if tr
+            else f"G1250_GLOBAL_LOAD_B{32 * n} {{}}, {{}}, {{}}, {{}}"
+        )
         self.s(op.format(vd & 255, va & 255, sb, off) + (", M_SCOPE_DEV" if tag[0] == "part" else ""))
         self.lq.append(tag)
         self.va[int(va)] = (self.lq, tag)
@@ -77,8 +82,12 @@ class WaveAsm(Asm):
         self.bank(vd, va, vb, vd if acc else None)
         w1 = 0x18000000 | ((256 + (vd & 255) if acc else 0x80) << 18) | ((256 + (vb & 255)) << 9) | (256 + (va & 255))
         src = [*range(va, va + 8), *range(vb, vb + 8)]
-        self.valu(f"dd 0x{0xCC620000 | (vd & 255):08x}, 0x{w1:08x}   ; v_wmma_f32_16x16x32_bf16", range(vd, vd + 8),
-                  src + (list(range(vd, vd + 8)) if acc else []), ab=src)
+        self.valu(
+            f"dd 0x{0xCC620000 | (vd & 255):08x}, 0x{w1:08x}   ; v_wmma_f32_16x16x32_bf16",
+            range(vd, vd + 8),
+            src + (list(range(vd, vd + 8)) if acc else []),
+            ab=src,
+        )
 
     def add64(self, d, x, b32):
         self.s(f"R4_S_ADD_CO_U32 {d}, {x}, {b32}")

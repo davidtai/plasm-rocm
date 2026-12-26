@@ -19,6 +19,7 @@ Kernarg (80 B):
   +0x40 u64 bt2       +0x48 u32 n_entries +0x4C u32 mpr
 Launch: block 256, grid = total pages * 256, LDS 0.
 """
+
 import sys
 from pathlib import Path
 
@@ -74,10 +75,10 @@ e(f"    R4_S_ADD_CO_CI_U32 {S_T1}, {S_T1}, R_IMM(0)")
 e("    R4_S_BRANCH .find")
 e(".found:")
 # row = slot * mpr + p (entry index into bt / bt2), byte offset 4 row
-e(f"    R4_S_SUB_CO_U32 {S_T3}, {S_J}, {S_E + 2}")          # p
+e(f"    R4_S_SUB_CO_U32 {S_T3}, {S_J}, {S_E + 2}")  # p
 e(f"    R4_S_MUL_I32 {S_ROW}, {S_E}, {S_MPR}")
 e(f"    R4_S_ADD_CO_U32 {S_ROW}, {S_ROW}, {S_T3}")
-e(f"    R4_S_LSHL_B32 {S_ROW}, {S_ROW}, R_IMM(2)")          # < 4 GiB: 128 x 66560 x 4
+e(f"    R4_S_LSHL_B32 {S_ROW}, {S_ROW}, R_IMM(2)")  # < 4 GiB: 128 x 66560 x 4
 e(f"    R4_S_ADD_CO_U32    {S_T0}, {S_BT}, {S_ROW}")
 e(f"    R4_S_ADD_CO_CI_U32 {S_T1}, {S_BT + 1}, R_IMM(0)")
 e(f"    R4_S_LOAD_B32 {S_SRC}, {S_T0}, 0")
@@ -88,10 +89,10 @@ e("    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0")
 e(f"    R4_V_ADD_NC_U32_E32 1, {S_T0}, 1")
 e("    R4_V_LSHRREV_B32_E32 2, R_IMM(3), 0")
 e("    R4_V_AND_B32_E32 2, R_IMM(1), 2")
-e("    R4_V_LSHLREV_B32_E32 2, R_IMM(4), 2")                # 16 kvh
-e("    R4_V_LSHRREV_B32_E32 3, R_IMM(4), 0")                # row
+e("    R4_V_LSHLREV_B32_E32 2, R_IMM(4), 2")  # 16 kvh
+e("    R4_V_LSHRREV_B32_E32 3, R_IMM(4), 0")  # row
 e("    R4_V_ADD_NC_U32_E32 2, R_VSRC(2), 3")
-e("    R4_V_LSHLREV_B32_E32 2, R_IMM(2), 2")                # 4 (16 kvh + row)
+e("    R4_V_LSHLREV_B32_E32 2, R_IMM(2), 2")  # 4 (16 kvh + row)
 e(f"    R4_S_LSHL_B32 {S_T0}, {S_SRC}, R_IMM(7)")
 e(f"    R4_V_ADD_NC_U32_E32 2, {S_T0}, 2")
 e(f"    R4_S_LSHL_B32 {S_T0}, {S_J}, R_IMM(13)")
@@ -133,5 +134,6 @@ e("    times 4096 dd 0xBF800000")
 
 (OUT_DIR / f"{NAME}.asm").write_text("\n".join(out) + "\n")
 (OUT_DIR / f"{NAME}.inc").write_text(
-    f"%define {NAME.upper()}_BLOCK_X 256\n%define {NAME.upper()}_LDS 0\n%define {NAME.upper()}_KARG_SIZE 80\n")
+    f"%define {NAME.upper()}_BLOCK_X 256\n%define {NAME.upper()}_LDS 0\n%define {NAME.upper()}_KARG_SIZE 80\n"
+)
 print(f"Generated {NAME}")

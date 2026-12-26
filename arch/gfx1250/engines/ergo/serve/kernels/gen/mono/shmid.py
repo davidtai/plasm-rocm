@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 """shmid.py: P9, middle of the shared expert (DESIGN.md 6.8): CU 16 r + n, wave 0: outputs 128 n ..+127 of row r: sum over the 16 slices,
 ReLU^2, BF16 -> MID, 8 copies. One tile (r < 16), so the other waves have no task."""
+
 from . import regs as R
 from .boxes import BOX
 from .phase import Phase

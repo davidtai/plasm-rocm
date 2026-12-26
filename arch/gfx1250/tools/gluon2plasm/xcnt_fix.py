@@ -27,8 +27,24 @@ RX_REG = re.compile(r"([vs])(?:\[(\d+):(\d+)\]|(\d+))$")
 RX_MSB = re.compile(r"\bG1250_S_SET_VGPR_MSB\s+(\w+)")
 FIX = "    G1250_S_WAIT_XCNT 0x0                                                      ; plasm: xcnt WAR fix"
 # scalar instructions without a destination (their first operand is a source)
-NO_DST = ("s_cmp", "s_bitcmp", "s_wait", "s_set", "s_barrier", "s_sendmsg", "s_branch", "s_cbranch", "s_delay", "s_endpgm", "s_nop",
-          "s_prefetch", "s_clause", "s_dcache", "s_icache", "s_sleep")
+NO_DST = (
+    "s_cmp",
+    "s_bitcmp",
+    "s_wait",
+    "s_set",
+    "s_barrier",
+    "s_sendmsg",
+    "s_branch",
+    "s_cbranch",
+    "s_delay",
+    "s_endpgm",
+    "s_nop",
+    "s_prefetch",
+    "s_clause",
+    "s_dcache",
+    "s_icache",
+    "s_sleep",
+)
 
 
 def regs(text, bank=0):
@@ -53,14 +69,14 @@ def dst_regs(op, args, msb):
         half = re.sub(r"^\s*v_dual_\w+\s+", "", half)
         ops = operands(half)
         out |= regs(ops[0], msb >> 6)
-        if op.startswith("v_") and "_co_" in op and len(ops) > 1:       # carry out
+        if op.startswith("v_") and "_co_" in op and len(ops) > 1:  # carry out
             out |= regs(ops[1])
     return out
 
 
 def overwrite(lines, i, label, msb):
     """line of the first write to an operand of the async load in line i that no wait precedes, or None"""
-    a = operands(RX_TXT.search(lines[i])[2])                            # LDS address, global address, SGPR base
+    a = operands(RX_TXT.search(lines[i])[2])  # LDS address, global address, SGPR base
     live = regs(a[0], msb[i] >> 6) | regs(a[1], msb[i] & 3) | regs(a[2])
     todo, seen = [i + 1], set()
     while todo:
@@ -85,9 +101,9 @@ def check(path, fix):
     lines = Path(path).read_text().split("\n")
     hits = []
     loads = [i for i, l in enumerate(lines) if (t := RX_TXT.search(l)) and t[1].startswith("global_load_async_to_lds")]
-    for i in reversed(loads):                                           # last first: its wait may cover the loads before it
+    for i in reversed(loads):  # last first: its wait may cover the loads before it
         label, msb, mode = {}, [], 0
-        for n, l in enumerate(lines):                                   # the bank state in file order holds on every path
+        for n, l in enumerate(lines):  # the bank state in file order holds on every path
             if m := RX_LABEL.match(l):
                 label[m[1]] = n
             msb.append(mode)

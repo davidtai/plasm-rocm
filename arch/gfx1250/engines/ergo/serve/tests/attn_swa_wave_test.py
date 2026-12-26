@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """k_cb_attn_swa_wNN_ergo (sliding-window attention of a large step, one dispatch) against a numpy reference and against the
@@ -16,6 +15,7 @@ more than 192 tiles).
              uses in steps of up to 512 rows, "new" is what --swa-wave picks. The engine runs q8 and q16 without a barrier between them,
              the test has one: the pair takes at most "current", at least the slower one alone
 """
+
 import argparse
 import os
 import sys
@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from attn_swa_fused_test import MPR, NPAGE, WIN, pages_of, pool, reference
 from qkv_fused_test import F32, Spec, cold_copy, dec, enc
 
-WAVES = {"w16": 4, "w32": 2}                              # workgroups a (tile, KV head)
+WAVES = {"w16": 4, "w32": 2}  # workgroups a (tile, KV head)
 OUTB = 4700 * 4096
 
 
@@ -41,19 +41,20 @@ def make_step(rng, reqs, ids, small=8):
     bt = np.full((len(reqs), MPR), 0xFFFFFFFF, np.uint32)
     need = sorted({(int(t[2]), p) for t in t8 for p in pages_of(int(t[1]), int(t[3]))})
     assert len(need) <= len(ids) and max(p for _, p in need) < MPR
-    pick = rng.permutation(len(ids) - 1)[:len(need)]
-    pick[0] = len(ids) - 1                                # the pool's last page is always in use
+    pick = rng.permutation(len(ids) - 1)[: len(need)]
+    pick[0] = len(ids) - 1  # the pool's last page is always in use
     for (s, p), i in zip(need, pick):
         bt[s, p] = ids[i]
     q = (rng.standard_normal((r, 16, 128)) * rng.uniform(0.3, 3, (r, 16, 1))).astype(F32)
     u = lambda x: np.array(x or [(0, 0, 0, 0)], np.uint32)
-    return dict(M=r, nt=len(t8), nd=len(dq), np=len(pf), tiles=u(t8), dq=u(dq), pf=u(pf), bt=bt, q=q)
+    return dict(M=r, nt=len(t8), nd=len(dq), np=len(pf), tiles=u(t8), dq=u(dq), pf=u(pf), bt=bt, q=q)  # noqa: C408
 
 
 def step_of(rng, M, ndec, nreq):
     left = M - 7 * ndec
     return [(int(rng.integers(520, 8000)), 7) for _ in range(ndec)] + [
-        (int(rng.integers(0, 6000)), left // nreq + (i < left % nreq)) for i in range(nreq)]
+        (int(rng.integers(0, 6000)), left // nreq + (i < left % nreq)) for i in range(nreq)
+    ]
 
 
 def splits(c):
@@ -68,15 +69,35 @@ def picked(c):
 def current(c, which=("q8", "q16"), ns=1):
     o, ml = [], f"part {512 << 20}"
     for k, n, lst, block in (("q8", c["nd"], "dq", 64), ("q16", c["np"], "pf", 128)):
-        a = [(0, "ptr", "part" if ns > 1 else "out"), (8, "ptr" if ns > 1 else "null", ml), (16, "ptr", "q"), (24, "ptr", "kp"),
-             (32, "ptr", "vp"), (40, "null", None), (48, "null", None), (56, "ptr", "bt"), (64, "ptr", lst), (76, "u32", MPR), (80, "u32", WIN), (84, "u32", c["M"]),
-             (88, "u32", ns if ns > 1 else 0), (96, "null", None)]
+        a = [
+            (0, "ptr", "part" if ns > 1 else "out"),
+            (8, "ptr" if ns > 1 else "null", ml),
+            (16, "ptr", "q"),
+            (24, "ptr", "kp"),
+            (32, "ptr", "vp"),
+            (40, "null", None),
+            (48, "null", None),
+            (56, "ptr", "bt"),
+            (64, "ptr", lst),
+            (76, "u32", MPR),
+            (80, "u32", WIN),
+            (84, "u32", c["M"]),
+            (88, "u32", ns if ns > 1 else 0),
+            (96, "null", None),
+        ]
         if n and k in which:
-            o.append(dict(k=f"k_cb_attn_bf16kvw_{k}_ergo", block=block, grid=n * 2 * ns, lds=215040, kargs=112, args=a))
+            o.append(dict(k=f"k_cb_attn_bf16kvw_{k}_ergo", block=block, grid=n * 2 * ns, lds=215040, kargs=112, args=a))  # noqa: C408
     if ns > 1:
-        a = [(0, "ptr", "out"), (8, "ptr", "part"), (16, "ptr", ml), (24, "null", None), (32, "u32", c["M"] * 16), (36, "u32", ns),
-             (40, "null", None)]
-        o.append(dict(k="k_cb_gqa_splitkv_merge_bf16_ergo", block=32, grid=c["M"] * 16, lds=0, kargs=48, args=a))
+        a = [
+            (0, "ptr", "out"),
+            (8, "ptr", "part"),
+            (16, "ptr", ml),
+            (24, "null", None),
+            (32, "u32", c["M"] * 16),
+            (36, "u32", ns),
+            (40, "null", None),
+        ]
+        o.append(dict(k="k_cb_gqa_splitkv_merge_bf16_ergo", block=32, grid=c["M"] * 16, lds=0, kargs=48, args=a))  # noqa: C408
     return o
 
 
@@ -84,18 +105,30 @@ def new(c, im):
     if im == "split":
         return (new(dict(c, nt=c["nd"]), "w16 dq") if c["nd"] else []) + current(c, ("q16",))
     im, lst = im.split() if " " in im else (im, "tiles")
-    a = [(0, "ptr", "out"), (8, "null", None), (16, "ptr", "q"), (24, "ptr", "kp"), (32, "ptr", "vp"), (40, "null", None),
-         (56, "ptr", "bt"), (64, "ptr", lst), (76, "u32", MPR), (80, "u32", WIN)]
-    return [dict(k=f"k_cb_attn_swa_{im}_ergo", block=32, grid=c["nt"] * 2 * WAVES[im], lds=0, kargs=96, args=a)]
+    a = [
+        (0, "ptr", "out"),
+        (8, "null", None),
+        (16, "ptr", "q"),
+        (24, "ptr", "kp"),
+        (32, "ptr", "vp"),
+        (40, "null", None),
+        (56, "ptr", "bt"),
+        (64, "ptr", lst),
+        (76, "u32", MPR),
+        (80, "u32", WIN),
+    ]
+    return [dict(k=f"k_cb_attn_swa_{im}_ergo", block=32, grid=c["nt"] * 2 * WAVES[im], lds=0, kargs=96, args=a)]  # noqa: C408
 
 
 def check(a, big):
     rng, ok, npage = np.random.default_rng(12), True, 131072 if big else NPAGE
     s = Spec(a, "wbig" if big else "wchk")
     ids = np.arange(NPAGE)
-    if big:                                               # around every power of two, and random ones
-        ids = np.array([p for b in range(11, 18) for p in (2**b - 1, 2**b, 2**b + 1) if p < npage] + [0, 1, npage - 2, npage - 1])
-        ids = np.unique(np.concatenate([ids, rng.permutation(npage)[:NPAGE - len(ids)]]))
+    if big:  # around every power of two, and random ones
+        ids = np.array(
+            [p for b in range(11, 18) for p in (2**b - 1, 2**b, 2**b + 1) if p < npage] + [0, 1, npage - 2, npage - 1]
+        )
+        ids = np.unique(np.concatenate([ids, rng.permutation(npage)[: NPAGE - len(ids)]]))
         ids = ids[-NPAGE:]
     K = enc(rng.standard_normal((len(ids), 16, 2, 128)).astype(F32))
     V = enc((rng.standard_normal((len(ids), 16, 2, 128)) * 2).astype(F32))
@@ -103,11 +136,25 @@ def check(a, big):
     s.buf("out", OUTB)
     end, steps = MPR * 16, []
     if not a.steps_only:
-        steps += [("1 row", [(0, 1)]), ("1 row", [(700, 1)]), ("8 rows", [(0, 8)]), ("8 rows", [(506, 8)]), ("7 rows", [(8000, 7)])]
-        steps += [("table end", [(end - 8, 8)]), ("table end", [(end - 24, 7), (end - 8, 7), (end - 1, 1), (end - 90, 90)])]
-        steps += [("window start", [(512 + i, 8) for i in range(16)]), ("window start", [(528 + i, 7) for i in range(16)]),
-                  ("window filling", [(496 + i, 8) for i in range(16)]), ("short", [(9 * i, 7) for i in range(16)]),
-                  ("short prefill", [(0, 100)]), ("short prefill", [(3, 61), (480, 77)])]
+        steps += [
+            ("1 row", [(0, 1)]),
+            ("1 row", [(700, 1)]),
+            ("8 rows", [(0, 8)]),
+            ("8 rows", [(506, 8)]),
+            ("7 rows", [(8000, 7)]),
+        ]
+        steps += [
+            ("table end", [(end - 8, 8)]),
+            ("table end", [(end - 24, 7), (end - 8, 7), (end - 1, 1), (end - 90, 90)]),
+        ]
+        steps += [
+            ("window start", [(512 + i, 8) for i in range(16)]),
+            ("window start", [(528 + i, 7) for i in range(16)]),
+            ("window filling", [(496 + i, 8) for i in range(16)]),
+            ("short", [(9 * i, 7) for i in range(16)]),
+            ("short prefill", [(0, 100)]),
+            ("short prefill", [(3, 61), (480, 77)]),
+        ]
         steps += [("mixed", list(zip(rng.integers(0, 1200, t), rng.integers(1, 9, t)))) for t in (2, 9, 25, 32)]
     for M in a.rows:
         for nd, nr in ((6, 1 + M % 4), (0, 2)) if not big else ((6, 3),):
@@ -136,17 +183,23 @@ def check(a, big):
                 ok &= same
                 line[-1] += "" if same else ", NOT THE SAME BITS TWICE"
                 continue
-            x = dec(r[:M * 2048].reshape(M, 16, 128)).astype(np.float64)
-            e = np.abs(x - ref).max(-1) / np.abs(ref).max(-1)             # a row and head, relative to its largest element
+            x = dec(r[: M * 2048].reshape(M, 16, 128)).astype(np.float64)
+            e = np.abs(x - ref).max(-1) / np.abs(ref).max(-1)  # a row and head, relative to its largest element
             base = x if base is None else base
-            stray, good = int(r[M * 2048:].any()), bool(np.isfinite(x).all() and e.max() < 1.2e-2)
+            stray, good = int(r[M * 2048 :].any()), bool(np.isfinite(x).all() and e.max() < 1.2e-2)
             d = float((np.abs(x - base).max(-1) / np.abs(ref).max(-1)).max())
-            line.append(f"{ver} {e.max():.1e} / {e.mean():.1e}" + ("" if ver == "current" else f", to current {d:.1e}") + (" STRAY" if stray else ""))
+            line.append(
+                f"{ver} {e.max():.1e} / {e.mean():.1e}"
+                + ("" if ver == "current" else f", to current {d:.1e}")
+                + (" STRAY" if stray else "")
+            )
             if ver != "current":
                 ok &= good and not stray
                 line[-1] += "" if good and not stray else f"   BAD (first row {int(np.argmax(~(e.max(-1) < 1.2e-2)))})"
-        print(f"{name:15s} M {M:4d}, {c['nt']:3d} tiles, positions {min(p for p, _ in reqs)}..{max(p + n for p, n in reqs) - 1}: "
-              "error max / mean " + "; ".join(line))
+        print(
+            f"{name:15s} M {M:4d}, {c['nt']:3d} tiles, positions {min(p for p, _ in reqs)}..{max(p + n for p, n in reqs) - 1}: "
+            "error max / mean " + "; ".join(line)
+        )
     print("ALL OK" if ok else "FAILED")
     return ok
 
@@ -164,24 +217,32 @@ def timing(a):
         for nd in (6, 0):
             c = make_step(rng, step_of(rng, M, nd, 2), ids)
             sub = {n: f"{n}_{M}_{nd}" for n in ("q", "bt", "tiles", "dq", "pf")}
-            for n in sub:
+            for n in sub:  # noqa: PLC0206
                 s.arr(sub[n], c[n])
             for ver in vers:
                 if nd == 0 and "alone" in ver:
                     continue
                 s.L.append("stage clear")
                 for i in range(NL):
-                    for d in (new(c, picked(c) if ver == "new" else ver) if ver == "new" or ver in a.images else
-                              current(c, ver.split()[:1]) if "alone" in ver else current(c, ns=splits(c))):
+                    for d in (
+                        new(c, picked(c) if ver == "new" else ver)
+                        if ver == "new" or ver in a.images
+                        else current(c, ver.split()[:1])
+                        if "alone" in ver
+                        else current(c, ns=splits(c))
+                    ):
                         s.kern(d, dict(sub, kp=f"kp{i}", vp=f"vp{i}"), cold_copy(a, d["k"], i) if a.cold else None)
                         s.L.append("stage")
                 s.L.append("timestaged 3 40")
-                tag.append((M, nd, f'{c["nt"]:3d} tiles, {splits(c)} splits, new = {picked(c)}', ver, len(s.L)))
+                tag.append((M, nd, f"{c['nt']:3d} tiles, {splits(c)} splits, new = {picked(c)}", ver, len(s.L)))
     r = s.go()
     for M in a.rows:
         for nd in (6, 0):
             x = {v: (r[ln] / NL, nt) for m, n, nt, v, ln in tag if (m, n) == (M, nd)}
-            print(f"{M:4d} rows, {nd} decode tiles, {x['current'][1]}: " + ", ".join(f"{v} {t:6.2f} us" for v, (t, _) in x.items()))
+            print(
+                f"{M:4d} rows, {nd} decode tiles, {x['current'][1]}: "
+                + ", ".join(f"{v} {t:6.2f} us" for v, (t, _) in x.items())
+            )
 
 
 def main():

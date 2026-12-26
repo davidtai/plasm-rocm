@@ -6,6 +6,7 @@ up      CU (slice h, group n), wave w: outputs 256 n + 32 w ..+31 of every activ
         x stays in registers for the whole phase, lane = row, and the store of an expert keeps only its own rows -> UPP
 reduce  route (row r, pick q), outputs 128 d ..+127: CU 32 q + d, wave r & 7. So a wave has at most two routes a layer, rows w and w + 8. It serves the
         route of expert number j after its own up item j + BEHIND, when the other CUs are normally done with j -> INTER (codes and scales; no live words)"""
+
 from . import lds as L
 from . import regs as R
 from .asm import S
@@ -15,7 +16,7 @@ from .phase import Phase
 
 BEHIND = 2
 NONE = 255
-XROW = 528                                  # bytes a row in XE: 512 codes, 16 scales
+XROW = 528  # bytes a row in XE: 512 codes, 16 scales
 
 
 class Up(Phase):
@@ -34,7 +35,7 @@ class Up(Phase):
     def run(self, a, sy, rf):
         """XE is complete and T8CNT was waited for by every C wave of the CU; NEX and AM are set (P7, P8)"""
         got = rf.claim("P11")
-        if got is None:                                                  # a build without P8's hooks
+        if got is None:  # a build without P8's hooks
             self.prefetch(a, sy, rf, None)
             got = rf.claim("P11")
         idx = got[0]
@@ -57,7 +58,7 @@ class Up(Phase):
         a.i(f"v_add_nc_u32_e32 {vxe[1]}, 0x{L.XE.at:x}, {vxe[1]}")
         a.i(f"v_lshl_add_u32 {vxe[0]}, {q}, 4, {vxe[1]}")
         a.i(f"v_lshlrev_b32_e32 {vrow}, {BOX['UPP'].stride['row'].bit_length() - 1}, {vrow}")
-        a.i(f"v_lshl_add_u32 {vrow}, {q}, 4, {vrow}")                    # row, half of a block of 16 columns
+        a.i(f"v_lshl_add_u32 {vrow}, {q}, 4, {vrow}")  # row, half of a block of 16 columns
         a.i(f"s_lshr_b32 {t}, {R.W}, 2")
         a.i(f"s_lshl1_add_u32 {t}, {R.N}, {t}")
         o = BOX["UPP"].addr(a, out, d=t, h=R.H)
@@ -77,7 +78,7 @@ class Up(Phase):
         a.i(f"v_lshl_add_u32 {vout}, {q}, {BOX['UPP'].stride['pick'].bit_length() - 1}, {vrow}")
         cell = sy.take("W1", i)
         weights(a, sy, cell, va, vs, w, ws, 0, range(4))
-        sy.release(cell)                                                 # as soon as the weights are in registers: the loader waits for the slot
+        sy.release(cell)  # as soon as the weights are in registers: the loader waits for the slot
         a.i(f"s_cmp_lg_u32 {i}, 0")
         a.br("scc1", have)
         a.c("first item: x of all rows, 16 rows x 512 codes, 4 scale bytes a K tile")
@@ -90,7 +91,7 @@ class Up(Phase):
             products(a, y, w, x, ws, xs, k, k)
         for k in range(8):
             a.i(f"v_cvt_pk_bf16_f32 {y[k]}, {y[2 * k]}, {y[2 * k + 1]}")
-        a.i("s_wait_storecnt 56")                                        # 62 may be open
+        a.i("s_wait_storecnt 56")  # 62 may be open
         a.exec_(rm)
         for blk in range(2):
             a.store(vout, y.sub(4 * blk, 4), out, o + 32 * blk, "DEV")
@@ -113,7 +114,7 @@ class Up(Phase):
         a.i(f"s_lshr_b32 {t}, {R.C}, 5")
         a.i(f"s_and_b32 {u}, {t}, 4")
         a.i(f"s_lshl3_add_u32 {u}, {R.W}, {u}")
-        a.i(f"v_lshlrev_b32_e32 {v}, 6, {R.VLANE}")                      # lane 1: 8 rows on
+        a.i(f"v_lshlrev_b32_e32 {v}, 6, {R.VLANE}")  # lane 1: 8 rows on
         a.i(f"v_add_nc_u32_e32 {v}, {u}, {v}")
         a.exec_(3)
         a.ds_load(v, v, L.T8E, "mine")
@@ -207,7 +208,7 @@ class Up(Phase):
         a.i(f"s_lshl_b32 {t}, {d}, 2")
         a.add64(inter, p, t)
         a.i(f"v_mov_b32_e32 {m}, {hi}")
-        a.exec_(3)                                                       # no flag: the reader tests every dword. Two lanes write the same
+        a.exec_(3)  # no flag: the reader tests every dword. Two lanes write the same
         a.store(R.VZERO, m, inter, o + 640, "DEV")
         a.exec_(-1)
         a.br("", again)
@@ -224,17 +225,17 @@ class Up(Phase):
         a.i(f"s_bfm_b32 {bit}, {rows}, 0")
         a.i(f"s_lshl_b32 {t}, {bit}, 16")
         a.i(f"s_or_b32 {bit}, {bit}, {t}")
-        if point == "PX":                                                # T8E in LDS: a byte a pick, NONE = not here
+        if point == "PX":  # T8E in LDS: a byte a pick, NONE = not here
             a.i(f"v_lshlrev_b32_e32 {va}, 3, {va}")
             a.ds_load(e.sub(0, 2), va, L.T8E, "t8e")
             a.dneed("t8e")
-            a.exec_(bit)                                                  # T8E of rows >= M is not written
+            a.exec_(bit)  # T8E of rows >= M is not written
             for q in range(8):
                 a.i(f"v_bfe_u32 {e[2]}, {e[q >> 2]}, {8 * (q & 3)}, 8")
                 a.i(f"v_cmp_ne_u32_e32 vcc_lo, {NONE}, {e[2]}")
                 a.i(f"s_mov_b32 {m[q]}, vcc_lo")
             a.exec_(-1)
-        else:                                                            # E1: the ids of the layer before, from memory
+        else:  # E1: the ids of the layer before, from memory
             a.i(f"v_lshlrev_b32_e32 {va}, 6, {va}")
             a.i(f"s_cmp_eq_u32 {bit}, 0")
             skip, have = a.newlabel("e1a"), a.newlabel("e1b")
@@ -243,7 +244,7 @@ class Up(Phase):
             a.exec_(bit)
             for j in range(2):
                 a.load(e.sub(4 * j, 4), va, p, o + 32 + 16 * j, "t8", "DEV")
-            a.need("t8")                                                  # only the rows of the layer before have ids: compare in their lanes
+            a.need("t8")  # only the rows of the layer before have ids: compare in their lanes
             for q in range(8):
                 a.i(f"v_lshrrev_b32_e32 {e[q]}, 6, {e[q]}")
                 a.i(f"v_cmp_eq_u32_e32 vcc_lo, {R.RANK}, {e[q]}")
@@ -295,8 +296,8 @@ class Up(Phase):
         o = BOX["INTER"].addr(a, p, row=R.W, pick=u, kp=R.T[5])
         a.i(f"v_mov_b32_e32 {va}, {R.T[6]}")
         a.i(f"v_lshlrev_b32_e32 {e[0]}, 7, {va}")
-        a.i(f"v_lshl_add_u32 {e[0]}, {R.VLANE}, 2, {e[0]}")               # codes: 128 (d & 3) + 4 lane
-        a.i(f"v_lshlrev_b32_e32 {va}, 2, {va}")                           # scales: 4 (d & 3)
+        a.i(f"v_lshl_add_u32 {e[0]}, {R.VLANE}, 2, {e[0]}")  # codes: 128 (d & 3) + 4 lane
+        a.i(f"v_lshlrev_b32_e32 {va}, 2, {va}")  # scales: 4 (d & 3)
         for j in range(2):
             no = a.newlabel("ri")
             a.sadd(u, R.W, 8 * j)

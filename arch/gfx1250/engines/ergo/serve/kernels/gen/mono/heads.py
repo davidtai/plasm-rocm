@@ -3,6 +3,7 @@
 """heads.py: P2 (DESIGN.md 6.4): one wave a head. Task t = 20 r + j on CU t & 255, wave t >> 8: j < 16 Q head, 16, 17 K, 18, 19 V.
 Sum of the 16 partials of QPP, q / k RMSNorm, RoPE (sliding layers), Q / sqrt(128) -> QH; K, V -> page of the KV cache and KVN.
 The arithmetic is that of k_cb_qkv_fused (gen_qkv_fused.py: rope(), epilogue()), step by step: old keys come from there."""
+
 from . import regs as R
 from .asm import S
 from .boxes import BOX, KARG, LTAB
@@ -11,12 +12,72 @@ from .sync import Op
 
 QPP, QH, KVN = BOX["QPP"], BOX["QH"], BOX["KVN"]
 # f32(1e6 ^ (-2 i / 128)), the table of gen_qkv_fused.py
-FREQ = (0x3f800000, 0x3f4e4bad, 0x3f263de0, 0x3f05f6ee, 0x3ed7e89b, 0x3eadfd00, 0x3e8c3504, 0x3e61f836, 0x3e361888, 0x3e12bd91, 0x3dec7fd7,
-        0x3dbe94c7, 0x3d99940e, 0x3d778513, 0x3d47763f, 0x3d20bc1f, 0x3d0186e3, 0x3cd0c1a7, 0x3ca8398c, 0x3c879008, 0x3c5a7bf5, 0x3c301053,
-        0x3c0de12d, 0x3be4aa49, 0x3bb8449d, 0x3b947dae, 0x3b6f5211, 0x3b40dac6, 0x3b1b690c, 0x3afa78ee, 0x3ac9d761, 0x3aa2a6f9, 0x3a831270,
-        0x3a533f28, 0x3a2a3b42, 0x3a092e06, 0x39dd172a, 0x39b229fd, 0x398f9273, 0x39676491, 0x393a7759, 0x39164327, 0x38f22ce7, 0x38c327b7,
-        0x389d43a4, 0x387d75d3, 0x384c3fc4, 0x382497ae, 0x3804a2b5, 0x37d5c443, 0x37ac431d, 0x378ad0f2, 0x375fba55, 0x37344a0a, 0x371148e4,
-        0x36ea273c, 0x36bcb0c0, 0x36980e06, 0x3675106b, 0x36457bae, 0x361f23ec, 0x36003dec, 0x35ceaf80, 0x35a68e49)
+FREQ = (
+    0x3F800000,
+    0x3F4E4BAD,
+    0x3F263DE0,
+    0x3F05F6EE,
+    0x3ED7E89B,
+    0x3EADFD00,
+    0x3E8C3504,
+    0x3E61F836,
+    0x3E361888,
+    0x3E12BD91,
+    0x3DEC7FD7,
+    0x3DBE94C7,
+    0x3D99940E,
+    0x3D778513,
+    0x3D47763F,
+    0x3D20BC1F,
+    0x3D0186E3,
+    0x3CD0C1A7,
+    0x3CA8398C,
+    0x3C879008,
+    0x3C5A7BF5,
+    0x3C301053,
+    0x3C0DE12D,
+    0x3BE4AA49,
+    0x3BB8449D,
+    0x3B947DAE,
+    0x3B6F5211,
+    0x3B40DAC6,
+    0x3B1B690C,
+    0x3AFA78EE,
+    0x3AC9D761,
+    0x3AA2A6F9,
+    0x3A831270,
+    0x3A533F28,
+    0x3A2A3B42,
+    0x3A092E06,
+    0x39DD172A,
+    0x39B229FD,
+    0x398F9273,
+    0x39676491,
+    0x393A7759,
+    0x39164327,
+    0x38F22CE7,
+    0x38C327B7,
+    0x389D43A4,
+    0x387D75D3,
+    0x384C3FC4,
+    0x382497AE,
+    0x3804A2B5,
+    0x37D5C443,
+    0x37AC431D,
+    0x378AD0F2,
+    0x375FBA55,
+    0x37344A0A,
+    0x371148E4,
+    0x36EA273C,
+    0x36BCB0C0,
+    0x36980E06,
+    0x3675106B,
+    0x36457BAE,
+    0x361F23EC,
+    0x36003DEC,
+    0x35CEAF80,
+    0x35A68E49,
+)
 F440, INV440, INVSQRT128 = 0x43DC0000, 0x3B14F209, 0x3DB504F3
 
 
@@ -46,14 +107,33 @@ class Heads(Phase):
     def under_p1(self, a, sy, rf, step):
         T = R.T
         if step == 0:
-            c = self.c = dict(r=rf.s(name="row"), j=rf.s(name="head"), glob=rf.s(name="is_glob"), pos=rf.s(2, name="pos, slot"),
-                              page=rf.s(name="page"), kv=rf.s(2, name="K or V"), ks=rf.s(2, name="Ks or Vs"),
-                              nw=rf.v(4, 2, "norm weights"), cs=rf.v(4, 2, "cos, sin"))
-            self.p = dict(args=rf.s(8, name="bt_full, bt_swa, tok_meta, max_pages_req"), kn=rf.s(4, name="q_norm, k_norm"),
-                          kvp=rf.s(8, name="K, V, Ks, Vs"))
+            c = self.c = dict(  # noqa: C408
+                r=rf.s(name="row"),
+                j=rf.s(name="head"),
+                glob=rf.s(name="is_glob"),
+                pos=rf.s(2, name="pos, slot"),
+                page=rf.s(name="page"),
+                kv=rf.s(2, name="K or V"),
+                ks=rf.s(2, name="Ks or Vs"),
+                nw=rf.v(4, 2, "norm weights"),
+                cs=rf.v(4, 2, "cos, sin"),
+            )
+            self.p = dict(  # noqa: C408
+                args=rf.s(8, name="bt_full, bt_swa, tok_meta, max_pages_req"),
+                kn=rf.s(4, name="q_norm, k_norm"),
+                kvp=rf.s(8, name="K, V, Ks, Vs"),
+            )
             task(a, c["r"], c["j"])
-            assert KARG["bt_swa"] == KARG["bt_full"] + 8 and KARG["tok_meta"] == KARG["bt_full"] + 16 and KARG["max_pages_req"] == KARG["bt_full"] + 24
-            assert LTAB["k_norm"] == LTAB["q_norm"] + 8 and [LTAB[n] - LTAB["K"] for n in ("V", "Ks", "Vs")] == [8, 16, 24]
+            assert (
+                KARG["bt_swa"] == KARG["bt_full"] + 8
+                and KARG["tok_meta"] == KARG["bt_full"] + 16
+                and KARG["max_pages_req"] == KARG["bt_full"] + 24
+            )
+            assert LTAB["k_norm"] == LTAB["q_norm"] + 8 and [LTAB[n] - LTAB["K"] for n in ("V", "Ks", "Vs")] == [
+                8,
+                16,
+                24,
+            ]
             sy.karg(self.p["args"], "bt_full")
             sy.ltab(self.p["kn"], "q_norm")
             sy.ltab(self.p["kvp"], "K")
@@ -65,7 +145,7 @@ class Heads(Phase):
             a.wait0("km")
             t = T[0]
             a.i(f"s_sub_co_u32 {t}, {R.M}, 1")
-            a.i(f"s_min_u32 {t}, {t}, {c['r']}")                             # waves without a task read the last row's
+            a.i(f"s_min_u32 {t}, {t}, {c['r']}")  # waves without a task read the last row's
             a.i(f"s_lshl_b32 {t}, {t}, 3")
             p = S(T[2], 2)
             a.add64(p, args.sub(4, 2), t)
@@ -75,7 +155,7 @@ class Heads(Phase):
             a.load(c["nw"], R.VL16, p, 0, "norm")
             skip = a.newlabel("h1")
             self._rope_or(a, skip)
-            for i, x in enumerate(FREQ):                                     # lane l: pairs 2 l, 2 l + 1
+            for i, x in enumerate(FREQ):  # lane l: pairs 2 l, 2 l + 1
                 a.i(f"v_writelane_b32 {f[i & 1]}, 0x{x:08x}, {i >> 1}")
             a.label(skip)
             rf.free(kn)
@@ -100,7 +180,7 @@ class Heads(Phase):
         a.i(f"v_cvt_f32_u32_e32 {v[0]}, {pos[0]}")
         for k in range(2):
             a.i(f"v_mul_f32_e32 {v[1 + k]}, {v[0]}, {f[k]}")
-            a.i(f"v_mul_f32_e32 {v[1 + k]}, 0.15915494, {v[1 + k]}")         # 1 / (2 pi)
+            a.i(f"v_mul_f32_e32 {v[1 + k]}, 0.15915494, {v[1 + k]}")  # 1 / (2 pi)
             a.i(f"v_fract_f32_e32 {v[1 + k]}, {v[1 + k]}")
             a.i(f"v_cos_f32_e32 {c['cs'][2 * k]}, {v[1 + k]}")
             a.i(f"v_sin_f32_e32 {c['cs'][2 * k + 1]}, {v[1 + k]}")
@@ -147,8 +227,8 @@ class Heads(Phase):
         for i in range(1, 4):
             a.i(f"v_fmac_f32_e32 {t[0]}, {y[i]}, {y[i]}")
         across(a, "add_f32", t[0], t[1])
-        a.i(f"v_mul_f32_e32 {t[0]}, 0x3c000000, {t[0]}")                      # 1 / 128
-        a.i(f"v_add_f32_e32 {t[0]}, 0x2b8cbccc, {t[0]}")                      # 1e-12
+        a.i(f"v_mul_f32_e32 {t[0]}, 0x3c000000, {t[0]}")  # 1 / 128
+        a.i(f"v_add_f32_e32 {t[0]}, 0x2b8cbccc, {t[0]}")  # 1e-12
         a.i(f"v_rsq_f32_e32 {t[0]}, {t[0]}")
         for i in range(4):
             a.i(f"v_mul_f32_e32 {y[i]}, {y[i]}, {t[0]}")
@@ -238,7 +318,7 @@ class Heads(Phase):
         a.i(f"s_lshl4_add_u32 {hi}, {hi}, {slot}")
         a.i(f"s_lshl_b32 {hi}, {hi}, 2")
         a.add64(src, c["ks"], hi)
-        a.exec_(3)                                                           # two lanes, the same word: not a flag for waitcheck.py
+        a.exec_(3)  # two lanes, the same word: not a flag for waitcheck.py
         a.store(R.VZERO, sc, src, 0, "DEV")
         a.exec_(-1)
         a.label(nopage)
@@ -248,7 +328,7 @@ class Heads(Phase):
         a.store(l8, bf, dst, o, "DEV")
         a.label(end)
         if any(q.num == 1 for q in self.build.phases):
-            sy.await_all("XINREL", self.site(2))                             # P3 writes over XIN
+            sy.await_all("XINREL", self.site(2))  # P3 writes over XIN
         rf.free(src, dst, x, t, l8, bf, *c.values())
         self.hooks(a, sy, rf)
 

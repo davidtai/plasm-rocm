@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """dflash2_ids.py <engine> [<ids.json> ...] [--cli] [--df-b 4,6,8,12,16] [--new 200] [--long 3000] [--out DIR] -

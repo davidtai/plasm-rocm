@@ -27,16 +27,17 @@ A request has 2 * n workgroups, n = donor splits + own splits + 1 (the block): k
 
 Usage: gen_dsp_attn_bf16.py <out_dir>
 """
+
 import sys
 from pathlib import Path
 
-TN = 32                          # keys a tile
-ROWB = 272                       # LDS bytes of a 256 B row (16 B of padding)
-PART = TN * ROWB                 # K or V of a tile
+TN = 32  # keys a tile
+ROWB = 272  # LDS bytes of a 256 B row (16 B of padding)
+PART = TN * ROWB  # K or V of a tile
 STG = 2 * PART
-NST = 4                          # stages = tiles in flight
-LDS = NST * STG                  # 69,632: four workgroups a CU
-TDM_DW0 = 0x07500000             # pad 16 B after every 256 B
+NST = 4  # stages = tiles in flight
+LDS = NST * STG  # 69,632: four workgroups a CU
+TDM_DW0 = 0x07500000  # pad 16 B after every 256 B
 
 
 class V(int):
@@ -49,12 +50,12 @@ class Asm:
     def __init__(self):
         self.out = []
         self.mode = 0
-        self.slot = 0       # VALU slots, v_nop included
-        self.nv = 0         # VALU instructions
-        self.wr = {}        # VGPR -> number of the VALU instruction that wrote it last
-        self.ac = {}        # VGPR -> number of the VALU instruction that read or wrote it last
-        self.rd = {}        # VGPR read by a memory op that may still be reading -> its counter
-        self.wm = []        # recent WMMAs: (slot, D, A | B | C)
+        self.slot = 0  # VALU slots, v_nop included
+        self.nv = 0  # VALU instructions
+        self.wr = {}  # VGPR -> number of the VALU instruction that wrote it last
+        self.ac = {}  # VGPR -> number of the VALU instruction that read or wrote it last
+        self.rd = {}  # VGPR read by a memory op that may still be reading -> its counter
+        self.wm = []  # recent WMMAs: (slot, D, A | B | C)
 
     def e(self, s=""):
         self.out.append(s)
@@ -149,8 +150,11 @@ class Asm:
         vd = V(vd)
         self.bank(vd, a, b, c)
         tail = "" if c is None and not mods else f", {self.f(c) if c is not None else 'R_IMM(0)'}, {mods}"
-        self.valu(f"{mn} {vd & 255}, {self.f(a)}, {self.f(b)}{tail}", self.rng(vd, w),
-                  [*self.rng(a, w), *self.rng(b, w), *self.rng(c, w)])
+        self.valu(
+            f"{mn} {vd & 255}, {self.f(a)}, {self.f(b)}{tail}",
+            self.rng(vd, w),
+            [*self.rng(a, w), *self.rng(b, w), *self.rng(c, w)],
+        )
 
     def cmp(self, mn, a, b):
         b = V(b)
@@ -174,15 +178,21 @@ class Asm:
         vd = V(vd)
         self.bank(vd, a, b, c)
         src = [*self.rng(a, 1 if bc0 else 2), *self.rng(b, 1 if bc1 else 2), *self.rng(c, 2)]
-        self.valu(f"{mn} {vd & 255}, {self.f(a)}, {self.f(b)}, {self.f(c) if c is not None else 'R_IMM(0)'}, {m}",
-                  self.rng(vd, 2), src)
+        self.valu(
+            f"{mn} {vd & 255}, {self.f(a)}, {self.f(b)}, {self.f(c) if c is not None else 'R_IMM(0)'}, {m}",
+            self.rng(vd, 2),
+            src,
+        )
 
     def wmma(self, vd, va, vb, vc):
         vd, va, vb, vc = V(vd), V(va), V(vb), V(vc)
         self.bank(vd, va, vb, vc)
-        self.valu(f"G1250_V_WMMA_F32_16X16X32_BF16 {vd & 255}, {va & 255}, {vb & 255}, {vc & 255}",
-                  self.rng(vd, 8), [*self.rng(va, 8), *self.rng(vb, 8), *self.rng(vc, 8)],
-                  ab=[*self.rng(va, 8), *self.rng(vb, 8)])
+        self.valu(
+            f"G1250_V_WMMA_F32_16X16X32_BF16 {vd & 255}, {va & 255}, {vb & 255}, {vc & 255}",
+            self.rng(vd, 8),
+            [*self.rng(va, 8), *self.rng(vb, 8), *self.rng(vc, 8)],
+            ab=[*self.rng(va, 8), *self.rng(vb, 8)],
+        )
 
     # ---- memory
     def _mem(self, src, kind, dst=()):
@@ -191,7 +201,7 @@ class Asm:
         ages += [self.nv - self.ac[r] - 1 for r in dst if r in self.ac]
         ages = [k for k in ages if k <= 15]
         if ages:
-            k = min(*ages, 14)                      # 15 = no wait
+            k = min(*ages, 14)  # 15 = no wait
             self.s(f"G1250_S_WAIT_ALU 0x{0x0F9F | (k << 12):04x}")
             self.wr = {r: n for r, n in self.wr.items() if self.nv - n - 1 < k}
             self.ac = {r: n for r, n in self.ac.items() if self.nv - n - 1 < k}
@@ -255,8 +265,10 @@ bits 64
 
 
 def desc(a, lds, karg, vgprs, code_lines):
-    a.s(f"G1250_KERNEL_DESC_FULL {lds}, 0, {karg}, 0x{0xC00F0000 | ((vgprs + 15) // 16 - 1):08x}, 0x00000384, "
-        f"0x{min(code_lines, 255) << 4:08x}, 0x0408, 0x0000")
+    a.s(
+        f"G1250_KERNEL_DESC_FULL {lds}, 0, {karg}, 0x{0xC00F0000 | ((vgprs + 15) // 16 - 1):08x}, 0x00000384, "
+        f"0x{min(code_lines, 255) << 4:08x}, 0x0408, 0x0000"
+    )
     a.s("G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2")
     a.s("G1250_S_SETREG_IMM32_B32 HWREG(26, 2, 1), 0x1")
 
@@ -271,23 +283,23 @@ def gen_attn():
     a = Asm()
     s = a.s
     # ---- VGPRs. bank 0: Q and scratch; bank 1: everything of the tile loop; bank 2: O
-    L, C, H = 1, 2, 3                               # lane, row in a 16-row block, half
-    VST = 4                                         # lane * 16: output offset
+    L, C, H = 1, 2, 3  # lane, row in a 16-row block, half
+    VST = 4  # lane * 16: output offset
     QA = 5
-    T = 6                                           # 6..15 scratch
-    Q_ = [16 + 32 * b for b in range(4)]            # bf16 Q of row block b: 4 k-groups x 8
-    KO, VO, KA, VA = 256, 257, 258, 259             # LDS offsets of a lane, and with the stage added
+    T = 6  # 6..15 scratch
+    Q_ = [16 + 32 * b for b in range(4)]  # bf16 Q of row block b: 4 k-groups x 8
+    KO, VO, KA, VA = 256, 257, 258, 259  # LDS offsets of a lane, and with the stage added
     H8, NINF = 260, 261
-    FR = [264 + 8 * i for i in range(6)]            # K / V fragments
-    S_ = [312 + 16 * b for b in range(4)]           # S^T of a tile (2 key blocks x 8), then P in the first 8
-    NM = [376 + 8 * b for b in range(4)]            # -m, 8 copies: the start value of S
-    LA = [440 + 8 * b for b in range(4)]            # l, 8 equal copies (a WMMA result)
-    ONES = 472                                      # bf16 1.0
-    MR = [416 + b for b in range(4)]                # m
+    FR = [264 + 8 * i for i in range(6)]  # K / V fragments
+    S_ = [312 + 16 * b for b in range(4)]  # S^T of a tile (2 key blocks x 8), then P in the first 8
+    NM = [376 + 8 * b for b in range(4)]  # -m, 8 copies: the start value of S
+    LA = [440 + 8 * b for b in range(4)]  # l, 8 equal copies (a WMMA result)
+    ONES = 472  # bf16 1.0
+    MR = [416 + b for b in range(4)]  # m
     TM = [420 + 4 * b for b in range(4)]
     HI = [436 + b for b in range(4)]
-    O_ = [528 + 64 * b for b in range(4)]           # O^T: 8 d-blocks x 8 (512..527 stay free: g1250_alu_hazards.py
-    VGPRS = 784                                     # takes 256..261 for 512..517 as well)
+    O_ = [528 + 64 * b for b in range(4)]  # O^T: 8 d-blocks x 8 (512..527 stay free: g1250_alu_hazards.py
+    VGPRS = 784  # takes 256..261 for 512..517 as well)
     # ---- SGPRs
     TG = 2
     OP, ML, QP, KBLK, VBLK, KR, VR, MAP = 4, 6, 8, 10, 12, 14, 16, 18
@@ -302,7 +314,7 @@ def gen_attn():
     X0, X1 = 62, 63
     C32 = 64
     CM = [66, 67, 68, 69]
-    REC = 72                                        # 72..77: the request's record
+    REC = 72  # 72..77: the request's record
     LOR, HIR = 78, 79
 
     desc(a, LDS, 80, VGPRS, 96)
@@ -317,9 +329,9 @@ def gen_attn():
     a.v2("R4_V_AND_B32_E32", C, "R_IMM(15)", L)
     a.v2("R4_V_LSHRREV_B32_E32", H, "R_IMM(4)", L)
     a.v2("R4_V_LSHLREV_B32_E32", VST, "R_IMM(4)", L)
-    a.v2("R4_V_LSHLREV_B32_E32", T, "R_IMM(5)", L)              # map record of the lane
-    a.v2("R4_V_LSHRREV_B32_E32", T + 1, "R_IMM(3)", C)          # block row & 1
-    a.v2("R4_V_AND_B32_E32", T + 2, "R_IMM(7)", C)              # head
+    a.v2("R4_V_LSHLREV_B32_E32", T, "R_IMM(5)", L)  # map record of the lane
+    a.v2("R4_V_LSHRREV_B32_E32", T + 1, "R_IMM(3)", C)  # block row & 1
+    a.v2("R4_V_AND_B32_E32", T + 2, "R_IMM(7)", C)  # head
     # Q: row (block row * 16 + head) * 512 + 32 half
     a.v2("R4_V_LSHLREV_B32_E32", QA, "R_IMM(4)", T + 1)
     a.v2("R4_V_ADD_NC_U32_E32", QA, V(QA), T + 2)
@@ -370,9 +382,9 @@ def gen_attn():
     a.label(".map_ok")
     # split J of kv head KVH; N splits a kv head
     s(f"R4_S_SUB_CO_U32 {J}, {TG}, {REC}")
-    s(f"G1250_S_AND_B32 {T0}, {REC + 1}, S_LIT32, 0xFFFF")      # donor splits
-    s(f"R4_S_LSHR_B32 {T1}, {REC + 1}, R_IMM(16)")              # own splits
-    s(f"R4_S_ADD_CO_U32 {T2}, {T0}, {T1}")                      # index of the block split
+    s(f"G1250_S_AND_B32 {T0}, {REC + 1}, S_LIT32, 0xFFFF")  # donor splits
+    s(f"R4_S_LSHR_B32 {T1}, {REC + 1}, R_IMM(16)")  # own splits
+    s(f"R4_S_ADD_CO_U32 {T2}, {T0}, {T1}")  # index of the block split
     s(f"R4_S_ADD_CO_U32 {N}, {T2}, R_IMM(1)")
     a.smov(KVH, 0)
     s(f"R4_S_CMP_GE_U32 {J}, {N}")
@@ -398,7 +410,7 @@ def gen_attn():
     a.br("R4_S_BRANCH .range_ok")
     a.label(".ring")
     a.smov(CAUS, 0)
-    s(f"G1250_S_AND_B32 {T3}, {REC + 2}, S_LIT32, 0xFF")        # own slot
+    s(f"G1250_S_AND_B32 {T3}, {REC + 2}, S_LIT32, 0xFF")  # own slot
     s(f"R4_S_MOV_B32 {LO}, {REC + 4}")
     s(f"R4_S_MOV_B32 {HIK}, {REC + 5}")
     s(f"R4_S_CMP_LT_U32 {J}, {T0}")
@@ -406,7 +418,7 @@ def gen_attn():
     s(f"R4_S_SUB_CO_U32 {J}, {J}, {T0}")
     a.br("R4_S_BRANCH .slot_ok")
     a.label(".donor")
-    s(f"G1250_S_BFE_U32 {T3}, {REC + 2}, S_LIT32, 0x80008")     # donor slot
+    s(f"G1250_S_BFE_U32 {T3}, {REC + 2}, S_LIT32, 0x80008")  # donor slot
     s(f"R4_S_MOV_B32 {LO}, {REC + 3}")
     s(f"R4_S_MOV_B32 {HIK}, {REC + 4}")
     a.label(".slot_ok")
@@ -415,13 +427,13 @@ def gen_attn():
     a.smov(T5, 0)
     s(f"G1250_S_ADD_NC_U64 {KB}, {KR}, {T4}")
     s(f"G1250_S_ADD_NC_U64 {VB}, {VR}, {T4}")
-    s(f"R4_S_LSHR_B32 {TMASK}, {STRIDE}, R_IMM(14)")            # tiles of a ring - 1
+    s(f"R4_S_LSHR_B32 {TMASK}, {STRIDE}, R_IMM(14)")  # tiles of a ring - 1
     s(f"R4_S_SUB_CO_U32 {TMASK}, {TMASK}, R_IMM(1)")
     s(f"R4_S_LSHR_B32 {A0}, {LO}, R_IMM(5)")
     s(f"R4_S_MUL_I32 {T0}, {J}, {TPS}")
     s(f"R4_S_ADD_CO_U32 {A0}, {A0}, {T0}")
     a.sadd(T1, HIK, 31)
-    s(f"R4_S_LSHR_B32 {T1}, {T1}, R_IMM(5)")                    # end tile of the range
+    s(f"R4_S_LSHR_B32 {T1}, {T1}, R_IMM(5)")  # end tile of the range
     s(f"R4_S_SUB_CO_U32 {NIT}, {T1}, {A0}")
     s(f"G1250_S_MIN_U32 {NIT}, {NIT}, {TPS}")
     a.label(".range_ok")
@@ -471,7 +483,7 @@ def gen_attn():
                 s("R4_S_WAIT_LOADCNT 40")
             a.g_load(O_[b] + 4 * i, QA, QP, b * 16384 + 128 * w + 64 * n + 16 * g)
             nl += 1
-    a.smov(T0, 0x3E0293EE)                                      # log2(e) / sqrt(128)
+    a.smov(T0, 0x3E0293EE)  # log2(e) / sqrt(128)
     a.v1("R4_V_MOV_B32_E32", T, T0)
     for b in range(4):
         for r in range(8):
@@ -496,7 +508,7 @@ def gen_attn():
     # ---- one tile a pass
     a.label(".tile")
     s(f"R4_S_SUB_CO_U32 {R}, {NIT}, {IT}")
-    s(f"R4_S_SUB_CO_U32 {R}, {R}, R_IMM(1)")                    # tiles after this one
+    s(f"R4_S_SUB_CO_U32 {R}, {R}, R_IMM(1)")  # tiles after this one
 
     def wait_part(cnt, tag):
         """cnt[r]: TDM operations that may still be on the way when r tiles follow (the last entry also for more)"""
@@ -507,15 +519,15 @@ def gen_attn():
             s(f"G1250_S_WAIT_TENSORCNT {cnt[r]}")
         a.label(f".in_{tag}")
 
-    V_LEFT = [0, 2, 4, 6, 7]                                    # once V of this tile has landed
-    AH = 4                                                      # fragments loaded ahead
+    V_LEFT = [0, 2, 4, 6, 7]  # once V of this tile has landed
+    AH = 4  # fragments loaded ahead
 
     def feed(n_frag, load, use):
         """n_frag fragments of 2 LDS loads: load(f, reg), use(f, reg)"""
         for f in range(AH):
             load(f, FR[f % 6])
         for f in range(n_frag):
-            left = min(f + AH, n_frag) - f - 1                  # fragments issued after f
+            left = min(f + AH, n_frag) - f - 1  # fragments issued after f
             s(f"R4_S_WAIT_DSCNT {2 * left}")
             use(f, FR[f % 6])
             if f + AH < n_frag:
@@ -564,9 +576,9 @@ def gen_attn():
     a.sadd(T2, STB, PART)
     a.v2("R4_V_ADD_NC_U32_E32", ad, T2, ad)
     s(f"R4_S_SUB_CO_U32 {T2}, R_IMM(0), {LOR}")
-    a.v2("R4_V_ADD_NC_U32_E32", vk, T2, H)                      # key - first key of the range
-    s(f"R4_S_SUB_CO_U32 {T3}, {HIR}, {LOR}")                    # keys of the range
-    for i in range(TN // 2):                                    # a store covers two rows
+    a.v2("R4_V_ADD_NC_U32_E32", vk, T2, H)  # key - first key of the range
+    s(f"R4_S_SUB_CO_U32 {T3}, {HIR}, {LOR}")  # keys of the range
+    for i in range(TN // 2):  # a store covers two rows
         a.v2("R4_V_ADD_NC_U32_E32", t, f"R_IMM({2 * i})", vk)
         a.cmp("R4_V_CMP_LE_U32_E32", T3, t)
         s("R4_S_MOV_B32 S_EXEC_LO, S_VCC_LO")
@@ -578,7 +590,7 @@ def gen_attn():
         a.v1("R4_V_MOV_B32_E32", HI[b], HIR)
     s(f"R4_S_CMP_EQ_U32 {CAUS}, R_IMM(1)")
     a.br("R4_S_CBRANCH_SCC0 .hi_ok")
-    for b in range(4):                                          # block row m = 2 b + (c >> 3) sees keys 0 .. m
+    for b in range(4):  # block row m = 2 b + (c >> 3) sees keys 0 .. m
         a.v2("R4_V_LSHRREV_B32_E32", T, "R_IMM(3)", C)
         a.v2("R4_V_ADD_NC_U32_E32", T, f"R_IMM({2 * b + 1})", T)
         a.v2("G1250_V_MIN_U32_E32", HI[b], V(T), HI[b])
@@ -601,16 +613,18 @@ def gen_attn():
                 f(S_[b], TM[b], b)
 
     m3 = "G1250_V_MAX3_NUM_F32"
-    each(lambda S, t, b: a.v3(m3, t, V(S), V(S + 1), V(S + 2)),
-         lambda S, t, b: a.v3(m3, t + 1, V(S + 3), V(S + 4), V(S + 5)),
-         lambda S, t, b: a.v3(m3, t + 2, V(S + 6), V(S + 7), V(S + 8)),
-         lambda S, t, b: a.v3(m3, t + 3, V(S + 9), V(S + 10), V(S + 11)),
-         lambda S, t, b: a.v3(m3, t, V(t), V(S + 12), V(S + 13)),
-         lambda S, t, b: a.v3(m3, t + 1, V(t + 1), V(S + 14), V(S + 15)),
-         lambda S, t, b: a.v3(m3, t, V(t), V(t + 1), V(t + 2)),
-         lambda S, t, b: a.v2("R4_V_MAX_NUM_F32_E32", t, V(t), t + 3),
-         lambda S, t, b: a.v3("G1250_V_PERMLANEX16_B32", t + 1, V(t), X0, X1),
-         lambda S, t, b: a.v2("R4_V_MAX_NUM_F32_E32", t, V(t), t + 1))
+    each(
+        lambda S, t, b: a.v3(m3, t, V(S), V(S + 1), V(S + 2)),
+        lambda S, t, b: a.v3(m3, t + 1, V(S + 3), V(S + 4), V(S + 5)),
+        lambda S, t, b: a.v3(m3, t + 2, V(S + 6), V(S + 7), V(S + 8)),
+        lambda S, t, b: a.v3(m3, t + 3, V(S + 9), V(S + 10), V(S + 11)),
+        lambda S, t, b: a.v3(m3, t, V(t), V(S + 12), V(S + 13)),
+        lambda S, t, b: a.v3(m3, t + 1, V(t + 1), V(S + 14), V(S + 15)),
+        lambda S, t, b: a.v3(m3, t, V(t), V(t + 1), V(t + 2)),
+        lambda S, t, b: a.v2("R4_V_MAX_NUM_F32_E32", t, V(t), t + 3),
+        lambda S, t, b: a.v3("G1250_V_PERMLANEX16_B32", t + 1, V(t), X0, X1),
+        lambda S, t, b: a.v2("R4_V_MAX_NUM_F32_E32", t, V(t), t + 1),
+    )
     for b in range(4):
         a.cmp64("G1250_V_CMP_GT_F32_E64", CM[b], V(TM[b]), C32)
     s(f"R4_S_CMP_EQ_U32 {IT}, R_IMM(0)")
@@ -682,7 +696,7 @@ def gen_attn():
     s(f"G1250_S_ADD_NC_U64 {ML}, {ML}, {T0}")
     for b in range(4):
         if b == 3:
-            s("R4_S_WAIT_STORECNT 40")                          # 68 stores in all, the counter ends at 63
+            s("R4_S_WAIT_STORECNT 40")  # 68 stores in all, the counter ends at 63
         for i in range(16):
             a.g_store(VST, O_[b] + 4 * i, OP, b * 8192 + 512 * i)
     for b in range(4):
@@ -699,16 +713,16 @@ def gen_attn():
 
 
 # ========================================================================================================== merge
-CH = 20                          # splits a wave loads at once: 60 loads (the load counter ends at 63)
+CH = 20  # splits a wave loads at once: 60 loads (the load counter ends at 63)
 
 
 def gen_merge():
     a = Asm()
     s = a.s
     L, C, H, VO16, VM8 = 1, 2, 3, 4, 5
-    T = 6                                           # 6..15 scratch
-    MB = [16 + 2 * q for q in range(CH)]            # (m, l) of a split
-    OB = [56 + 8 * q for q in range(CH)]            # its O slice
+    T = 6  # 6..15 scratch
+    MB = [16 + 2 * q for q in range(CH)]  # (m, l) of a split
+    OB = [56 + 8 * q for q in range(CH)]  # its O slice
     ACC, M, LL = 216, 224, 225
     VGPRS = 240
     TG, OUT, OP, ML, MAP, CR, NW = 2, 4, 6, 8, 10, 12, 13
@@ -716,7 +730,7 @@ def gen_merge():
     SL, RB, DT, REQ, KVH, N, FIRST, W, J, CNT = 20, 21, 22, 23, 24, 25, 26, 27, 28, 29
     OS, MS = 30, 32
     T0, T1, T2, T3 = 34, 35, 36, 37
-    WLDS = 1280                                     # LDS bytes a wave: O slice (2 x 512), (m, l) 256
+    WLDS = 1280  # LDS bytes a wave: O slice (2 x 512), (m, l) 256
     desc(a, 8 * WLDS, 48, VGPRS, 40)
     s(f"R4_S_MOV_B32 {TG}, S_TTMP9")
     s(f"R4_S_LOAD_B256 {OUT}, 0, 0")
@@ -742,7 +756,7 @@ def gen_merge():
     a.smov(OS + 1, 0)
     s(f"R4_S_LSHL_B32 {MS}, {NW}, R_IMM(9)")
     a.smov(MS + 1, 0)
-    a.smov(T2, 0xF149F2CA)                          # -1e30
+    a.smov(T2, 0xF149F2CA)  # -1e30
     a.v1("R4_V_MOV_B32_E32", M, T2)
     a.v1("R4_V_MOV_B32_E32", LL, "R_IMM(0)")
     for i in range(8):
@@ -796,7 +810,7 @@ def gen_merge():
 
     # splits W, W + NW, ..: CH at a time
     a.label(".chunk")
-    s("G1250_S_WAIT_ALU 0x0f9f")                    # VM8 / VO16 written; on the way back: the last chunk read
+    s("G1250_S_WAIT_ALU 0x0f9f")  # VM8 / VO16 written; on the way back: the last chunk read
     a.smov(CNT, 0)
     for q in range(CH):
         s(f"R4_S_CMP_LT_U32 {J}, {N}")

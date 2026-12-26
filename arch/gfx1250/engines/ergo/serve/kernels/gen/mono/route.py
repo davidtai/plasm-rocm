@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: MIT
 """route.py: P8 (DESIGN.md 6.8).
 
-  P8a   CU r < M: sum of the 16 partial logits of row r, sigmoid + router_bias, the 8 best experts, weights -> T8 [parity][8 copies][r]
-        {f32 w[8], u32 e[8]}, best first. Same arithmetic and tie order as part B of k_cb_router_fused_ergo: the winner of equal
-        scores has the smallest (bitrev5(e & 31), e >> 5)
-  P8    all CUs, wave w < 4: rows 4 w ..+3 of T8 (so an LDS dword of PICK has one writer) -> the tables of the active local experts in LDS (T8W, T8E, RMASK, PICK, AMASK), then
-        T8CNT; R.AM = AMASK, R.NEX = number of active local experts"""
+P8a   CU r < M: sum of the 16 partial logits of row r, sigmoid + router_bias, the 8 best experts, weights -> T8 [parity][8 copies][r]
+      {f32 w[8], u32 e[8]}, best first. Same arithmetic and tie order as part B of k_cb_router_fused_ergo: the winner of equal
+      scores has the smallest (bitrev5(e & 31), e >> 5)
+P8    all CUs, wave w < 4: rows 4 w ..+3 of T8 (so an LDS dword of PICK has one writer) -> the tables of the active local experts in LDS (T8W, T8E, RMASK, PICK, AMASK), then
+      T8CNT; R.AM = AMASK, R.NEX = number of active local experts"""
+
 from . import lds as L
 from . import regs as R
-from .asm import S
 from .boxes import BOX
 from .phase import Phase
 from .sync import Op
@@ -21,7 +21,7 @@ class Keys:
     """8 pairs of VGPRs a lane, {low: (255 - tie) << 8 | expert, high: score as an ordered integer}, sorted with the largest first"""
 
     def __init__(self, k, spare):
-        self.k, self.free = k, spare                                # lists of pairs
+        self.k, self.free = k, spare  # lists of pairs
 
     def layer(self, a, *ij):
         """compare-exchanges: the larger key of each two places goes to the first"""
@@ -37,7 +37,14 @@ class Keys:
             self.k[i], self.free[n] = d, x
 
     def sort(self, a):
-        for ij in ((0, 2, 1, 3, 4, 6, 5, 7), (0, 4, 1, 5, 2, 6, 3, 7), (0, 1, 2, 3, 4, 5, 6, 7), (2, 4, 3, 5), (1, 4, 3, 6), (1, 2, 3, 4, 5, 6)):
+        for ij in (
+            (0, 2, 1, 3, 4, 6, 5, 7),
+            (0, 4, 1, 5, 2, 6, 3, 7),
+            (0, 1, 2, 3, 4, 5, 6, 7),
+            (2, 4, 3, 5),
+            (1, 4, 3, 6),
+            (1, 2, 3, 4, 5, 6),
+        ):
             self.layer(a, *ij)
 
     def merges(self, a, other, n):
@@ -58,7 +65,9 @@ class Keys:
                     if mask == 16:
                         a.i(f"v_permlanex16_b32 {other[2 * j + h]}, {self.k[j][h]}, {T[8]}, {T[9]}")
                     else:
-                        a.i(f"v_mov_b32_dpp {other[2 * j + h]}, {self.k[j][h]} row_xmask:{mask} row_mask:0xf bank_mask:0xf")
+                        a.i(
+                            f"v_mov_b32_dpp {other[2 * j + h]}, {self.k[j][h]} row_xmask:{mask} row_mask:0xf bank_mask:0xf"
+                        )
             if mask > 1:
                 a.br("", body)
                 a.label(no)
@@ -72,7 +81,7 @@ class Keys:
             ready = [d for d in todo if d not in busy]
             if ready:
                 d, x = todo.pop(ready[0])
-            else:                                                   # only cycles left: open one through a pair that is free
+            else:  # only cycles left: open one through a pair that is free
                 d0, (_, x) = next(iter(todo.items()))
                 d = next(p for p in free0 if int(p) not in busy)
                 todo[d0] = (todo[d0][0], d)
@@ -122,9 +131,14 @@ class Route(Phase):
     # expert of register j = 4 i + k in lane l: 128 i + 4 l + k
     def top8(self, a, rf, z, bias, low, dst, o8, vdst):
         """z: 8 logits a lane. Every lane ends with the 8 winners; lane l stores 16 bytes: copy l >> 2, piece l & 3"""
-        s, keys, spare, other = rf.v(8, 2, "scores"), rf.v(16, 2, "keys"), rf.v(8, 2, "spare keys"), rf.v(16, 2, "keys of the partner lane")
+        s, keys, spare, other = (
+            rf.v(8, 2, "scores"),
+            rf.v(16, 2, "keys"),
+            rf.v(8, 2, "spare keys"),
+            rf.v(16, 2, "keys of the partner lane"),
+        )
         r8 = range(8)
-        a.smov(T[0], 0xBFB8AA3B)                                    # -log2(e)
+        a.smov(T[0], 0xBFB8AA3B)  # -log2(e)
         for j in r8:
             a.i(f"v_mul_f32_e32 {s[j]}, {T[0]}, {z[j]}")
         for j in r8:
@@ -134,11 +148,11 @@ class Route(Phase):
         for j in r8:
             a.i(f"v_rcp_f32_e32 {s[j]}, {s[j]}")
         a.i(f"v_add_nc_u32_e32 {other[0]}, 0x{L.BANK[0].at:x}, {R.VL16}")
-        for i in range(2):                                          # for the look-up by expert id; the bank belongs to this wave until T8CNT is full
+        for i in range(2):  # for the look-up by expert id; the bank belongs to this wave until T8CNT is full
             a.ds_store(other[0], s.sub(4 * i, 4), 512 * i)
         for j in r8:
             a.i(f"v_add_f32_e32 {z[j]}, {s[j]}, {bias[j]}")
-        for j in r8:                                                # float order -> unsigned order
+        for j in r8:  # float order -> unsigned order
             a.i(f"v_ashrrev_i32_e32 {keys[2 * j]}, 31, {z[j]}")
         for j in r8:
             a.i(f"v_or_b32_e32 {keys[2 * j]}, 0x80000000, {keys[2 * j]}")
@@ -162,9 +176,9 @@ class Route(Phase):
         a.i(f"v_add_f32_e32 {tot}, 0, {w[0]}")
         for j in range(1, 8):
             a.i(f"v_add_f32_e32 {tot}, {w[j]}, {tot}")
-        a.i(f"v_add_f32_e32 {tot}, 0x1e3ce508, {tot}")              # + 1e-20
+        a.i(f"v_add_f32_e32 {tot}, 0x1e3ce508, {tot}")  # + 1e-20
         a.i(f"v_rcp_f32_e32 {tot}, {tot}")
-        a.i(f"v_mul_f32_e32 {tot}, 0x403504f3, {tot}")              # sqrt(8)
+        a.i(f"v_mul_f32_e32 {tot}, 0x403504f3, {tot}")  # sqrt(8)
         for j in r8:
             a.i(f"v_mul_f32_e32 {w[j]}, {w[j]}, {tot}")
         for n in range(1, 4):
@@ -189,9 +203,14 @@ class Route(Phase):
             bias = rf.v(8, 2, "router_bias")
             self.load_bias(a, sy, rf, bias)
         src, dst = rf.s(2, name="LOGP"), rf.s(2, name="T8")
-        low, z, tmp, vd = rf.v(8, 1, "low words of the keys"), rf.v(16, 2, "logits"), rf.v(16, 2, "partials"), rf.v(name="T8 lanes")
+        low, z, tmp, vd = (
+            rf.v(8, 1, "low words of the keys"),
+            rf.v(16, 2, "logits"),
+            rf.v(16, 2, "partials"),
+            rf.v(name="T8 lanes"),
+        )
         for j in range(8):
-            a.i(f"v_lshl_add_u32 {z[j]}, {R.VLANE}, 2, {128 * (j >> 2) + (j & 3)}")                      # expert
+            a.i(f"v_lshl_add_u32 {z[j]}, {R.VLANE}, 2, {128 * (j >> 2) + (j & 3)}")  # expert
         for j in range(8):
             a.i(f"v_bfrev_b32_e32 {low[j]}, {z[j]}")
         for j in range(8):
@@ -201,7 +220,7 @@ class Route(Phase):
         for j in range(8):
             a.i(f"v_lshrrev_b32_e32 {tmp[j]}, 5, {z[j]}")
         for j in range(8):
-            a.i(f"v_add_nc_u32_e32 {low[j]}, {tmp[j]}, {low[j]}")                                       # tie
+            a.i(f"v_add_nc_u32_e32 {low[j]}, {tmp[j]}, {low[j]}")  # tie
         for j in range(8):
             a.i(f"v_sub_nc_u32_e32 {low[j]}, 0xff, {low[j]}")
         for j in range(8):
@@ -225,10 +244,18 @@ class Route(Phase):
         self.rows(a, sy, rf)
         a.c("P8: one lane a pick: row 4 w + (l >> 3), pick l & 7")
         p, mask = rf.s(2, name="T8"), rf.s(name="lanes with a row")
-        va, w, e, row, le, t, bit = rf.v(), rf.v(name="weight"), rf.v(name="expert"), rf.v(name="row"), rf.v(name="local expert"), rf.v(), rf.v(2, 2)
+        va, w, e, row, le, t, bit = (
+            rf.v(),
+            rf.v(name="weight"),
+            rf.v(name="expert"),
+            rf.v(name="row"),
+            rf.v(name="local expert"),
+            rf.v(),
+            rf.v(2, 2),
+        )
         none, nolocal = a.newlabel("rn"), a.newlabel("rl")
         t8 = BOX["T8"]
-        a.i(f"s_lshl_b32 {T[0]}, {R.W}, 2")                         # rows from 4 w on
+        a.i(f"s_lshl_b32 {T[0]}, {R.W}, 2")  # rows from 4 w on
         a.i(f"s_sub_co_i32 {T[1]}, {R.M}, {T[0]}")
         a.i(f"s_cmp_le_i32 {T[1]}, 0")
         a.br("scc1", none)
@@ -248,7 +275,7 @@ class Route(Phase):
         a.i(f"v_lshrrev_b32_e32 {t}, 6, {e}")
         a.i(f"v_and_b32_e32 {le}, 63, {e}")
         a.i(f"v_lshlrev_b32_e32 {va}, 3, {row}")
-        a.i(f"v_add_nc_u32_e32 {va}, {pick}, {va}")                 # 8 row + pick
+        a.i(f"v_add_nc_u32_e32 {va}, {pick}, {va}")  # 8 row + pick
         a.i(f"v_cmp_eq_u32_e32 vcc_lo, {R.RANK}, {t}")
         a.i(f"s_and_b32 {T[0]}, vcc_lo, {mask}")
         a.i(f"v_cndmask_b32_e32 {t}, 0xff, {le}, vcc_lo")
@@ -287,7 +314,7 @@ class Route(Phase):
         skip = a.newlabel("rr")
         a.i(f"s_cmp_ge_u32 {R.C}, {rows}")
         a.br("scc1", skip)
-        sy.reset(BOX["T8"], [dict(par=par, copy=R.W, row=R.C)], exec=0xF)
+        sy.reset(BOX["T8"], [dict(par=par, copy=R.W, row=R.C)], exec=0xF)  # noqa: C408
         a.label(skip)
 
 

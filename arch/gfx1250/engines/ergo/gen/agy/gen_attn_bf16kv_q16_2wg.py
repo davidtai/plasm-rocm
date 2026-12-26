@@ -16,14 +16,14 @@ Upgrades over cld's k_cb_attn_bf16kv_q32_ergo (566.6 us @ ctx=146589, chunk=947)
 
 Usage: gen_attn_bf16kv_agy.py <out_dir> <name> [--noprio] [--noreuse]
 """
-import os
+
 import sys
 from pathlib import Path
 
 OUT_DIR = Path(sys.argv[1])
-NAME    = sys.argv[2]
-PRIO    = ("--noprio" not in sys.argv)
-REUSE   = ("--noreuse" not in sys.argv)
+NAME = sys.argv[2]
+PRIO = "--noprio" not in sys.argv
+REUSE = "--noreuse" not in sys.argv
 
 NB = 2
 BQ = 16
@@ -33,11 +33,11 @@ NST = 2
 ROWS_WAVE = BQ * GQA // NW  # 32
 
 KV_STR = 272
-V_STR  = 288
-OFF_K  = 0
-OFF_V  = OFF_K + TN * KV_STR
-STAGE  = OFF_V + TN * V_STR  # 71680
-LDS    = NST * STAGE         # 215040
+V_STR = 288
+OFF_K = 0
+OFF_V = OFF_K + TN * KV_STR
+STAGE = OFF_V + TN * V_STR  # 71680
+LDS = NST * STAGE  # 215040
 
 TDM_DW0_PAD256_16 = 0x07500000
 TDM_DW0_PAD256_32 = 0x0F500000
@@ -56,50 +56,55 @@ PAGE_SHIFT = 13
 #     v[432:495] : P_BUF[0] (432..463), P_BUF[1] (464..495): P_bf16(t-1)
 V_LANE, V_ROW, V_HALF = 0, 1, 2
 V_KB0, V_VB0 = 3, 4
-Q_     = [16, 48]
-NRING  = 6
-V_B    = [80 + 8 * i for i in range(NRING)]
-O_     = [128, 192]
-S_     = [256, 320]
-TREE   = [384, 392]
-V_QSC  = 400
-V_M    = [401, 402]
-V_L    = [403, 404]
-SCR    = [408, 412]
-P_BUF  = [432, 464]
+Q_ = [16, 48]
+NRING = 6
+V_B = [80 + 8 * i for i in range(NRING)]
+O_ = [128, 192]
+S_ = [256, 320]
+TREE = [384, 392]
+V_QSC = 400
+V_M = [401, 402]
+V_L = [403, 404]
+SCR = [408, 412]
+P_BUF = [432, 464]
 V_QTMP = 128
-VGPRS  = 496
+VGPRS = 496
 
 # SGPR map
-S_O, S_ML, S_Q, S_K       = 4, 6, 8, 10
-S_V, S_KS, S_VS, S_BT     = 12, 14, 16, 18
-S_TILES, S_NPAGES, S_MPR  = 20, 22, 23
-S_WIN, S_MTOT, S_NSPLITS  = 24, 25, 26
+S_O, S_ML, S_Q, S_K = 4, 6, 8, 10
+S_V, S_KS, S_VS, S_BT = 12, 14, 16, 18
+S_TILES, S_NPAGES, S_MPR = 20, 22, 23
+S_WIN, S_MTOT, S_NSPLITS = 24, 25, 26
 S_WAVE, S_TILE, S_KVH, S_SPLIT = 28, 29, 30, 31
 S_TOK0, S_POS0, S_SLOT, S_TILEM = 32, 33, 34, 35
 S_A0, S_A1, S_NITER, S_IT = 36, 37, 38, 39
 S_D0, S_D1 = 40, 44
 S_BT_ROW = 52
 S_LASTPG = 54
-S_TCUR   = 55
-S_P0     = 56
-S_P1     = 57
-S_P2     = 74
-S_P3     = 75
+S_TCUR = 55
+S_P0 = 56
+S_P1 = 57
+S_P2 = 74
+S_P3 = 75
 S_T6, S_T7 = 72, 73
 S_T0, S_T1, S_T2, S_T3 = 60, 61, 62, 63
 S_T4, S_T5 = 64, 65
-S_WIN_MAX  = 66
-S_SAVE     = 68  # 68, 69
+S_WIN_MAX = 66
+S_SAVE = 68  # 68, 69
 S_RESC_FLG = 70  # bitmask of whether m changed
 S_X16_LO, S_X16_HI = 76, 77
-S_CATT, S_NEG1E30  = 78, 81
+S_CATT, S_NEG1E30 = 78, 81
 
 out = []
+
+
 def e(s=""):
     out.append(s)
 
+
 cur_mode = 0
+
+
 def need(dst=None, s0=None, s1=None, s2=None):
     global cur_mode
     mask = val = 0
@@ -113,25 +118,31 @@ def need(dst=None, s0=None, s1=None, s2=None):
         e(f"    G1250_S_SET_VGPR_MSB 0x{(cur_mode << 8) | new:x}")
         cur_mode = new
 
+
 def mode0():
     global cur_mode
     if cur_mode:
         e(f"    G1250_S_SET_VGPR_MSB 0x{cur_mode << 8:x}")
         cur_mode = 0
 
+
 def label(name):
     mode0()
     e(f"{name}:")
+
 
 def br(ins):
     mode0()
     e(f"    {ins}")
 
+
 def lo(r):
     return r & 255
 
+
 WAIT_VA_VDST0 = "    G1250_S_WAIT_ALU 0x0f9f"
 WAIT_VM_VSRC0 = "    G1250_S_WAIT_ALU 0xff83"
+
 
 def vop3p(op, vd, a, b, c=None, mods=0x1A000000, hi=0x4000):
     need(vd, a, b, c)
@@ -140,82 +151,105 @@ def vop3p(op, vd, a, b, c=None, mods=0x1A000000, hi=0x4000):
         w1 |= (256 + lo(c)) << 18
     e(f"    dd 0x{op | hi | lo(vd):08x}, 0x{w1:08x}")
 
+
 def pk_add(vd, a, b):
     vop3p(0xCC290000, vd, a, b)
+
 
 def pk_bcast_mul(vd, scal, vec):
     vop3p(0xCC280000, vd, scal, vec, mods=0x12000000)
 
+
 def pk_fma_scale_shift(vd, scal1, vec, scal2):
     vop3p(0xCC1F0000, vd, scal1, vec, scal2, mods=0x10000000, hi=0)
+
 
 def max3(vd, a, b, c):
     need(vd, a, b, c)
     e(f"    dd 0x{0xD62A0000 | lo(vd):08x}, 0x{(256 + lo(a)) | ((256 + lo(b)) << 9) | ((256 + lo(c)) << 18):08x}")
 
+
 def max_num(vd, a, b):
     need(vd, a, b)
     e(f"    dd 0x{0x2C000000 | (lo(vd) << 17) | (lo(b) << 9) | (256 + lo(a)):08x}")
+
 
 def x16(vd, vs):
     need(vd, vs)
     e(f"    dd 0x{0xD65C0000 | lo(vd):08x}, 0x{(256 + lo(vs)) | (S_X16_LO << 9) | (S_X16_HI << 18):08x}")
 
+
 def vexp(vd, vs):
     need(vd, vs)
     e(f"    R4_V_EXP_F32_E32 {lo(vd)}, R_VSRC({lo(vs)})")
+
 
 def vmov(vd, vs):
     need(vd, vs)
     e(f"    R4_V_MOV_B32_E32 {lo(vd)}, R_VSRC({lo(vs)})")
 
+
 def vmov_s(vd, src):
     need(vd)
     e(f"    R4_V_MOV_B32_E32 {lo(vd)}, {src}")
+
 
 def vop2(mn, vd, a, b):
     need(vd, a, b)
     e(f"    {mn} {lo(vd)}, R_VSRC({lo(a)}), {lo(b)}")
 
+
 def vop2_s(mn, vd, s, b):
     need(vd, None, b)
     e(f"    {mn} {lo(vd)}, {s}, {lo(b)}")
+
 
 def cvt_bf16(vd, a, b):
     need(vd, a, b)
     e(f"    G1250_V_CVT_PK_BF16_F32 {lo(vd)}, R_VSRC({lo(a)}), R_VSRC({lo(b)})")
 
+
 def wmma(vd, va, vb, vc=None, reuse_a=False):
     need(vd, va, vb, vc if vc is not None else None)
     src2 = 0x80 if vc is None else 256 + lo(vc)
     ra = 0x2000 if (reuse_a and REUSE) else 0
-    e(f"    dd 0x{0xCC620000 | ra | lo(vd):08x}, 0x{0x18000000 | (src2 << 18) | ((256 + lo(vb)) << 9) | (256 + lo(va)):08x}")
+    e(
+        f"    dd 0x{0xCC620000 | ra | lo(vd):08x}, 0x{0x18000000 | (src2 << 18) | ((256 + lo(vb)) << 9) | (256 + lo(va)):08x}"
+    )
+
 
 def ds_b128(vd, vaddr, off):
     need(vd, vaddr)
     e(f"    R4_DS_LOAD_B128 {lo(vd)}, {lo(vaddr)}, {off}")
 
+
 def ds_tr16(vd, vaddr, off):
     need(vd, vaddr)
     e(f"    dd 0x{0xDBF00000 | (off & 0xFFFF):08x}, 0x{(lo(vd) << 24) | lo(vaddr):08x}")
 
+
 class DSQ:
     def __init__(self):
         self.q = []
+
     def issue(self, tag):
         self.q.append(tag)
+
     def need(self, tag):
         if tag not in self.q:
             return
         i = self.q.index(tag)
         e(f"    R4_S_WAIT_DSCNT {min(63, 2 * (len(self.q) - i - 1))}")
-        self.q = self.q[i + 1:]
+        self.q = self.q[i + 1 :]
+
     def drain(self):
         if self.q:
             e("    R4_S_WAIT_DSCNT 0")
         self.q = []
 
+
 DS = DSQ()
+
 
 def emit_half_load(st, t_sgpr, which):
     """4-wave cooperative TDM: load 2 pages of K (which='k') or V (which='v') into stage st."""
@@ -235,7 +269,9 @@ def emit_half_load(st, t_sgpr, which):
     e(f"    R4_S_ADD_CO_CI_U32 {S_T7}, {S_BT_ROW + 1}, R_IMM(0)")
     e(f"    R4_S_LOAD_B32 {S_P1}, {S_T6}, 0")
     e("    R4_S_WAIT_KMCNT 0")
-    base, off, stride, dw0 = (S_K, OFF_K, KV_STR, TDM_DW0_PAD256_16) if which == 'k' else (S_V, OFF_V, V_STR, TDM_DW0_PAD256_32)
+    base, off, stride, dw0 = (
+        (S_K, OFF_K, KV_STR, TDM_DW0_PAD256_16) if which == "k" else (S_V, OFF_V, V_STR, TDM_DW0_PAD256_32)
+    )
     for sub, p_sgpr in ((0, S_P0), (1, S_P1)):
         e(f"    R4_S_LSHL_B32 {S_T0}, {p_sgpr}, R_IMM({PAGE_SHIFT})")
         e(f"    R4_S_LSHR_B32 {S_T1}, {p_sgpr}, R_IMM({32 - PAGE_SHIFT})")
@@ -258,9 +294,11 @@ def emit_half_load(st, t_sgpr, which):
         e(f"    R4_S_ADD_CO_U32 {S_D0 + 1}, {S_T3}, {S_T2}")
         e(f"    G1250_TENSOR_LOAD_TO_LDS {S_D0}, {S_D1}")
 
+
 def emit_kv_load(st, t_sgpr):
-    emit_half_load(st, t_sgpr, 'k')
-    emit_half_load(st, t_sgpr, 'v')
+    emit_half_load(st, t_sgpr, "k")
+    emit_half_load(st, t_sgpr, "v")
+
 
 def emit_vk_batched_load(st_v, t_v, st_k, t_k, tag):
     """4-wave cooperative TDM: batch page-table loads for V(t) and K(t+1) under ONE s_wait_kmcnt 0!"""
@@ -348,8 +386,10 @@ def emit_vk_batched_load(st_v, t_v, st_k, t_k, tag):
         e(f"    G1250_TENSOR_LOAD_TO_LDS {S_D0}, {S_D1}")
     label(f".bt_end_{tag}")
 
+
 QK_STEPS = [(j, w, 2 * j + h) for j in range(4) for w in range(4) for h in range(2)]
 PV_STEPS = [(w, dt) for w in range(4) for dt in range(8)]
+
 
 def emit_rowmax(j):
     for b in range(NB):
@@ -357,6 +397,7 @@ def emit_rowmax(j):
             s0 = S_[b] + (2 * j + h) * 8
             for i, v in enumerate(range(0, 8, 2)):
                 max3(TREE[b] + i, TREE[b] + i, s0 + v, s0 + v + 1)
+
 
 def emit_mask(tag):
     e(f"    R4_S_MOV_B32 {S_T5}, R_IMM(1)")
@@ -417,13 +458,14 @@ def emit_mask(tag):
             max3(t, t, S_[b] + k, S_[b] + k + 1)
     label(f".nomask_{tag}")
 
+
 def emit_qk(kb, tag):
     for b in range(NB):
         for i in range(4):
             vmov_s(TREE[b] + i, S_NEG1E30)
 
     def kload(n):
-        j, w, kt = QK_STEPS[n]
+        j, w, kt = QK_STEPS[n]  # noqa: RUF059
         ds_b128(V_B[n % NRING], kb, kt * 16 * KV_STR + w * 64)
         ds_b128(V_B[n % NRING] + 4, kb, kt * 16 * KV_STR + w * 64 + 16)
         DS.issue(("k", n))
@@ -444,9 +486,10 @@ def emit_qk(kb, tag):
             emit_rowmax(j - 1)
     if PRIO:
         e("    dd 0xBFB50000 ; s_setprio 0")
-    e("    R4_V_NOP")                      # a WMMA result needs 4 VALU slots before a VALU reads it; the last 3 WMMAs are 3
+    e("    R4_V_NOP")  # a WMMA result needs 4 VALU slots before a VALU reads it; the last 3 WMMAs are 3
     emit_rowmax(3)
     emit_mask(tag)
+
 
 def build_coissued_softmax_group(w, write_pbuf=True):
     """Build 1-for-1 co-issued TRANS (v_exp) + VALU (pk_fma, pk_add) ops for group w (both blocks b=0,1).
@@ -500,6 +543,7 @@ def build_coissued_softmax_group(w, write_pbuf=True):
             cvt_ops.append(lambda d=dst, s=src: cvt_bf16(d, s, s + 1))
     return main_ops, cvt_ops
 
+
 def emit_l_reduce():
     for b in range(NB):
         t, s = TREE[b], SCR[b]
@@ -511,8 +555,10 @@ def emit_l_reduce():
         vop2("R4_V_ADD_F32_E32", s, s, s + 3)
         vop2("R4_V_ADD_F32_E32", V_L[b], V_L[b], s)
 
+
 def emit_pv_only(vb):
     """Standalone PV(t-1) reading P_BUF[0..1] (used on cold rescale path and final epilogue tail)."""
+
     def vload(n):
         w, dt = PV_STEPS[n]
         ds_tr16(V_B[n % NRING], vb, (32 * w) * V_STR + dt * 32)
@@ -535,6 +581,7 @@ def emit_pv_only(vb):
         e("    dd 0xBFB50000 ; s_setprio 0")
     DS.drain()
 
+
 def emit_softmax_all_to_pbuf():
     """Standalone SOFTMAX(t) writing P_bf16(t) into P_BUF[0..1] (used on prologue iter 0 and cold rescale path)."""
     for w in range(4):
@@ -545,6 +592,7 @@ def emit_softmax_all_to_pbuf():
             f()
     emit_l_reduce()
 
+
 def emit_pv_and_softmax_overlapped(vb_pv, do_split_bar_tag=None):
     """HOT PATH (alpha == 1.0): ALL 64 WMMAs of PV(t-1) overlapped with ALL 4 groups w=0..3 of SOFTMAX(t)!
     - During w=0..3, dt=0..6: PV(t-1) reads P_BUF[b] + 8*w while SOFTMAX(t)[w] runs main_ops on S_!
@@ -552,6 +600,7 @@ def emit_pv_and_softmax_overlapped(vb_pv, do_split_bar_tag=None):
     - If do_split_bar_tag is set: emits s_wait_tensorcnt 0 + s_barrier_signal -1 before dt=4 of w=3
       (hiding last 8 PV WMMAs + w=3 cvt_bf16 + l_run reduction behind barrier!).
     """
+
     def vload(n):
         w, dt = PV_STEPS[n]
         ds_tr16(V_B[n % NRING], vb_pv, (32 * w) * V_STR + dt * 32)
@@ -571,7 +620,6 @@ def emit_pv_and_softmax_overlapped(vb_pv, do_split_bar_tag=None):
         w, dt = PV_STEPS[n]
         if dt == 0:
             pending_m, pending_c = build_coissued_softmax_group(w, write_pbuf=True)
-
 
         DS.need(("v", n))
         for b in range(NB):
@@ -604,6 +652,7 @@ def emit_pv_and_softmax_overlapped(vb_pv, do_split_bar_tag=None):
         f()
     emit_l_reduce()
 
+
 def emit_rowmax_check(tag):
     """Compute m_new for b=0,1 in SCR[b]+1 and set S_RESC_FLG = 0 iff BOTH blocks have m_new == m_run."""
     e(f"    R4_S_MOV_B32 {S_RESC_FLG}, R_IMM(0)")
@@ -619,7 +668,7 @@ def emit_rowmax_check(tag):
         max_num(s + 1, V_M[b], s)  # SCR[b]+1 = m_new
         need(None, V_M[b], s + 1)
         e(f"    G1250_V_CMP_EQ_F32_E32 R_VSRC({lo(V_M[b])}), {lo(s + 1)}")
-        e(f"    R4_S_CMP_EQ_U32 S_VCC_LO, R_NEG(1)")
+        e("    R4_S_CMP_EQ_U32 S_VCC_LO, R_NEG(1)")
         br(f"R4_S_CBRANCH_SCC1 .m_same_{tag}_{b}")
         e(f"    R4_S_OR_B32 {S_RESC_FLG}, {S_RESC_FLG}, R_IMM({1 << b})")
         label(f".m_same_{tag}_{b}")
@@ -628,6 +677,7 @@ def emit_rowmax_check(tag):
         vop2_s("R4_V_XOR_B32_E32", s + 2, S_T0, s + 1)
         for r in range(8):
             vmov_s(t + r, "R_IMM(0)")
+
 
 def emit_cold_rescale(tag):
     """Cold path (~5% of chunks): rescale O and l_run for whichever block(s) moved m_run."""
@@ -645,6 +695,7 @@ def emit_cold_rescale(tag):
         for d in range(0, 64, 2):
             pk_bcast_mul(O_[b] + d, s, O_[b] + d)
         label(f".cskip_{tag}_{b}")
+
 
 # =============================================================== kernel
 e(f"; {NAME}.asm - Red-team hand-written gfx1250 BF16-KV attention (true PV+Softmax overlap, splitbar, prio, reuse)")
@@ -880,7 +931,7 @@ e(f"    R4_S_CMP_LT_U32 R_IMM(1), {S_NITER}")
 br("R4_S_CBRANCH_SCC0 .pro_notdm1")
 e(f"    R4_S_ADD_CO_U32 {S_T4}, {S_TCUR}, R_IMM(64)")
 e(f"    R4_S_ADD_CO_U32 {S_T4}, {S_T4}, R_IMM(64)")
-emit_half_load(1, S_T4, 'k')
+emit_half_load(1, S_T4, "k")
 label(".pro_notdm1")
 
 emit_qk(V_KB0, "pro")
