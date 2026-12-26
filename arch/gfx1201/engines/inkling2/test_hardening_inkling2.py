@@ -205,6 +205,112 @@ class CBTokenIdBridge:
         self.srv.server_close()
 
 
+def run_cb_hardening(cb, label, short_ids, short_ref, expect_batched_spec=False):
+    """Run CB handshake, solo/batched parity, slot churn, bad frames, cancel, and sampling checks."""
+    assert cb.max_slots >= 8 and cb.max_ctx > 0, f"[{label}] Bad handshake C={cb.max_ctx} S={cb.max_slots}"
+    print(f"  3a [{label}] PASS: handshake C=0x{cb.max_ctx:x} S=0x{cb.max_slots:x}")
+
+    # Solo N=1 greedy parity with speculative decode active
+    cb.add(100, short_ids, 32)
+    r1 = cb.wait_done([100])[100]
+    assert r1 == short_ref, f"[{label}] CB N=1 mismatch: {r1[:8]} vs {short_ref[:8]}"
+    sp1 = cb.spec.get(100)
+    assert sp1 is not None and sp1[0] > 0 and sp1[1] > 0 and sp1[2] > 0, (
+        f"[{label}] CB N=1 expected spec activity, got {sp1}"
+    )
+    print(f"  3b [{label}] PASS: CB N=1 solo greedy exact 32/32 (spec={sp1})")
+
+    # Parallel N=4 and N=8 batch invariance
+    for n_conc, base_id in ((4, 200), (8, 300)):
+        rids = list(range(base_id, base_id + n_conc))
+        for rid in rids:
+            cb.add(rid, short_ids, 24)
+        out = cb.wait_done(rids)
+        for rid in rids:
+            assert out[rid] == short_ref[:24], f"[{label}] CB N={n_conc} rid={rid} mismatch"
+        if expect_batched_spec:
+            tot_att = tot_acc = tot_dft = 0
+            for rid in rids:
+                sp = cb.spec.get(rid)
+                assert sp is not None and sp[0] > 0 and sp[1] > 0 and sp[2] > 0, (
+                    f"[{label}] CB N={n_conc} rid={rid} missing batched spec activity: {sp}"
+                )
+                tot_att += sp[0]
+                tot_acc += sp[1]
+                tot_dft += sp[2]
+            print(
+                f"  3c [{label}] PASS: CB N={n_conc} concurrent greedy 100% batch-invariant"
+                f" (batched spec attempts={tot_att} acc/dft={tot_acc}/{tot_dft})"
+            )
+        else:
+            print(f"  3c [{label}] PASS: CB N={n_conc} concurrent greedy 100% batch-invariant")
+
+    # Slot churn (12 requests across 8 slots, verifying conv_state reset)
+    churn_rids = list(range(400, 412))
+    for rid in churn_rids[:8]:
+        cb.add(rid, short_ids, 16)
+    w1 = cb.wait_done(churn_rids[:8])
+    for rid in churn_rids[8:]:
+        cb.add(rid, short_ids, 16)
+    w2 = cb.wait_done(churn_rids[8:])
+    for rid in churn_rids:
+        got = w1.get(rid, w2.get(rid))
+        assert got == short_ref[:16], f"[{label}] Slot churn mismatch rid={rid}"
+        if expect_batched_spec:
+            sp = cb.spec.get(rid)
+            assert sp is not None and sp[0] > 0 and sp[1] > 0 and sp[2] > 0, (
+                f"[{label}] Slot churn rid={rid} missing batched spec activity: {sp}"
+            )
+    print(f"  3d [{label}] PASS: 12-request slot churn exact (conv_state reset verified)")
+
+    # Bad frames rejected cleanly
+    cb.add(501, [], 10)
+    cb.add(502, short_ids, 0)
+    cb.add(503, [1] * (cb.max_ctx + 4), 4)
+    cb.wait_done([501, 502, 503], timeout=30)
+    assert cb.done[501] == 0 and cb.done[502] == 0 and cb.done[503] == 0
+    print(f"  3e [{label}] PASS: malformed frames rejected cleanly with D:<rid>:0")
+
+    # Mid-flight CANCEL with a concurrent companion request so batched decode stays active
+    cb.add(601, short_ids, 256)
+    cb.add(602, short_ids, 32)
+    with cb.cv:
+        cb.cv.wait_for(lambda: len(cb.toks.get(601, [])) >= 2 or 601 in cb.done, timeout=60)
+    cb.cancel(601)
+    cancel_out = cb.wait_done([601, 602], timeout=30)
+    assert cb.done[601] < 256, f"[{label}] CANCEL did not stop rid=601 early"
+    assert cancel_out[602] == short_ref, f"[{label}] Companion rid=602 mismatch after CANCEL"
+    if expect_batched_spec:
+        sp602 = cb.spec.get(602)
+        assert sp602 is not None and sp602[0] > 0 and sp602[2] > 0, (
+            f"[{label}] Companion rid=602 missing batched spec activity: {sp602}"
+        )
+    print(f"  3f [{label}] PASS: CANCEL completed cleanly (emitted={cb.done[601]}, companion=32/32)")
+
+    # Card sampling determinism (cmd=3) at N=4 with identical seed
+    samp_rids = (700, 701, 702, 703)
+    for rid in samp_rids:
+        cb.add_sampled(rid, short_ids, 20, temp=0.7, top_p=0.9, top_k=40, min_p=0.05, seed=12345)
+    s_out = cb.wait_done(list(samp_rids))
+    assert len(s_out[700]) == 20
+    assert all(s_out[r] == s_out[700] for r in samp_rids[1:]), f"[{label}] CB card sampling N=4 mismatch"
+    if expect_batched_spec:
+        tot_acc = tot_dft = 0
+        for rid in samp_rids:
+            sp = cb.spec.get(rid)
+            assert sp is not None and sp[0] > 0 and sp[2] > 0, (
+                f"[{label}] Sampled rid={rid} missing batched spec activity: {sp}"
+            )
+            tot_acc += sp[1]
+            tot_dft += sp[2]
+        print(
+            f"  3g [{label}] PASS: CB cmd=3 card sampling deterministic across N=4"
+            f" ({len(s_out[700])} tokens, batched spec acc/dft={tot_acc}/{tot_dft})"
+        )
+    else:
+        print(f"  3g [{label}] PASS: CB cmd=3 card sampling deterministic across N=4 ({len(s_out[700])} tokens)")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Inkling-2-Mini Phase 2 hardening suite.")
     ap.add_argument("--cli", default="build/inkling2_kfd")
@@ -305,166 +411,118 @@ def main():
             os.unlink(p_path)
 
     if not args.skip_cb:
-        print("\n=== TEST 3: CB Server Handshake, N=1..8 Batch Invariance, CANCEL, Bad Frames, Sampling ===")
-        cb = RawCBClient(args.cb, ["--model", args.model, "--dspark", args.dspark], model_dir=args.model_dir)
-        try:
-            assert cb.max_slots >= 8 and cb.max_ctx > 0, f"Bad handshake C={cb.max_ctx} S={cb.max_slots}"
-            print(f"  3a PASS: handshake C=0x{cb.max_ctx:x} S=0x{cb.max_slots:x}")
+        cb_configs = [("dspark", ["--model", args.model, "--dspark", args.dspark], False)]
+        if args.dflash2:
+            cb_configs.append(("dflash2", ["--model", args.model, "--dflash2", args.dflash2], True))
 
-            # Solo N=1 greedy with DSpark
-            cb.add(100, short_ids, 32)
-            r1 = cb.wait_done([100])[100]
-            assert r1 == short_ref, f"CB N=1 mismatch: {r1[:8]} vs {short_ref[:8]}"
-            print(f"  3b PASS: CB N=1 solo greedy exact 32/32 (spec={cb.spec.get(100)})")
+        for idx, (label, cb_args, expect_batched_spec) in enumerate(cb_configs):
+            print(
+                f"\n=== TEST 3 ({label}): CB Server Handshake, N=1..8 Batch Invariance, CANCEL, Bad Frames, Sampling ==="
+            )
+            cb = RawCBClient(args.cb, cb_args, model_dir=args.model_dir)
+            try:
+                run_cb_hardening(cb, label, short_ids, short_ref, expect_batched_spec=expect_batched_spec)
 
-            # Parallel N=4 and N=8 batch invariance
-            for n_conc, base_id in ((4, 200), (8, 300)):
-                rids = list(range(base_id, base_id + n_conc))
-                for rid in rids:
-                    cb.add(rid, short_ids, 24)
-                out = cb.wait_done(rids)
-                for rid in rids:
-                    assert out[rid] == short_ref[:24], f"CB N={n_conc} rid={rid} mismatch"
-                print(f"  3c PASS: CB N={n_conc} concurrent greedy 100% batch-invariant")
+                is_last = idx == len(cb_configs) - 1
+                if is_last and not args.skip_proxy and os.path.isfile(args.proxy):
+                    print("\n=== TEST 4: Live serving/openai_proxy.py Smoke Test ===")
+                    be_port = pick_free_port()
+                    px_port = pick_free_port()
+                    bridge = CBTokenIdBridge(cb, be_port)
+                    hf_dir = os.path.dirname(os.path.abspath(args.model))
+                    stage_dir = None
+                    if not os.path.isfile(os.path.join(hf_dir, "tokenizer_config.json")):
+                        stage_dir = tempfile.mkdtemp(prefix="ik2_proxy_")
+                        for fname in ("tokenizer.json", "chat_template.jinja", "config.json"):
+                            src = os.path.join(hf_dir, fname)
+                            if os.path.isfile(src):
+                                os.symlink(src, os.path.join(stage_dir, fname))
+                        with open(os.path.join(stage_dir, "tokenizer_config.json"), "w", encoding="utf-8") as tcf:
+                            json.dump(
+                                {
+                                    "tokenizer_class": "PreTrainedTokenizerFast",
+                                    "bos_token": None,
+                                    "eos_token": "<|content_model_end_sampling|>",
+                                    "unk_token": None,
+                                    "sep_token": None,
+                                    "pad_token": "<|endoftext|>",
+                                    "cls_token": None,
+                                    "mask_token": None,
+                                },
+                                tcf,
+                            )
+                        hf_dir = stage_dir
+                    px_cmd = [
+                        sys.executable,
+                        "-u",
+                        args.proxy,
+                        "--model-dir",
+                        hf_dir,
+                        "--model-name",
+                        "inkling2-mini",
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(px_port),
+                        "--backend-host",
+                        "127.0.0.1",
+                        "--backend-port",
+                        str(be_port),
+                    ]
+                    if importlib.util.find_spec("transformers") is not None:
+                        px_cmd.append("--hf-tokenizer")
+                    px_proc = subprocess.Popen(px_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                    px_url = f"http://127.0.0.1:{px_port}"
+                    try:
+                        for _ in range(60):
+                            with contextlib.suppress(OSError, urllib.error.URLError):
+                                st, body = http_json(f"{px_url}/v1/models", method="GET", timeout=2)
+                                if st == 200:
+                                    break
+                            if px_proc.poll() is not None:
+                                out = px_proc.stdout.read() if px_proc.stdout else ""
+                                raise RuntimeError(f"openai_proxy.py exited early:\n{out}")
+                            time.sleep(0.25)
+                        else:
+                            raise RuntimeError("openai_proxy.py failed to start")
 
-            # Slot churn (12 requests across 8 slots, verifying conv_state reset)
-            churn_rids = list(range(400, 412))
-            for rid in churn_rids[:8]:
-                cb.add(rid, short_ids, 16)
-            w1 = cb.wait_done(churn_rids[:8])
-            for rid in churn_rids[8:]:
-                cb.add(rid, short_ids, 16)
-            w2 = cb.wait_done(churn_rids[8:])
-            for rid in churn_rids:
-                got = w1.get(rid, w2.get(rid))
-                assert got == short_ref[:16], f"Slot churn mismatch rid={rid}"
-            print("  3d PASS: 12-request slot churn exact (conv_state reset verified)")
+                        st, body = http_json(f"{px_url}/v1/models", method="GET", timeout=10)
+                        assert st == 200 and "inkling2-mini" in body, f"/v1/models failed: {st} {body}"
 
-            # Bad frames rejected cleanly
-            cb.add(501, [], 10)
-            cb.add(502, short_ids, 0)
-            cb.add(503, [1] * (cb.max_ctx + 4), 4)
-            cb.wait_done([501, 502, 503], timeout=30)
-            assert cb.done[501] == 0 and cb.done[502] == 0 and cb.done[503] == 0
-            print("  3e PASS: malformed frames rejected cleanly with D:<rid>:0")
+                        chat_req = {
+                            "model": "inkling2-mini",
+                            "messages": [{"role": "user", "content": "What is 2 + 2? Answer in one short sentence."}],
+                            "max_tokens": 24,
+                            "temperature": 0.0,
+                            "reasoning_effort": "low",
+                        }
+                        st, body = http_json(f"{px_url}/v1/chat/completions", payload=chat_req, timeout=60)
+                        assert st == 200, f"non-stream /v1/chat/completions failed: {st} {body}"
+                        j = json.loads(body)
+                        msg = j["choices"][0]["message"]
+                        text_ns = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
+                        assert len(text_ns.strip()) > 0, f"Empty non-stream response: {j}"
 
-            # CANCEL mid-generation
-            cb.add(601, short_ids, 256)
-            with cb.cv:
-                cb.cv.wait_for(lambda: len(cb.toks.get(601, [])) >= 2 or 601 in cb.done, timeout=60)
-            cb.cancel(601)
-            cb.wait_done([601], timeout=30)
-            assert cb.done[601] < 256
-            print(f"  3f PASS: CANCEL completed cleanly (emitted={cb.done[601]})")
-
-            # Card sampling determinism (cmd=3) at N=4 with identical seed
-            cb.add_sampled(700, short_ids, 20, temp=0.7, top_p=0.9, top_k=40, min_p=0.05, seed=12345)
-            cb.add_sampled(701, short_ids, 20, temp=0.7, top_p=0.9, top_k=40, min_p=0.05, seed=12345)
-            cb.add_sampled(702, short_ids, 20, temp=0.7, top_p=0.9, top_k=40, min_p=0.05, seed=12345)
-            cb.add_sampled(703, short_ids, 20, temp=0.7, top_p=0.9, top_k=40, min_p=0.05, seed=12345)
-            s_out = cb.wait_done([700, 701, 702, 703])
-            assert len(s_out[700]) == 20
-            assert all(s_out[r] == s_out[700] for r in (701, 702, 703)), "CB card sampling N=4 mismatch"
-            print(f"  3g PASS: CB cmd=3 card sampling deterministic across N=4 ({len(s_out[700])} tokens)")
-
-            if not args.skip_proxy and os.path.isfile(args.proxy):
-                print("\n=== TEST 4: Live serving/openai_proxy.py Smoke Test ===")
-                be_port = pick_free_port()
-                px_port = pick_free_port()
-                bridge = CBTokenIdBridge(cb, be_port)
-                hf_dir = os.path.dirname(os.path.abspath(args.model))
-                stage_dir = None
-                if not os.path.isfile(os.path.join(hf_dir, "tokenizer_config.json")):
-                    stage_dir = tempfile.mkdtemp(prefix="ik2_proxy_")
-                    for fname in ("tokenizer.json", "chat_template.jinja", "config.json"):
-                        src = os.path.join(hf_dir, fname)
-                        if os.path.isfile(src):
-                            os.symlink(src, os.path.join(stage_dir, fname))
-                    with open(os.path.join(stage_dir, "tokenizer_config.json"), "w", encoding="utf-8") as tcf:
-                        json.dump(
-                            {
-                                "tokenizer_class": "PreTrainedTokenizerFast",
-                                "bos_token": None,
-                                "eos_token": "<|content_model_end_sampling|>",
-                                "unk_token": None,
-                                "sep_token": None,
-                                "pad_token": "<|endoftext|>",
-                                "cls_token": None,
-                                "mask_token": None,
-                            },
-                            tcf,
+                        chat_req["stream"] = True
+                        st_s, body_s = http_json(f"{px_url}/v1/chat/completions", payload=chat_req, timeout=60)
+                        assert st_s == 200 and "data: [DONE]" in body_s, f"SSE stream failed: {st_s} {body_s[:200]}"
+                        print(
+                            f"  4a PASS: /v1/models + non-stream + SSE /v1/chat/completions OK"
+                            f" ({text_ns.strip()[:60]!r})"
                         )
-                    hf_dir = stage_dir
-                px_cmd = [
-                    sys.executable,
-                    "-u",
-                    args.proxy,
-                    "--model-dir",
-                    hf_dir,
-                    "--model-name",
-                    "inkling2-mini",
-                    "--host",
-                    "127.0.0.1",
-                    "--port",
-                    str(px_port),
-                    "--backend-host",
-                    "127.0.0.1",
-                    "--backend-port",
-                    str(be_port),
-                ]
-                if importlib.util.find_spec("transformers") is not None:
-                    px_cmd.append("--hf-tokenizer")
-                px_proc = subprocess.Popen(px_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                px_url = f"http://127.0.0.1:{px_port}"
-                try:
-                    for _ in range(60):
-                        with contextlib.suppress(OSError, urllib.error.URLError):
-                            st, body = http_json(f"{px_url}/v1/models", method="GET", timeout=2)
-                            if st == 200:
-                                break
-                        if px_proc.poll() is not None:
-                            out = px_proc.stdout.read() if px_proc.stdout else ""
-                            raise RuntimeError(f"openai_proxy.py exited early:\n{out}")
-                        time.sleep(0.25)
-                    else:
-                        raise RuntimeError("openai_proxy.py failed to start")
-
-                    st, body = http_json(f"{px_url}/v1/models", method="GET", timeout=10)
-                    assert st == 200 and "inkling2-mini" in body, f"/v1/models failed: {st} {body}"
-
-                    chat_req = {
-                        "model": "inkling2-mini",
-                        "messages": [{"role": "user", "content": "What is 2 + 2? Answer in one short sentence."}],
-                        "max_tokens": 24,
-                        "temperature": 0.0,
-                        "reasoning_effort": "low",
-                    }
-                    st, body = http_json(f"{px_url}/v1/chat/completions", payload=chat_req, timeout=60)
-                    assert st == 200, f"non-stream /v1/chat/completions failed: {st} {body}"
-                    j = json.loads(body)
-                    msg = j["choices"][0]["message"]
-                    text_ns = (msg.get("content") or "") + (msg.get("reasoning_content") or "")
-                    assert len(text_ns.strip()) > 0, f"Empty non-stream response: {j}"
-
-                    chat_req["stream"] = True
-                    st_s, body_s = http_json(f"{px_url}/v1/chat/completions", payload=chat_req, timeout=60)
-                    assert st_s == 200 and "data: [DONE]" in body_s, f"SSE stream failed: {st_s} {body_s[:200]}"
-                    print(
-                        f"  4a PASS: /v1/models + non-stream + SSE /v1/chat/completions OK ({text_ns.strip()[:60]!r})"
-                    )
-                finally:
-                    px_proc.terminate()
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        px_proc.wait(timeout=5)
-                    if px_proc.poll() is None:
-                        px_proc.kill()
-                    bridge.close()
-                    if stage_dir:
-                        for fname in os.listdir(stage_dir):
-                            os.unlink(os.path.join(stage_dir, fname))
-                        os.rmdir(stage_dir)
-        finally:
-            cb.close()
+                    finally:
+                        px_proc.terminate()
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            px_proc.wait(timeout=5)
+                        if px_proc.poll() is None:
+                            px_proc.kill()
+                        bridge.close()
+                        if stage_dir:
+                            for fname in os.listdir(stage_dir):
+                                os.unlink(os.path.join(stage_dir, fname))
+                            os.rmdir(stage_dir)
+            finally:
+                cb.close()
 
     print("\nALL INKLING-2-MINI PHASE 2 HARDENING CHECKS PASSED.")
 

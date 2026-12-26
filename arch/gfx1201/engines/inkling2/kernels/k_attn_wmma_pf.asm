@@ -54,7 +54,7 @@ bits 64
 
 %macro R4_V_PACK_B32_F16 3                  ; vdst, src0(9b), src1(9b)
     dd (0xD7110000 | ((%1) & 0xFF))
-    dd (0x02000000 | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
+    dd ((((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
 %endmacro
 
 %macro R4_DS_STORE_B128 3                   ; vaddr, vdata(4), offset16
