@@ -182,7 +182,8 @@ struct Req {
     long created;
     PlasmIds prompt;
     uint32_t max_new;
-    int max_explicit; /* max_tokens was given (else max_new is the room left in the context) */
+    const char *max_param; /* explicit output limit, else max_new is the room left in the context */
+    const char *context_param; /* set only on context overflow */
     Sampling samp;
     char **stops;
     size_t nstops, max_stop;
@@ -458,14 +459,31 @@ static void send_json(Conn *c, int code, const char *body, size_t n, int keep_al
     conn_flush(c);
 }
 
-static void send_err(Conn *c, int code, const char *msg, int keep_alive) {
+static void send_req_error(Conn *c, int code, const char *msg, int keep_alive, int stream, const char *context_param) {
     PlasmBuf b = {0};
+    if (stream)
+        plasm_buf_puts(&b, "data: ");
     plasm_buf_puts(&b, "{\"error\":{\"message\":");
     plasm_buf_json_str(&b, msg, strlen(msg), 1); /* ASCII escapes: a cut-off UTF-8 tail becomes U+FFFD */
-    plasm_buf_printf(&b, ",\"type\":\"%s\",\"code\":%d}}", code >= 500 ? "server_error" : "invalid_request_error",
-                     code);
-    send_json(c, code, b.p, b.n, keep_alive);
+    if (context_param)
+        plasm_buf_printf(&b, ",\"type\":\"invalid_request_error\",\"param\":\"%s\",\"code\":\"context_length_exceeded\"}}",
+                         context_param);
+    else
+        plasm_buf_printf(&b, ",\"type\":\"%s\",\"code\":%d}}", code >= 500 ? "server_error" : "invalid_request_error",
+                         code);
+    if (stream) {
+        plasm_buf_puts(&b, "\n\ndata: [DONE]\n\n");
+        conn_send(c, b.p, b.n);
+        c->close_after = 1;
+        conn_flush(c);
+    } else {
+        send_json(c, code, b.p, b.n, keep_alive);
+    }
     plasm_buf_free(&b);
+}
+
+static void send_err(Conn *c, int code, const char *msg, int keep_alive) {
+    send_req_error(c, code, msg, keep_alive, 0, NULL);
 }
 
 /* ============================================================================ engine */
@@ -880,22 +898,44 @@ static void eng_submit(Req *r) {
 
 static void req_fail_code(Req *r, int code, const char *msg);
 
+/* LiteLLM's code match requires a space after the colon. This phrase also matches compact JSON. */
+#define CONTEXT_LIMIT "This model's maximum context length is %u tokens. "
+
+static int prompt_overflow(Req *r, size_t n, char *err, size_t errn) {
+    r->context_param = r->chat ? "messages" : "prompt";
+    /* The bounded tokenizer stops early, so n == 0 means only the lower bound is known. */
+    snprintf(err, errn, CONTEXT_LIMIT "Your %s resulted in %s%zu tokens, leaving no room for a completion.",
+             G.eng.max_total, r->context_param, n ? "" : "more than ", n ? n : G.eng.max_total - 1);
+    return 400;
+}
+
+static int output_overflow(Req *r, const PlasmJson *mt, char *err, size_t errn) {
+    char value[44];
+    if (!mt) /* dispatch after an engine restart */
+        snprintf(value, sizeof(value), "%u", r->max_new);
+    else if (mt->len > 40)
+        snprintf(value, sizeof(value), "...%s", mt->str + mt->len - 40);
+    else
+        snprintf(value, sizeof(value), "%s", mt->str);
+    r->context_param = r->max_param;
+    snprintf(err, errn, CONTEXT_LIMIT "Your %s resulted in %zu token%s and %s was set to %s.",
+             G.eng.max_total, r->chat ? "messages" : "prompt", r->prompt.n, r->prompt.n == 1 ? "" : "s",
+             r->max_param, value);
+    return 400;
+}
+
 /* the limits a queued request was checked against may be from an engine that has since been replaced */
 static int req_fits_engine(Req *r, char *err, size_t errn) {
     Engine *e = &G.eng;
     if (r->prompt.n >= e->max_total) {
-        snprintf(err, errn, "the prompt is %zu tokens; this engine holds %u tokens per request (prompt + output)",
-                 r->prompt.n, e->max_total);
+        prompt_overflow(r, r->prompt.n, err, errn);
         return 0;
     }
     uint32_t room = e->max_total - (uint32_t)r->prompt.n;
-    if (!r->max_explicit) {
+    if (!r->max_param) {
         r->max_new = room;
     } else if (r->max_new > room) {
-        snprintf(err, errn,
-                 "the prompt is %zu tokens and max_tokens is %u; this engine holds %u tokens per request "
-                 "(prompt + output)",
-                 r->prompt.n, r->max_new, e->max_total);
+        output_overflow(r, NULL, err, errn);
         return 0;
     }
     return 1;
@@ -1314,19 +1354,7 @@ static void req_fail_code(Req *r, int code, const char *msg) {
         if (c) {
             c->req = NULL;
             r->conn = NULL;
-            if (r->stream) {
-                PlasmBuf b = {0};
-                plasm_buf_puts(&b, "data: {\"error\":{\"message\":");
-                plasm_buf_json_str(&b, msg, strlen(msg), 1);
-                plasm_buf_printf(&b, ",\"type\":\"%s\",\"code\":%d}}\n\ndata: [DONE]\n\n",
-                                 code >= 500 ? "server_error" : "invalid_request_error", code);
-                conn_send(c, b.p, b.n);
-                plasm_buf_free(&b);
-                c->close_after = 1;
-                conn_flush(c);
-            } else {
-                send_err(c, code, msg, c->ka);
-            }
+            send_req_error(c, code, msg, c->ka, r->stream, r->context_param);
             req_maybe_free(r);
             conn_process(c); /* a pipelined request may be waiting */
             return;
@@ -1418,31 +1446,25 @@ static int parse_common(const PlasmJson *body, Req *r, char *err, size_t errn) {
     Engine *e = &G.eng;
     if (!r->prompt.n)
         BAD("the prompt has no tokens");
-    if (r->prompt.n >= e->max_total) {
-        snprintf(err, errn, "the prompt is %zu tokens; this engine holds %u tokens per request (prompt + output)",
-                 r->prompt.n, e->max_total);
-        return 400;
-    }
+    if (r->prompt.n >= e->max_total)
+        return prompt_overflow(r, r->prompt.n, err, errn);
     uint32_t room = e->max_total - (uint32_t)r->prompt.n;
     /* max_completion_tokens, else max_tokens (null = not given) */
-    const PlasmJson *mt = plasm_json_get(body, "max_completion_tokens");
-    if (!mt || mt->type == PLASM_JSON_NULL)
-        mt = plasm_json_get(body, "max_tokens");
+    const char *param = "max_completion_tokens";
+    const PlasmJson *mt = plasm_json_get(body, param);
+    if (!mt || mt->type == PLASM_JSON_NULL) {
+        param = "max_tokens";
+        mt = plasm_json_get(body, param);
+    }
     uint64_t m = room;
     if (mt && mt->type != PLASM_JSON_NULL) {
         int k = json_uint(mt, &m);
         if (k == 0 || (k == 1 && m < 1))
             BAD("max_tokens must be a positive integer");
+        r->max_param = param;
         /* compare against the room left before any narrowing: prompt.n + m can wrap */
-        if (k < 0 || m > room) {
-            snprintf(err, errn,
-                     "the prompt is %zu tokens and max_tokens is %s%.*s; this engine holds %u tokens per request "
-                     "(prompt + output)",
-                     r->prompt.n, mt->len > 40 ? "..." : "", (int)(mt->len > 40 ? 40 : mt->len),
-                     mt->str + (mt->len > 40 ? mt->len - 40 : 0), e->max_total);
-            return 400;
-        }
-        r->max_explicit = 1;
+        if (k < 0 || m > room)
+            return output_overflow(r, mt, err, errn);
     }
     r->max_new = (uint32_t)m;
     int rc = parse_sampling(body, r, err, errn);
@@ -1507,11 +1529,8 @@ static int build_chat(const PlasmJson *body, size_t json_left, Req *r, char *err
     /* the prompt must leave room for one output token: stop tokenizing as soon as it cannot */
     int erc = plasm_vocab_encode_prompt_max(G.vocab, &p, G.eng.max_total - 1, &r->prompt, err, errn);
     plasm_prompt_free(&p);
-    if (erc == -2) {
-        snprintf(err, errn, "the prompt is more than %u tokens; this engine holds %u tokens per request (prompt + output)",
-                 G.eng.max_total - 1, G.eng.max_total);
-        return 400;
-    }
+    if (erc == -2)
+        return prompt_overflow(r, 0, err, errn);
     if (erc != 0)
         return 500;
     PlasmToolParserConfig cfg;
@@ -1544,11 +1563,8 @@ static int build_completion(const PlasmJson *body, Req *r, char *err, size_t err
             if (p->items[i]->type != PLASM_JSON_NUMBER || strpbrk(p->items[i]->str, ".eE"))
                 all_int = 0;
         if (all_int) {
-            if (p->n >= G.eng.max_total) {
-                snprintf(err, errn, "the prompt is %zu tokens; this engine holds %u tokens per request (prompt + output)",
-                         p->n, G.eng.max_total);
-                return 400;
-            }
+            if (p->n >= G.eng.max_total)
+                return prompt_overflow(r, p->n, err, errn);
             for (size_t i = 0; i < p->n; i++) {
                 uint64_t x;
                 if (json_uint(p->items[i], &x) != 1 || x >= plasm_vocab_size(G.vocab))
@@ -1562,11 +1578,8 @@ static int build_completion(const PlasmJson *body, Req *r, char *err, size_t err
     }
     if (!p || p->type != PLASM_JSON_STRING)
         BAD("prompt must be a string or list of token IDs");
-    if (plasm_vocab_encode_max(G.vocab, (const uint8_t *)p->str, p->len, 1, G.eng.max_total - 1, &r->prompt) != 0) {
-        snprintf(err, errn, "the prompt is more than %u tokens; this engine holds %u tokens per request (prompt + output)",
-                 G.eng.max_total - 1, G.eng.max_total);
-        return 400;
-    }
+    if (plasm_vocab_encode_max(G.vocab, (const uint8_t *)p->str, p->len, 1, G.eng.max_total - 1, &r->prompt) != 0)
+        return prompt_overflow(r, 0, err, errn);
     return 0;
 }
 
@@ -1617,8 +1630,8 @@ static void handle_completion(Conn *c, int chat, const char *body, size_t blen, 
     plasm_json_free(d);
     if (rc) {
         r->responded = 1;
+        send_req_error(c, rc, err, keep_alive, 0, r->context_param);
         req_free(r);
-        send_err(c, rc, err, keep_alive);
         return;
     }
     r->conn = c;
